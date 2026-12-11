@@ -1976,16 +1976,10 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                         <div className="flex justify-between items-center border-b-2 border-black pb-3 mb-4">
                           <div className="flex items-center">
                             <img
-                              src="src/assets/images/logo.png"
+                              src={logoImg}
                               alt="Bhise'z Wood Workshop Logo"
                               className="h-12 md:h-14 max-w-[240px] object-contain"
                               referrerPolicy="no-referrer"
-                              onError={(e) => {
-                                const target = e.currentTarget;
-                                if (target.src !== logoImg) {
-                                  target.src = logoImg;
-                                }
-                              }}
                             />
                           </div>
                           <div className="text-right shrink-0">
@@ -2447,16 +2441,10 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                   <div className="flex justify-between items-center border-b-2 border-black pb-3 mb-4">
                     <div className="flex items-center">
                       <img
-                        src="src/assets/images/logo.png"
+                        src={logoImg}
                         alt="Bhise'z Wood Workshop Logo"
                         className="h-12 max-w-[240px] object-contain"
                         referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          const target = e.currentTarget;
-                          if (target.src !== logoImg) {
-                            target.src = logoImg;
-                          }
-                        }}
                       />
                     </div>
                     <div className="text-right shrink-0">

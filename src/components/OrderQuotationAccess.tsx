@@ -16,8 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import companyLogoImg from '../assets/images/logo.png';
-import signatureImg from '../assets/images/signature.svg';
-import upiQrImg from '../assets/images/upi_qr.png';
+import signatureImg from '../assets/images/Authorized Signatory.png';
+import upiQrImg from '../assets/images/UPI.png';
 import { buildUPIPaymentString, getUPIQRCodeUrl, UPI_CONFIG } from '../config';
 import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
 import { db as firestoreDb } from '../db/firebase';
