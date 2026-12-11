@@ -1,0 +1,35 @@
+Bhisez Furniture – Hardware Stock & Cost Tracker,
+"Who took what, for which product, how much is left, and what it cost.",
+,
+LIVE SUMMARY,
+Hardware items listed,5
+Total stock value (?),"?34,155.71"
+Items to REORDER,0
+Items OUT OF STOCK,0
+Jobs created,1
+Net hardware cost issued to all jobs (?),?394.29
+Issue rows with a problem (see Issues › Check),0
+Items whose latest price is UP vs previous purchase,1
+Average price change vs previous purchase (items with 2+ prices),10.0%
+"OVERALL price increase needed to cover hardware rise (% of selling price, jobs with a price)",0.07%
+,
+HOW TO USE (6 steps),
+1. Items sheet,"List every hardware item once: unique code, name, unit, rack, reorder level, and what you have in the stockroom today (Opening Qty and Opening Rate)."
+2. Purchases sheet,"Every time hardware is bought, add one row per item from the bill (rate excluding GST). This builds your price history and average cost."
+3. Jobs sheet,"Create a Job No for every product you are going to build (e.g. J-113, Customer, Product). Do this BEFORE issuing hardware."
+4. Issues sheet,"Every time hardware leaves the stockroom, write a slip and add a row: item, qty, Job No, who took it, who issued it. No entry = no hardware."
+5. Returns sheet,"If unused hardware comes back, log it against the same Job No. Check the Items sheet 'Status' column weekly, and count the shelves against 'Current Stock' once a month."
+6. Price Trend sheet,"Fully automatic. Shows each item's first, previous and latest rate and the % change. On the Jobs sheet, 'Extra Cost vs Recorded' shows how much MORE each job's hardware would cost at today's latest rates – raise your selling price by at least that much."
+,
+COLOUR GUIDE,
+Blue text,You type here.
+Black text on grey,Automatic formula – do not type over it.
+Yellow row,"EXAMPLE data (row 5 of each sheet, rows 5–6 of Purchases). Overwrite or delete it before you start for real."
+,
+ASSUMPTIONS,
+• Average cost = (Opening Qty × Opening Rate + all purchase amounts excl. GST) ÷ (Opening Qty + all purchased Qty). Prices are in ? and exclude GST.,
+"• Issues and Returns are valued at the item's CURRENT average cost, so job cost may change slightly if you buy at a new price later.",
+"• Capacity: 200 items, 1,000 purchase rows, 1,000 issue rows, 500 return rows, 300 jobs. Copy the last formula row down if you need more.",
+• Current Stock = Opening Qty + Purchased ? Issued + Returned. Status shows REORDER when stock is at or below the Minimum Stock you set.,
+"• Price rise needed = hardware cost at latest purchase rates minus the cost recorded at issue. It covers hardware ONLY – add your wood, labour and overhead increases separately. Price Trend needs a Date on every purchase.",
+"• Example items, rates and names (HNG-001, Sharma Hardware, Ramesh, Mehta, etc., and the two example purchases) are made-up sample values, not your real data.",

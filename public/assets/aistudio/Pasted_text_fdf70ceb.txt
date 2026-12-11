@@ -1,0 +1,123 @@
+## A. Project Overview
+- **Root:** `C:\xampp\htdocs\My Projects\Webstudio\Live Projects\orderflow-pro_v02`
+- **Architecture:** Vite single-page React app, lazy-loaded feature tabs, TypeScript, Firebase Auth/Firestore/Storage, plus local browser-state persistence.
+- **Environment:** Node 24.15.0, npm 11.12.1. Installed React 19.2.6, Vite 6.4.6, TypeScript 5.8.3, Firebase 13.2.0. `package-lock.json` is present.
+- **Git:** branch `main`; working tree has 10 modified tracked files, 2 untracked tests, and 1 tracked deletion.
+- **TypeScript:** `strict`, `noImplicitAny`, `strictNullChecks`, and unused-code checks are not enabled in `tsconfig.json`. Some requested diagnostic classes therefore are not checked.
+- The active Firebase config imported by the app is the root `firebase-applet-config.json`. The copy under `src` has matching project-identifying fields, though the files are not byte-identical.
+- **AI Studio comparison:** no local file manifest or prior source snapshot was found. `metadata.json` and `firebase-blueprint.json` are not file manifests, so an exact AI Studio comparison is impossible.
+
+## B. Complete File Inventory
+Paths below are workspace-relative. Each grouped row has the same file type and Git status for every path listed.
+
+| File path(s) | File type | Status |
+|---|---|---|
+| `.env.example`, `.gitignore`, `cnc-diff.txt`, `e -File`, `e deploy --only firestorerules,storage`, `eslint.config.mjs`, `FIREBASE_DATABASE_GUIDE.txt`, `Get-ChildItem .playwright-mcp -Recurse -File`, `firebase-applet-config.json`, `index.html`, `metadata.json`, `package-lock.json`, `package.json`, `README.md`, `storage.rules`, `ts-errors.txt`, `tsc-errors.txt`, `tsconfig.json`, `vite.config.ts`, `page-2026-11-22T17-42-49-404Z.yml` | Root config, docs, rules, logs, or other files | Present and tracked |
+| `firebase-blueprint.json`, `firestore.rules` | JSON / Firestore rules | Modified |
+| `cncWorkshopAuditRegression.Test.ts`, `cncWorkshopPhase1.test.ts` | TypeScript tests | Present and untracked |
+| `.env.local`, `console-2026-11-22T17-42-42-740Z.log`, `.gitignore` | Environment / log / ignore file | Present and ignored |
+| `App.tsx`, `utils.ts`, `firebaseService.ts`, `CNCProgramFiles.tsx`, `CNCWorkshopTab.tsx`, `cncDashboardDateFilter.ts`, `cncHelpers.ts`, `cncQueueDateTimeFilter.ts` | TypeScript / TSX | Modified |
+| `config.ts`, `firebase-applet-config.json`, `index.css`, `main.tsx`, `permissions.ts`, `types.ts`, `vite-env.d.ts` | App source / config | Present and tracked |
+| `src/assets/images/Authorized Signatory.png`, `logo.png`, `src/assets/images/UPI QR code.jpeg`, `upi_qr.ts` | Images / TypeScript asset | Present and tracked |
+| `CalendarTab.tsx`, `CarpenterProfileDashboard.tsx`, `CarpenterReportsTab.tsx`, `CloudSyncModal.tsx`, `CNCDateFilterBar.tsx`, `crmCustomerDateFilter.ts`, `CRMTab.tsx`, `CustomersTab.tsx`, `DashboardTab.tsx`, `DateRangeFilter.tsx`, `DetailOrderFormTab.tsx`, `GooglePayModal.tsx`, `LoginScreen.tsx`, `MaterialRequirementPlanning.tsx`, `mrpHelpers.ts`, `NotificationCenter.tsx`, `OrderDetailsPanel.tsx`, `OrderDetailsView.tsx`, `OrderForm.tsx`, `orderHelpers.ts`, `OrderPrintModals.tsx`, `OrderQuotationAccess.tsx`, `orderQuotationHelpers.ts`, `OrdersTab.tsx`, `PaymentPortal.tsx`, `permissions.ts`, `quotationHelpers.tsx`, `SearchableToolSelect.tsx`, `Sidebar.tsx`, `SimulationHUD.tsx`, `TimeWheelPicker.tsx`, `UPISettingsModel.tsx`, `UsersTab.tsx`, `WoodManagementTab.tsx`, `WorkerDashboard.tsx` | React components / TypeScript helpers | Present and tracked |
+| `activityService.ts`, `firebase.ts`, `firebaseStorage.ts`, `store.ts`, `trashService.ts`, `usePreventNumberInputScroll.tsx` | Services / hook | Present and tracked |
+| `src/db/orderIdService.ts` | Firestore order-ID service | **Deleted in Git and absent locally** |
+
+There are **87 local files** outside large directories. Also present: `node_modules` (34,743 files), `dist` (75 generated files), and `.git` (1,554 files). The build refreshed ignored `dist`; no source files were edited.
+
+## C. Files With Errors
+`npx tsc --noEmit` reports **109 errors in 6 files**: 71 in application code and 38 in the two untracked tests. All are TypeScript **errors**, not warnings. The editor diagnostics tool reported none, so the CLI typecheck is the reliable result here.
+
+| File | Errors | Main locations |
+|---|---:|---|
+| `cncWorkshopAuditRegression.Test.ts:10` | 18 | 10, 279, 290, 347, 414, 448, 500, 555, 571, 594, 1087, 1096, 1265, 1282, 1347, 1439, 1448, 1467 |
+| `cncWorkshopPhase1.test.ts:10` | 20 | 10, 159, 205, 235, 243, 280, 372, 425, 434, 508, 521, 567, 603, 617, 631, 660, 687, 723, 724, 798 |
+| `cncDashboardDateFilter.ts:8` | 20 | Missing imports/types and `CNCJob` fields used in metrics, billing, and status audit code |
+| `cncHelpers.ts:374` | 13 | Missing `session_date`, `is_deleted`, and `deleted_at` properties |
+| `cncQueueDateTimeFilter.ts:8` | 8 | Missing payment/reporting types and job/session properties |
+| `CNCWorkshopTab.tsx:14` | 30 | Missing billing types and `CNCJob` properties in UI and save logic |
+
+**Exact diagnostic groups, counts, and explanation:**
+- **TS2305, 14:** `../types` or `./src/types` has no exported member `CNCBillingStatus` (2), `CNCDuplicateCluster` (1), `CNCOperationalTargetSummary` (1), `CNCPaymentMode` (1), `CNCPaymentTransaction` (5), `CNCReportingDateDimension` (3), or `CNCStatusCorrectionAuditPayload` (1). The CNC code and tests import contracts missing from `types.ts:627`.
+- **TS2339, 57:** properties are absent from the declared shared types: `CNCJob.billing_date` (4), `billing_status` (4), `completion_date` (7), `deleted_at` (8), `invoice_ref` (1), `invoiced_amount` (9), `invoiced_at` (4), `invoiced_by` (2), `is_deleted` (8), `paid_amount` (1), `payment_transactions` (3), `status_correction_reason` (1), and `CNCMachineTimeSession.session_date` (5). Example exact message: `Property 'completion_date' does not exist on type 'CNCJob'.`
+- **TS2353, 38:** object literals pass undeclared properties: `billing_status` (4), `completion_date` (21), `is_deleted` (3), `session_date` (9), and `status_correction_reason` (1). Example exact message: `Object literal may only specify known properties, and 'session_date' does not exist in type 'CNCMachineTimeSession'.`
+- **Root cause / affected functionality:** the current CNC implementation, Firestore field contract, and regression fixtures have diverged from the shared TypeScript interfaces. This blocks `tsc` and the configured lint script; it does not prevent Vite’s transpile-only build. The tests execute but are not type-clean.
+- No missing module paths or missing component exports surfaced in the build or these TypeScript diagnostics.
+
+## D. Critical Problems
+1. **P1, backend authorization too broad.** `firestore.rules:65` includes carpenter, polish, QC, and wood-manager roles in `isVerifiedStaff()`. Rules then grant that predicate read and create/update access to records such as orders, customers, and payments (`firestore.rules:845`, `firestore.rules:873`). These roles have narrower UI permissions in `permissions.ts:39`, but UI checks do not protect direct Firestore access. This can expose customer/payment data and permit unauthorized record changes.
+2. **P1 before a public push, personal financial data is hard-coded into client code.** `config.ts:17` includes bank/payment details, and components display them. This is not a Firebase credential, but it is sensitive personal/business information that would become public with a public repository.
+3. **P2, legacy audit-log integrity is not protected.** `firestore.rules:837` lets any signed-in user create an `auditLogs` record without binding the claimed actor to the authenticated user. `LoginScreen.tsx:100` writes client-provided audit identity fields. These records can be forged; update/delete being denied does not prevent forged creates.
+4. **P2, cloud status can be falsely reported as connected.** `firebaseService.ts:62` always returns `true`; its Firestore connectivity probe also swallows errors. The app can mark Firebase connected despite an unreachable or permission-denied Firestore request.
+5. **P2, order article-number collisions are possible under concurrent creation.** `store.ts:627` derives the next serial from client-loaded orders; `App.tsx:941` calls it before saving. Concurrent clients can choose the same article number. Firestore document IDs do not enforce article-number uniqueness.
+6. **P2 conditional onboarding mismatch.** `LoginScreen.tsx:150` treats `admin@bhisesworkshop.com` as the bootstrap account, while the canonical owner in `permissions.ts:13` and Firestore rules is `luceecode@gmail.com`. A fresh database could fail the UI’s intended bootstrap path if the `users` record is absent. Existing production data was not queried, so an actual login failure is unverified.
+7. **P3, missing icon targets.** `index.html:11` references `/assets/logo.png` and `/favicon.ico`, neither exists locally or in Git. The app build does not validate these literal URLs; browser requests will fail.
+
+Firebase’s web API key is in the client config, which is normal for Firebase web apps; access control must come from correctly restricted rules. `.env.local` is ignored and its values were not inspected.
+
+## E. Missing / Deleted / Untracked Files
+- `src/db/orderIdService.ts` is the only tracked deletion. The committed version implemented a Firestore transaction counter with a local-storage fallback. No current source imports or references it; current article numbering uses a different local-state generator. Its deletion should not be assumed intentional or obsolete without confirming the desired ID scheme.
+- Two CNC test files are untracked, so they will not be included in a normal commit unless explicitly added.
+- `assets` is ignored and contains only `.gitignore`; it does not contain the icon assets referenced by `index.html`.
+- No AI Studio manifest/snapshot was found. Exact deleted/changed-file comparison requires that manifest or an exported AI Studio snapshot.
+- `permissions.ts` duplicates the root permissions module and appears to have no imports. The two Firebase config copies also exist; their project-identifying fields match, and the app imports the root one.
+- Furniture Admin and Masale Admin are outbound links in `Sidebar.tsx:230`, not local modules. Work Order is a local draft handoff between `DetailOrderFormTab` and `OrderForm`.
+
+## F. Module-Wise Audit
+| Module | Result |
+|---|---|
+| Dashboard | Present and wired; Vite build succeeds. No dedicated dashboard test suite found. |
+| CRM | Present; includes payment/quotation flows. Not independently runtime-tested. |
+| Orders / Work Order | Present; work-order draft handoff is wired. Article-number concurrency risk noted above. |
+| CNC Workshop | Present; 36 focused regression tests pass. Type contract is broken across implementation and tests. |
+| Customers | Present and wired; Firestore rules grant broader access than the UI role map. |
+| Wood Management / MRP | Present; no dedicated automated module tests found. |
+| Furniture Admin / Masale Admin | External links, not local modules. |
+| Authentication / RBAC | Firebase Auth and mapping are present; backend role scope and bootstrap identity need review. |
+| Trash / Recently Deleted | Service and rules exist; no local list/restore UI caller was found in the app/components search. |
+| Activity Timeline | Atomic write helpers and rules exist. The page-fetch API has no UI consumer found; CRM’s “Recent Activity” is a separate CRM timeline. |
+| Reports / financial calculations | CNC date, KPI, payments, and machine-hour logic covered by the focused tests; other financial/reporting flows lack comparable test coverage. |
+
+## G. Dependency and Reference Audit
+- `npm ls --depth=0` completed with installed versions matching declared semver ranges; no missing or invalid runtime package was reported.
+- `npm run build` resolved the app’s static and lazy imports. No missing import path or component export was identified.
+- `npm run lint` is configured as `tsc --noEmit`, not ESLint. No ESLint executable is installed; `eslint.config.mjs` therefore does not currently provide a runnable lint gate.
+- No `firebase.json`, `firestore.indexes.json`, or local Firebase CLI was found. Deployed index requirements and Firestore rule behavior could not be verified locally.
+- A dedicated circular-dependency or unused-code analysis tool is not configured. `noUnusedLocals` and `noUnusedParameters` are also off.
+
+## H. Build and Test Results
+- `npx tsc --noEmit`: **failed, 109 errors** as detailed above.
+- `npm run lint`: invokes the same TypeScript check; it is not a separate lint run and fails on the same type contract.
+- `npx tsx --test `cncWorkshopPhase1.test.ts` cncWorkshopAuditRegression.Test.ts`: **36 passed, 0 failed**.
+- `npm run build`: **passed** with Vite 6.4.6. Warning: a minified JavaScript chunk exceeds 500 kB; the largest listed chunk is 1,417.70 kB (379.19 kB gzip).
+- Firebase emulator/rules tests: **blocked** because no Firebase project/emulator config or local CLI is present. No production connection or database mutation was performed.
+- `git diff --check`: reports new blank lines at EOF in `cncQueueDateTimeFilter.ts`, `firebaseService.ts`, and `utils.ts`; no source changes were made by this audit.
+
+## I. Recommended Fix Priority
+- **P0:** None confirmed.
+- **P1:** Narrow Firestore reads/writes by role and ownership; remove personal banking details from source before any public push; reconcile CNC types and implementation until `tsc` passes.
+- **P2:** Bind legacy audit records to authenticated identity or retire that write path; resolve bootstrap identity mismatch; make article-number generation concurrency-safe; correct Firebase connected-state reporting.
+- **P3:** Fix missing icon references; add runnable ESLint, test, emulator, and index configuration; split the oversized bundle if performance warrants it.
+- **P4:** Resolve trailing-blank-line warnings and review the unusual tracked command-like filenames before publishing.
+
+## J. Final Project Health
+- **Files inventoried:** 87 local files, plus large-directory counts above.
+- **TypeScript errors:** 109 across 6 files; 71 application and 38 test diagnostics.
+- **Confirmed user-facing/runtime issues:** 2 (false-positive Firebase connected state and missing icon targets).
+- **Security/privacy findings:** 3 (overbroad Firestore access, forgeable legacy audit records, hard-coded personal financial data).
+- **Dependency/import issues:** 0 missing runtime imports/packages found; ESLint tooling is absent.
+- **Missing/deleted tracked files:** 1 (`src/db/orderIdService.ts`).
+- **Tests:** 36 passed, 0 failed; Firebase emulator checks blocked.
+- **Build:** passes, with a large-chunk warning.
+- **GitHub readiness:** **not ready for a public push** until the access rules and exposed financial details are reviewed. Type errors also make the project fail its current typecheck gate. The worktree is dirty, and the two new tests are untracked.
+
+## K. Fix Plan
+1. **Restrict Firestore role access.** Files: `firestore.rules`, `permissions.ts`. Root cause: broad `isVerifiedStaff()` grants. Expected: backend access matches intended roles and record ownership. Dependency: add emulator rule tests first. Risk: high; existing workflows may rely on current permissions.
+2. **Review and remove client-embedded banking details before public release.** Files: `config.ts` and payment UI components. Expected: no personal account details exposed in source history/public bundles. Risk: medium; payment screens need a replacement configuration source.
+3. **Align CNC types with implementation and fixtures.** Files: `types.ts`, the four CNC implementation files, and both test files. Expected: all 109 diagnostics resolved and typecheck becomes a usable gate. Risk: medium; persisted Firestore fields must remain backward compatible.
+4. **Harden audit logging.** Files: `firestore.rules`, `firebaseService.ts`, `LoginScreen.tsx`. Expected: prevent actor impersonation and preserve audit integrity. Risk: medium; existing login telemetry needs a compatible authorized path.
+5. **Unify bootstrap identity and test fresh-project login.** Files: `LoginScreen.tsx`, `permissions.ts`, `firestore.rules`. Expected: consistent owner/bootstrap behavior. Dependency: emulator or staging Auth/Firestore setup. Risk: medium; can affect account onboarding.
+6. **Make article numbers unique across concurrent clients.** Files: `store.ts`, `App.tsx`, and possibly the deleted ID-service design. Expected: no duplicate article numbers during concurrent order creation. Risk: medium; preserve the existing numbering format.
+7. **Complete UI/tooling integration.** Files: `index.html`, activity/trash UI integration, `package.json`, Firebase test/index configuration. Expected: valid icons, intended timeline/trash screens, and repeatable lint/test/rules checks. Risk: low to medium, depending on whether those screens are intended features.
+
+No fixes were implemented, no Firebase data was accessed or mutated, and no deployment or Git staging/commit/push was performed.

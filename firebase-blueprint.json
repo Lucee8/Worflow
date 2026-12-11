@@ -6,17 +6,38 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "description": "Auth UID and unique internal key" },
+        "auth_uid": { "type": "string", "description": "Linked Firebase Auth UID" },
         "name": { "type": "string", "description": "Display name of the artisan or manager" },
         "email": { "type": "string", "description": "Email address for login" },
-        "role": { "type": "string", "enum": ["admin", "carpenter", "polish_person"], "description": "System access control level" },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "manager", "wood_tab_manager", "cnc_workshop", "cnc_manager", "cnc_operator", "carpenter", "polish_person", "qc_staff"], "description": "System access control level" },
         "initials": { "type": "string", "description": "Uppercase abbreviation initials" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "SUSPENDED", "LOCKED"], "description": "Authorization lifecycle status" },
         "is_active": { "type": "boolean", "description": "Active status of the workspace staff" },
+        "password_configured": { "type": "boolean", "description": "Whether Firebase Auth password has been configured" },
+        "activation_status": { "type": "string", "enum": ["PENDING_ACTIVATION", "ACTIVE"], "description": "Operator onboarding activation status" },
+        "google_linked": { "type": "boolean" },
         "last_seen": { "type": "string" },
         "created_at": { "type": "string", "format": "date-time" },
         "created_by": { "type": "string" },
         "phone": { "type": "string" }
       },
-      "required": ["id", "name", "email", "role", "initials", "is_active", "created_at"]
+      "required": ["id", "name", "email", "role", "initials", "status", "created_at"]
+    },
+    "auditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security audit trails logging authentication attempts, access denials, user administration, and sensitive actions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "event_type": { "type": "string", "enum": ["LOGIN_SUCCESS", "LOGIN_DENIED", "ACCESS_DENIED", "USER_CREATED", "USER_UPDATED", "USER_MODIFIED", "USER_DELETED", "ROLE_CHANGED", "PERMISSION_CHANGED", "STATUS_CHANGED", "SENSITIVE_ACTION", "ORDER_DELETED", "PASSWORD_RESET_REQUESTED"] },
+        "user_id": { "type": "string" },
+        "user_email": { "type": "string" },
+        "user_role": { "type": "string" },
+        "target_resource": { "type": "string" },
+        "details": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "event_type", "details", "timestamp"]
     },
     "customer": {
       "title": "Customer",
@@ -197,6 +218,392 @@
         "items": { "type": "array" }
       },
       "required": ["projectId", "items"]
+    },
+    "crmCustomer": {
+      "title": "CRM Customer",
+      "description": "Customer Profile with extended CRM attributes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "companyName": { "type": "string" },
+        "phone": { "type": "string" },
+        "whatsappNumber": { "type": "string" },
+        "email": { "type": "string" },
+        "address": { "type": "string" },
+        "city": { "type": "string" },
+        "state": { "type": "string" },
+        "pinCode": { "type": "string" },
+        "gstNumber": { "type": "string" },
+        "notes": { "type": "string" },
+        "preferredContactMethod": { "type": "string", "enum": ["Phone", "WhatsApp", "Email"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" }
+      },
+      "required": ["id", "name", "phone", "preferredContactMethod", "created_at", "created_by"]
+    },
+    "crmQuotation": {
+      "title": "CRM Quotation",
+      "description": "Bespoke furniture price quote created before order production",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "customer_name": { "type": "string" },
+        "items": { "type": "array" },
+        "totalAmount": { "type": "number" },
+        "validUntil": { "type": "string" },
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["Draft", "Sent", "Approved", "Rejected", "Expired"] },
+        "created_at": { "type": "string" },
+        "created_by": { "type": "string" }
+      },
+      "required": ["id", "customer_id", "customer_name", "items", "totalAmount", "validUntil", "status", "created_at", "created_by"]
+    },
+    "crmFollowUp": {
+      "title": "CRM Follow-up",
+      "description": "Reminders and logs for tracking customer reachouts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "customer_name": { "type": "string" },
+        "date": { "type": "string" },
+        "time": { "type": "string" },
+        "reminder": { "type": "string" },
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["Pending", "Completed"] },
+        "created_at": { "type": "string" },
+        "created_by": { "type": "string" }
+      },
+      "required": ["id", "customer_id", "customer_name", "date", "time", "reminder", "status"]
+    },
+    "crmPayment": {
+      "title": "CRM Payment Progress Tracker",
+      "description": "Advance and balance due transactions mapped to a specific customer profile",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "order_id": { "type": "string" },
+        "advance_paid": { "type": "number" },
+        "balance_due": { "type": "number" },
+        "payment_method": { "type": "string", "enum": ["Cash", "UPI", "Bank Transfer"] },
+        "transaction_id": { "type": "string" },
+        "payment_date": { "type": "string" },
+        "total_amount": { "type": "number" },
+        "pending_amount": { "type": "number" }
+      },
+      "required": ["id", "customer_id", "advance_paid", "balance_due", "payment_method", "payment_date", "total_amount", "pending_amount"]
+    },
+    "crmNote": {
+      "title": "CRM Customer Note",
+      "description": "Interactions logs and internal workshop details",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "author": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "note": { "type": "string" }
+      },
+      "required": ["id", "customer_id", "author", "timestamp", "note"]
+    },
+    "crmAttachment": {
+      "title": "CRM Customer Attachment",
+      "description": "Reference blueprint files, agreements or CAD designs for specific client accounts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "fileName": { "type": "string" },
+        "fileType": { "type": "string" },
+        "fileCategory": { "type": "string", "enum": ["Design Image", "Reference Photo", "PDF", "CAD Drawing", "Invoice", "Agreement"] },
+        "url": { "type": "string" },
+        "uploaded_at": { "type": "string" },
+        "uploaded_by": { "type": "string" }
+      },
+      "required": ["id", "customer_id", "fileName", "fileType", "fileCategory", "url", "uploaded_at", "uploaded_by"]
+    },
+    "crmTimelineEvent": {
+      "title": "CRM Timeline Activity Event",
+      "description": "Audit trails logging system, order, and manual reachout events chronologically",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "type": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "operator": { "type": "string" }
+      },
+      "required": ["id", "customer_id", "type", "title", "description", "timestamp", "operator"]
+    },
+    "cncJob": {
+      "title": "CNC Workshop Job",
+      "description": "Daily CNC carving, cutting, grooving, or relief job record linked to production orders",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "order_id": { "type": "string", "description": "Foreign key to original production order" },
+        "article_no": { "type": "string", "description": "Original order article number" },
+        "customer_name": { "type": "string" },
+        "jobName": { "type": "string", "description": "Dedicated job name entered for the CNC workshop task" },
+        "job_number": { "type": "string", "description": "Sequential CNC job identifier" },
+        "job_date": { "type": "string", "format": "date" },
+        "completion_date": { "type": "string", "format": "date" },
+        "billing_status": { "type": "string", "enum": ["uninvoiced", "invoiced", "partially_paid", "paid"] },
+        "billing_date": { "type": "string", "format": "date" },
+        "invoiced_amount": { "type": "number" },
+        "invoice_ref": { "type": "string" },
+        "invoiced_at": { "type": "string", "format": "date-time" },
+        "invoiced_by": { "type": "string" },
+        "paid_amount": { "type": "number" },
+        "payment_transactions": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "status_correction_reason": { "type": "string" },
+        "status_corrected_by": { "type": "string" },
+        "status_corrected_at": { "type": "string", "format": "date-time" },
+        "date_review_status": { "type": "string", "enum": ["verified", "needs_review"] },
+        "is_deleted": { "type": "boolean" },
+        "deleted_at": { "type": "string", "format": "date-time" },
+        "product_name": { "type": "string" },
+        "material": { "type": "string", "description": "Wood or panel material type" },
+        "dimensions": { "type": "string" },
+        "job_type": { "type": "string", "enum": ["Cutting", "Carving", "Turning", "Pillar", "Jali Cutting", "3D Relief", "Grooving", "Engraving", "Profile Cutting", "Moulding", "Surfacing", "Other"] },
+        "machine_name": { "type": "string", "description": "Assigned machine (Small or Big)" },
+        "tool_id": { "type": "string" },
+        "tool_name": { "type": "string" },
+        "run_time_minutes": { "type": "number" },
+        "design_time_minutes": { "type": "number" },
+        "design_time_value": { "type": "number" },
+        "design_time_unit": { "type": "string" },
+        "completion_time_minutes": { "type": "number" },
+        "completion_time_value": { "type": "number" },
+        "completion_time_unit": { "type": "string" },
+        "start_time": { "type": "string", "description": "24-hour machine start time HH:MM" },
+        "stop_time": { "type": "string", "description": "24-hour machine stop time HH:MM" },
+        "machine_running_time": { "type": "string", "description": "Calculated total running duration HH:MM" },
+        "is_overnight": { "type": "boolean", "description": "Indicates stop time crosses midnight" },
+        "time_sessions": {
+          "type": "array",
+          "description": "Structured list of independent machine running time sessions for this job",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "start_time": { "type": "string" },
+              "stop_time": { "type": "string" },
+              "running_time": { "type": "string" },
+              "duration_minutes": { "type": "number" },
+              "is_overnight": { "type": "boolean" }
+            }
+          }
+        },
+        "operator_id": { "type": "string", "description": "Assigned CNC Operator User ID" },
+        "operator_name": { "type": "string" },
+        "amount": { "type": "number", "description": "CNC Workshop job revenue or rate" },
+        "status": { "type": "string", "enum": ["Pending", "Queued", "In Progress", "Completed", "Rework"] },
+        "notes": { "type": "string" },
+        "design_file": { "type": "string" },
+        "fileName": { "type": "string", "description": "Original file name of the CNC program file (.dxf / .nc)" },
+        "fileUrl": { "type": "string", "description": "Firebase Storage direct download URL of the uploaded program file" },
+        "storagePath": { "type": "string", "description": "Firebase Storage path in format: cnc-programs/{jobId}/{timestamp}_{fileName}" },
+        "fileSize": { "type": "number", "description": "Size of the uploaded program file in bytes" },
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "design_file_url": { "type": "string", "description": "Firebase Storage download URL of the uploaded .dxf or .nc program file" },
+        "design_file_name": { "type": "string", "description": "Original file name of the CNC program file" },
+        "design_file_size": { "type": "number", "description": "Size of the uploaded program file in bytes" },
+        "design_file_uploaded_at": { "type": "string", "format": "date-time" },
+        "program_files_count": { "type": "number", "description": "Total attached program files count" },
+        "image_url": { "type": "string" },
+        "completed_at": { "type": "string" },
+        "created_at": { "type": "string" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "job_date", "job_type", "status", "created_at"]
+    },
+    "cncProgramFile": {
+      "title": "CNC Program File",
+      "description": "Individual .dxf or .nc file metadata associated with a CNC job",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "jobId": { "type": "string", "description": "Actual Firestore CNC job document ID" },
+        "fileName": { "type": "string" },
+        "extension": { "type": "string" },
+        "storagePath": { "type": "string", "description": "Firebase Storage path: cnc-programs/{jobId}/{fileId}/{fileName}" },
+        "fileUrl": { "type": "string", "description": "Firebase Storage direct download URL" },
+        "size": { "type": "number", "description": "File size in bytes" },
+        "description": { "type": "string" },
+        "version": { "type": "number" },
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "uploadedBy": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "previousVersionId": { "type": "string" }
+      },
+      "required": ["id", "jobId", "fileName", "extension", "storagePath", "fileUrl", "size", "version", "uploadedAt", "uploadedBy", "isActive"]
+    },
+    "cncTool": {
+      "title": "CNC Tool & Bit Inventory",
+      "description": "Inventory and usage tracking for CNC router bits and carving tools",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tool_code": { "type": "string" },
+        "name": { "type": "string" },
+        "tool_type": { "type": "string", "enum": ["End Mill", "Ball Nose", "V-Bit", "Tapered Ball", "Surfacing Bit", "Profile Bit", "Engraving Bit", "Other"] },
+        "diameter_mm": { "type": "string" },
+        "shank_mm": { "type": "string" },
+        "quantity_in_stock": { "type": "number" },
+        "reorder_level": { "type": "number" },
+        "condition": { "type": "string", "enum": ["New", "Good", "Fair", "Dull", "Needs Resharpening", "Broken/Retired"] },
+        "total_run_hours": { "type": "number" },
+        "unit_cost": { "type": "number" },
+        "status": { "type": "string", "enum": ["In Service", "In Use", "Spare", "Damaged", "Retired"] },
+        "last_sharpened_date": { "type": "string" },
+        "notes": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "tool_code", "name", "tool_type", "quantity_in_stock", "condition"]
+    },
+    "userAuthMap": {
+      "title": "User Auth Mapping",
+      "description": "Server-referenced mapping between Firebase Auth UID and ERP staff user ID and role",
+      "type": "object",
+      "properties": {
+        "auth_uid": { "type": "string" },
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "status": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["auth_uid", "userId", "role", "status"]
+    },
+    "operatorInvite": {
+      "title": "Operator Activation Invite",
+      "description": "Non-PII staff activation record keyed by SHA-256 hash of lowercase email",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "initials": { "type": "string" },
+        "role": { "type": "string" },
+        "status": { "type": "string" },
+        "password_configured": { "type": "boolean" },
+        "is_operator": { "type": "boolean" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "role", "status"]
+    },
+    "recentlyDeletedItem": {
+      "title": "Recently Deleted Trash Item",
+      "description": "Centralized soft-deleted record envelope with 30-day retention, 1 MB chunk overflow support, and preserved Storage paths",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "module": { "type": "string", "enum": ["orders", "crm", "customers", "cnc_workshop", "wood_management", "mrp", "users"] },
+        "entityType": { "type": "string", "enum": ["order", "customer", "crm_customer", "crm_quotation", "crm_followup", "crm_payment", "crm_note", "crm_attachment", "cnc_job", "cnc_program_file", "cnc_tool", "wood_request", "mrp_hardware", "mrp_wood", "mrp_bom", "user"] },
+        "originalCollection": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "originalId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "parentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayTitle": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "displaySubtitle": { "type": "string", "maxLength": 320 },
+        "snapshotMode": { "type": "string", "enum": ["inline", "chunked"] },
+        "payload": { "type": "object" },
+        "payloadBytes": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "relatedCount": { "type": "number" },
+        "relatedRefs": { "type": "array" },
+        "storagePaths": { "type": "array" },
+        "parentTrashId": { "type": "string", "maxLength": 128 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "deletedByAuthUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deletedByUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deletedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "deletedByEmail": { "type": "string", "maxLength": 180 },
+        "deletedByRole": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "retentionDays": { "type": "number" },
+        "status": { "type": "string", "enum": ["IN_TRASH", "RESTORED", "PURGED"] },
+        "restoredAt": { "type": "string", "format": "date-time" },
+        "restoredByAuthUid": { "type": "string", "maxLength": 128 },
+        "restoredByUserId": { "type": "string", "maxLength": 128 },
+        "restoredByName": { "type": "string", "maxLength": 120 },
+        "restoredByEmail": { "type": "string", "maxLength": 180 },
+        "restoredByRole": { "type": "string", "maxLength": 40 },
+        "restoreTargetId": { "type": "string", "maxLength": 256 },
+        "purgedAt": { "type": "string", "format": "date-time" },
+        "purgedByAuthUid": { "type": "string", "maxLength": 128 },
+        "purgedByUserId": { "type": "string", "maxLength": 128 },
+        "purgedByRole": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "module", "entityType", "originalCollection", "originalId", "displayTitle", "snapshotMode", "payloadBytes", "chunkCount", "relatedCount", "deletedByAuthUid", "deletedByUserId", "deletedByName", "deletedByEmail", "deletedByRole", "deletedAt", "expiresAt", "retentionDays", "status"]
+    },
+    "trashPayloadChunk": {
+      "title": "Trash Payload Chunk",
+      "description": "Segmented serialized snapshot slice for oversized documents (quotations/orders/attachments) exceeding 650 KB",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trashId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "encoding": { "type": "string", "enum": ["utf-8-json-slice"] },
+        "data": { "type": "string", "minLength": 1, "maxLength": 600000 },
+        "byteLength": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "trashId", "chunkIndex", "totalChunks", "encoding", "data", "byteLength", "createdAt"]
+    },
+    "trashRelatedRecord": {
+      "title": "Trash Related Child Record",
+      "description": "Cascaded child document snapshot (statusLogs, payments, programFiles) stored outside parent Trash doc to avoid 1 MB limits",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trashId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "originalCollection": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "originalId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "payload": { "type": "object" },
+        "payloadBytes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "trashId", "entityType", "originalCollection", "originalId", "payload", "payloadBytes", "createdAt"]
+    },
+    "activityEvent": {
+      "title": "Activity Timeline Event",
+      "description": "Append-only cross-module user activity ledger distinguishing SERVER_VERIFIED, RULE_BOUND_MUTATION, and CLIENT_TELEMETRY events",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "module": { "type": "string", "enum": ["auth", "orders", "crm", "customers", "cnc_workshop", "wood_management", "mrp", "users", "settings", "trash"] },
+        "action": { "type": "string", "enum": ["CREATE", "UPDATE", "DELETE", "RESTORE", "PURGE", "STAGE_CHANGE", "STATUS_CHANGE", "ASSIGN", "PAYMENT", "UPLOAD", "EXPORT", "LOGIN", "LOGIN_DENIED", "ACCESS_DENIED"] },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "entityLabel": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "actorAuthUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorEmail": { "type": "string", "maxLength": 180 },
+        "actorRole": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "changes": { "type": "array" },
+        "metadata": { "type": "object" },
+        "proof": { "type": "object" },
+        "verificationStatus": { "type": "string", "enum": ["SERVER_VERIFIED", "RULE_BOUND_MUTATION", "CLIENT_TELEMETRY"] },
+        "source": { "type": "string", "enum": ["web_client", "server_trusted"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "module", "action", "entityType", "entityId", "entityLabel", "actorAuthUid", "actorUserId", "actorName", "actorEmail", "actorRole", "summary", "verificationStatus", "source", "createdAt"]
     }
   },
   "firestore": {
@@ -239,6 +646,74 @@
     "/mrp_project_boms/{projectId}": {
       "schema": "mrp_project_boms",
       "description": "Store custom Bill Of Materials lists per active custom order project"
+    },
+    "/crmCustomers/{customerId}": {
+      "schema": "crmCustomer",
+      "description": "CRM extended customer records"
+    },
+    "/crmQuotations/{quotationId}": {
+      "schema": "crmQuotation",
+      "description": "Bespoke quotations database"
+    },
+    "/crmFollowUps/{followUpId}": {
+      "schema": "crmFollowUp",
+      "description": "Logs for lead and schedule follow-ups"
+    },
+    "/crmPayments/{paymentId}": {
+      "schema": "crmPayment",
+      "description": "Ledger storing advance deposits and balances per customer"
+    },
+    "/crmNotes/{noteId}": {
+      "schema": "crmNote",
+      "description": "Continuous notes log per customer"
+    },
+    "/crmAttachments/{attachmentId}": {
+      "schema": "crmAttachment",
+      "description": "Bespoke design drawings, contracts, and PDFs"
+    },
+    "/crmTimelineEvents/{eventId}": {
+      "schema": "crmTimelineEvent",
+      "description": "Chronological CRM customer action timeline ledger"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "auditLog",
+      "description": "Immutable security and access audit logs"
+    },
+    "/cncJobs/{jobId}": {
+      "schema": "cncJob",
+      "description": "Daily CNC Workshop jobs directory linked to furniture production"
+    },
+    "/cncJobs/{jobId}/programFiles/{fileId}": {
+      "schema": "cncProgramFile",
+      "description": "Subcollection of CNC program files (.dxf/.nc) with version tracking"
+    },
+    "/cncTools/{toolId}": {
+      "schema": "cncTool",
+      "description": "CNC Workshop tools, bits and router inventory roster"
+    },
+    "/userAuthMap/{authUid}": {
+      "schema": "userAuthMap",
+      "description": "Firebase Auth UID to internal staff profile and role lookup"
+    },
+    "/operatorInvites/{inviteId}": {
+      "schema": "operatorInvite",
+      "description": "Hashed email invite metadata for first-time operator/staff activation"
+    },
+    "/recentlyDeleted/{trashId}": {
+      "schema": "recentlyDeletedItem",
+      "description": "Centralized soft-delete Trash items with 30-day retention (Admin/Super Admin read & restore; Super Admin only permanent purge)"
+    },
+    "/recentlyDeleted/{trashId}/chunks/{chunkId}": {
+      "schema": "trashPayloadChunk",
+      "description": "Chunked payload slices for oversized deleted documents under 1 MB Firestore limit"
+    },
+    "/recentlyDeleted/{trashId}/related/{relatedId}": {
+      "schema": "trashRelatedRecord",
+      "description": "Cascaded child record snapshots linked to a parent Trash item"
+    },
+    "/activityTimeline/{activityId}": {
+      "schema": "activityEvent",
+      "description": "Append-only cross-module user activity timeline (Admin/Super Admin readable)"
     }
   }
 }

@@ -1,0 +1,10 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='300' height='100' viewBox='0 0 300 100'>
+  <style>
+    .sig { font-family: 'Brush Script MT', 'Dancing Script', 'Caveat', cursive; font-size: 38px; fill: #1e293b; font-weight: bold; }
+    .sub { font-family: sans-serif; font-size: 11px; fill: #64748b; font-weight: 600; letter-spacing: 1px; }
+  </style>
+  <path d='M 30 55 Q 50 15 70 50 T 110 40 T 140 60 T 180 35 T 220 55 T 260 45' stroke='#1e293b' stroke-width='2.5' fill='none' stroke-linecap='round'/>
+  <text x='40' y='55' class='sig'>Mandar Bhise</text>
+  <line x1='30' y1='70' x2='270' y2='70' stroke='#94a3b8' stroke-width='1' stroke-dasharray='4 2'/>
+  <text x='75' y='86' class='sub'>FOR BHISEZ FURNITURE</text>
+</svg>

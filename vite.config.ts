@@ -10,6 +10,75 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+      dedupe: [
+        'firebase',
+        '@firebase/app',
+        '@firebase/app-types',
+        '@firebase/auth',
+        '@firebase/component',
+        '@firebase/firestore',
+        '@firebase/storage',
+        '@firebase/util',
+      ],
+    },
+    optimizeDeps: {
+      include: [
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'firebase/storage',
+      ],
+    },
+    build: {
+      outDir: 'dist',
+      emptyOutDir: true,
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            const normalizedId = id.replace(/\\/g, '/');
+            if (!normalizedId.includes('node_modules')) return;
+            if (
+              normalizedId.includes('/node_modules/react/') ||
+              normalizedId.includes('/node_modules/react-dom/') ||
+              normalizedId.includes('/node_modules/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
+            if (
+              normalizedId.includes('/node_modules/firebase/firestore') ||
+              normalizedId.includes('/node_modules/@firebase/firestore')
+            ) {
+              return 'vendor-firestore';
+            }
+            if (
+              normalizedId.includes('/node_modules/firebase/') ||
+              normalizedId.includes('/node_modules/@firebase/')
+            ) {
+              return 'vendor-firebase';
+            }
+            if (
+              normalizedId.includes('/node_modules/recharts/') ||
+              normalizedId.includes('/node_modules/d3-') ||
+              normalizedId.includes('/node_modules/victory-vendor/')
+            ) {
+              return 'vendor-charts';
+            }
+            if (
+              normalizedId.includes('/node_modules/motion/') ||
+              normalizedId.includes('/node_modules/framer-motion/')
+            ) {
+              return 'vendor-motion';
+            }
+            if (normalizedId.includes('/node_modules/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (normalizedId.includes('/node_modules/qrcode/')) {
+              return 'vendor-qrcode';
+            }
+          },
+        },
+      },
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

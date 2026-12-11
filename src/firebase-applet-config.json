@@ -1,10 +1,10 @@
 {
-  "projectId": "adroit-acronym-78gvj",
-  "appId": "1:722450408191:web:8049680d3e42f5f9a822ca",
-  "apiKey": "AIzaSyA3fcxLqd3Qa3tqpob4yH-ydj5m27Eq_WA",
-  "authDomain": "adroit-acronym-78gvj.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-616fb863-209c-4164-b31c-b06e6bea41e7",
-  "storageBucket": "adroit-acronym-78gvj.firebasestorage.app",
-  "messagingSenderId": "722450408191",
-  "measurementId": ""
+  "projectId": "myworkshop-orderflow",
+  "appId": "1:203015536706:web:824279ac558d492ed62ddb",
+  "apiKey": "AIzaSyBWX2sv3w66chv0NX7m8jvkrf0f8pusMjo",
+  "authDomain": "myworkshop-orderflow.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "myworkshop-orderflow.firebasestorage.app",
+  "messagingSenderId": "203015536706",
+  "measurementId": "G-NQKX8PMQH4"
 }

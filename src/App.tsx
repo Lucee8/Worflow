@@ -5,95 +5,401 @@
 
 import React from 'react';
 import { motion } from 'motion/react';
-import { loadState, saveState, AppState } from './db/store';
-import { User, Customer, Order, StatusLog, Payment } from './types';
+import { loadState, saveState, AppState, resequenceCRMCustomersInState, generateArticleNumber } from './db/store';
+import { User, Customer, Order, StatusLog, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool } from './types';
+import { allocateQuotationGrandTotalAcrossItems } from './components/orderQuotationHelpers';
 import {
   authenticateFirebase,
+  isDatabasePopulated,
   seedFirestoreIfEmpty,
   syncFirestore,
+  pushAllLocalDataToFirestore,
+  fetchFullFirestoreState,
   saveOrderToFirebase,
+  deleteOrderFromFirebase,
+  fetchOrdersFromFirestore,
+  fetchStatusLogsFromFirestore,
+  fetchPaymentsFromFirestore,
   saveCustomerToFirebase,
+  deleteCustomerFromFirebase,
   saveStatusLogToFirebase,
+  deleteStatusLogFromFirebase,
   savePaymentToFirebase,
+  deletePaymentFromFirebase,
   saveUserToFirebase,
-  deleteUserFromFirebase
+  updateUserLoginMetadataInFirebase,
+  deleteUserFromFirebase,
+  saveAuditLogToFirebase,
+  saveCRMCustomerToFirebase,
+  deleteCRMCustomerFromFirebase,
+  saveCRMQuotationToFirebase,
+  deleteCRMQuotationFromFirebase,
+  saveCRMFollowUpToFirebase,
+  deleteCRMFollowUpFromFirebase,
+  saveCRMPaymentToFirebase,
+  deleteCRMPaymentFromFirebase,
+  saveCRMNoteToFirebase,
+  deleteCRMNoteFromFirebase,
+  saveCRMAttachmentToFirebase,
+  deleteCRMAttachmentFromFirebase,
+  saveCRMTimelineEventToFirebase,
+  syncResequencedCRMCustomersToFirestore,
+  saveCNCJobToFirebase,
+  deleteCNCJobFromFirebase,
+  saveCNCToolToFirebase,
+  deleteCNCToolFromFirebase,
+  syncUserAuthMapToFirebase,
+  syncOperatorInviteToFirebase,
+  deleteOperatorInviteFromFirebase,
+  saveUserWithActivityToFirebase,
+  archiveCustomerPairToTrash,
+  recordClientTelemetryActivity,
 } from './db/firebaseService';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { auth } from './db/firebase';
+import { isAdminRole, isOperatorRole } from './components/cncHelpers';
 
-// Component imports
-import SimulationHUD from './components/SimulationHUD';
+// Startup shell & auth screen imports
 import LoginScreen from './components/LoginScreen';
 import Sidebar from './components/Sidebar';
-import DashboardTab from './components/DashboardTab';
-import OrdersTab from './components/OrdersTab';
-import OrderForm from './components/OrderForm';
-import OrderDetailsView from './components/OrderDetailsView';
-import CalendarTab from './components/CalendarTab';
-import UsersTab from './components/UsersTab';
-import WorkerDashboard from './components/WorkerDashboard';
-import NotificationCenter from './components/NotificationCenter';
-import CustomersTab from './components/CustomersTab';
-import DetailOrderFormTab from './components/DetailOrderFormTab';
-import MaterialRequirementPlanning from './components/MaterialRequirementPlanning';
+import {
+  hasPermission,
+  getDefaultTabForRole,
+  getRoleDisplayName,
+  canMoveModuleRecordToTrash,
+  canSoftDeleteCRMQuotation,
+  canCreateStandaloneOrder,
+} from './permissions';
+import { HardwarePermissionsMap } from './types';
+import { subscribeMyHardwarePermissions } from './db/hardwarePermissionService';
+import { createEmptyHardwarePermissions, hasAnyHardwareViewCapability } from './components/hardwarePermissions';
+import { usePreventNumberInputScroll } from './hooks/usePreventNumberInputScroll';
+
+// Lazy-loaded feature tabs, detail views & modals for code-splitting
+const SimulationHUD = React.lazy(() => import('./components/SimulationHUD'));
+const DashboardTab = React.lazy(() => import('./components/DashboardTab'));
+const OrdersTab = React.lazy(() => import('./components/OrdersTab'));
+const OrderForm = React.lazy(() => import('./components/OrderForm'));
+const OrderDetailsView = React.lazy(() => import('./components/OrderDetailsView'));
+const CalendarTab = React.lazy(() => import('./components/CalendarTab'));
+const UsersTab = React.lazy(() => import('./components/UsersTab'));
+const WorkerDashboard = React.lazy(() => import('./components/WorkerDashboard'));
+const CustomersTab = React.lazy(() => import('./components/CustomersTab'));
+const DetailOrderFormTab = React.lazy(() => import('./components/DetailOrderFormTab'));
+const MaterialRequirementPlanning = React.lazy(() => import('./components/MaterialRequirementPlanning'));
+const HardwareManagementModule = React.lazy(() => import('./components/hardware/HardwareManagementModule'));
+const CRMTab = React.lazy(() => import('./components/CRMTab'));
+const CNCWorkshopTab = React.lazy(() => import('./components/CNCWorkshopTab'));
+const CloudSyncModal = React.lazy(() => import('./components/CloudSyncModal'));
+const PaymentPortal = React.lazy(() => import('./components/PaymentPortal'));
+const CarpenterReportsTab = React.lazy(() => import('./components/CarpenterReportsTab'));
+const WoodManagementTab = React.lazy(() => import('./components/WoodManagementTab'));
+const CarpenterProfileDashboard = React.lazy(() => import('./components/CarpenterProfileDashboard'));
+
+import { formatToDDMMYYYY, reconcileQuotationsAndCustomers, resolveQuotationCustomer, detectCategoryFromFurnitureItem } from './utils';
 
 // Utility icons
-import { HardHat, SlidersHorizontal, Settings as SettingsIcon, ShieldCheck } from 'lucide-react';
+import { HardHat, SlidersHorizontal, Settings as SettingsIcon, ShieldCheck, RefreshCw, Check, Loader2, ShieldAlert } from 'lucide-react';
+
+const TabLoadingFallback: React.FC = () => (
+  <div className="flex items-center justify-center py-16">
+    <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-white border border-stone-200 shadow-xs text-xs font-semibold text-stone-600">
+      <Loader2 size={15} className="animate-spin text-[#593622]" />
+      <span>Loading workspace module...</span>
+    </div>
+  </div>
+);
 
 export default function App() {
+  // Prevent mouse wheel scrolling from modifying focused number inputs
+  usePreventNumberInputScroll();
+
   // Database store loader state (with local cache load)
   const [db, setDb] = React.useState<AppState>(() => loadState());
-  const [currentTab, setCurrentTab] = React.useState<string>('dashboard');
+  const latestDbRef = React.useRef<AppState>(db);
+  latestDbRef.current = db;
+  const [currentTab, setCurrentTab] = React.useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      const t = sp.get('tab');
+      if (t) return t;
+    }
+    return 'dashboard';
+  });
   const [selectedOrderId, setSelectedOrderId] = React.useState<string | null>(null);
+  const [preselectedQuotationId, setPreselectedQuotationId] = React.useState<string | null>(null);
+  const [crmAction, setCrmAction] = React.useState<
+    'add-customer' | 'new-quotation' | 'invoiced-all' | 'invoiced-received' | 'invoiced-due' | null
+  >(null);
+  const [crmDeepLink, setCrmDeepLink] = React.useState<{
+    quoteId: string;
+    mode: 'quotation' | 'invoice';
+    nonce: number;
+  } | null>(null);
+  const [workOrderDraft, setWorkOrderDraft] = React.useState<any>(null);
 
   // Active simulated user session (start as null to show login page by default)
   const [currentUser, setCurrentUser] = React.useState<User | null>(null);
 
+  // Check if URL specifies public Customer Payment Portal (e.g. opened from downloaded PDF invoice)
+  const [isPaymentPortal, setIsPaymentPortal] = React.useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const sp = new URLSearchParams(window.location.search);
+    return sp.has('pay') || sp.has('payment') || window.location.pathname === '/pay';
+  });
+
   // Firebase connection and sync states
   const [firebaseConnected, setFirebaseConnected] = React.useState<boolean>(false);
   const [firebaseSeeding, setFirebaseSeeding] = React.useState<boolean>(false);
+  const [isCloudSyncOpen, setIsCloudSyncOpen] = React.useState<boolean>(false);
+  const [isDeletingOrderId, setIsDeletingOrderId] = React.useState<string | null>(null);
 
-  // Sync with Firestore asynchronously on initialization
+  // Stage 4: Independent Hardware Permissions subscription (always fail-closed default deny)
+  const [hardwarePermissions, setHardwarePermissions] = React.useState<HardwarePermissionsMap>(() =>
+    createEmptyHardwarePermissions()
+  );
+  const [hardwareIsSuperAdmin, setHardwareIsSuperAdmin] = React.useState<boolean>(false);
+  const [hardwarePermissionsLoaded, setHardwarePermissionsLoaded] = React.useState<boolean>(false);
+
   React.useEffect(() => {
-    let unsubscribe: (() => void) | null = null;
-
-    async function initializeSync() {
-      const authenticated = await authenticateFirebase();
-      if (authenticated) {
-        setFirebaseConnected(true);
-        setFirebaseSeeding(true);
-        // Seed if first time setup (empty)
-        await seedFirestoreIfEmpty(db);
-        setFirebaseSeeding(false);
-
-        // Subscribes to snapshotted real-time database updates
-        unsubscribe = syncFirestore(
-          (updatedState) => {
-            setDb((currentDb) => {
-              const nextDb = {
-                ...currentDb,
-                ...updatedState,
-              };
-              saveState(nextDb);
-              return nextDb;
-            });
-          },
-          (error) => {
-            console.error("Firestore sync subscription error:", error);
-          }
-        );
-      }
+    if (!currentUser) {
+      setHardwarePermissions(createEmptyHardwarePermissions());
+      setHardwareIsSuperAdmin(false);
+      setHardwarePermissionsLoaded(true);
+      return;
     }
 
-    initializeSync();
+    setHardwarePermissionsLoaded(false);
+    const unsub = subscribeMyHardwarePermissions(
+      (snap) => {
+        setHardwarePermissions(snap.permissions);
+        setHardwareIsSuperAdmin(snap.isVerifiedSuperAdmin);
+        setHardwarePermissionsLoaded(true);
+      },
+      () => {
+        setHardwarePermissions(createEmptyHardwarePermissions());
+        setHardwareIsSuperAdmin(false);
+        setHardwarePermissionsLoaded(true);
+      }
+    );
 
     return () => {
-      if (unsubscribe) {
-        unsubscribe();
+      unsub();
+    };
+  }, [currentUser?.id]);
+
+  const canAccessTab = React.useCallback(
+    (role: User['role'], tab: string) => {
+      if (tab === 'hardware') {
+        return hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
+      }
+      return hasPermission(role, tab);
+    },
+    [hardwareIsSuperAdmin, hardwarePermissions]
+  );
+
+  // Sync with Firestore asynchronously on user authentication lifecycle & role scope
+  React.useEffect(() => {
+    let unsubscribeFirestore: (() => void) | null = null;
+    let isCancelled = false;
+
+    const detachFirestore = () => {
+      if (unsubscribeFirestore) {
+        unsubscribeFirestore();
+        unsubscribeFirestore = null;
       }
     };
-  }, []);
+
+    const startSyncForAuthenticatedUser = async (firebaseUser: any) => {
+      detachFirestore();
+      if (!currentUser) {
+        setFirebaseConnected(Boolean(firebaseUser));
+        return;
+      }
+      const authenticated = await authenticateFirebase();
+      if (!authenticated || isCancelled || !firebaseUser) return;
+      setFirebaseConnected(true);
+
+      if (isAdminRole(currentUser.role)) {
+        try {
+          const hasRemoteData = await isDatabasePopulated();
+          if (!hasRemoteData && !isCancelled) {
+            const currentLocal = loadState();
+            const hasLocalData =
+              (currentLocal.orders && currentLocal.orders.length > 0) ||
+              (currentLocal.customers && currentLocal.customers.length > 0) ||
+              (currentLocal.crmQuotations && currentLocal.crmQuotations.length > 0) ||
+              (currentLocal.crmCustomers && currentLocal.crmCustomers.length > 0);
+
+            if (hasLocalData) {
+              setFirebaseSeeding(true);
+              await pushAllLocalDataToFirestore(currentLocal);
+              setFirebaseSeeding(false);
+            } else {
+              await seedFirestoreIfEmpty(currentLocal);
+            }
+          }
+        } catch (err) {
+          console.warn("Initial sync check notice:", err);
+        }
+      }
+
+      if (isCancelled) return;
+
+      unsubscribeFirestore = syncFirestore(
+        (updatedState) => {
+          setDb((currentDb) => {
+            const nextDb = { ...currentDb };
+            const preserveIfEmptyKeys = new Set(['users', 'cncTools']);
+            for (const [key, val] of Object.entries(updatedState)) {
+              if (val === undefined) continue;
+              if (Array.isArray(val) && val.length === 0 && preserveIfEmptyKeys.has(key)) {
+                const currentArr = (currentDb as any)[key];
+                if (!currentArr || currentArr.length === 0) {
+                  (nextDb as any)[key] = [];
+                }
+              } else {
+                (nextDb as any)[key] = val;
+              }
+            }
+
+            const reconciled = reconcileQuotationsAndCustomers(nextDb);
+            saveState(reconciled);
+            return reconciled;
+          });
+        },
+        (error) => {
+          console.warn("Firestore sync subscription warning:", error);
+        },
+        { currentUser }
+      );
+    };
+
+    const unsubscribeAuth = onAuthStateChanged(auth, (firebaseUser) => {
+      if (firebaseUser) {
+        startSyncForAuthenticatedUser(firebaseUser);
+      } else {
+        setFirebaseConnected(false);
+        detachFirestore();
+      }
+    });
+
+    if (auth.currentUser && currentUser) {
+      startSyncForAuthenticatedUser(auth.currentUser);
+    }
+
+    return () => {
+      isCancelled = true;
+      unsubscribeAuth();
+      detachFirestore();
+    };
+  }, [currentUser?.id, currentUser?.role]);
+
+  // Handle direct url access with centralized RBAC route protection
+  React.useEffect(() => {
+    const handlePathname = () => {
+      const rawPath = window.location.pathname.replace(/^\//, '').toLowerCase().replace(/[-_]/g, '');
+      if (!rawPath) return;
+
+      const tabMap: Record<string, string> = {
+        carpenterreports: 'carpenter-reports',
+        carpenterreport: 'carpenter-reports',
+        orders: 'orders',
+        detailorderform: 'detail_order_form',
+        detailorder: 'detail_order_form',
+        woodmanagement: 'wood_management',
+        wood: 'wood_management',
+        mrp: 'mrp',
+        hardware: 'hardware',
+        hardwaremanagement: 'hardware',
+        users: 'users',
+        settings: 'settings',
+        crm: 'crm',
+        customers: 'customers',
+        createorder: 'create_order',
+        calendar: 'calendar',
+        dashboard: 'dashboard',
+        myorders: 'my_orders',
+        profile: 'profile',
+      };
+
+      const targetTab = tabMap[rawPath];
+      if (targetTab) {
+        if (currentUser) {
+          if (targetTab === 'hardware' && !hardwarePermissionsLoaded) {
+            setCurrentTab(targetTab);
+          } else if (canAccessTab(currentUser.role, targetTab)) {
+            setCurrentTab(targetTab);
+          } else {
+            console.warn(`Direct URL access to ${targetTab} blocked for role ${currentUser.role}`);
+            setCurrentTab(getDefaultTabForRole(currentUser.role));
+          }
+        } else {
+          setCurrentTab(targetTab);
+        }
+      }
+    };
+    handlePathname();
+    window.addEventListener('popstate', handlePathname);
+    return () => window.removeEventListener('popstate', handlePathname);
+  }, [currentUser, hardwarePermissionsLoaded, canAccessTab]);
+
+  const lastDeniedTabRef = React.useRef<string | null>(null);
+  const logAccessDeniedTelemetry = React.useCallback(
+    (entityType: string, entityId: string, summary: string, targetModule?: string) => {
+      if (!auth.currentUser || !currentUser) return;
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'auth',
+        action: 'ACCESS_DENIED',
+        entityType,
+        entityId,
+        entityLabel: entityId,
+        summary,
+        ...(targetModule ? { metadata: { targetModule } } : {}),
+      }).catch(() => {});
+    },
+    [currentUser]
+  );
+
+  // Enforce route-level and tab-level access control on any state change
+  React.useEffect(() => {
+    if (currentUser) {
+      if (currentTab === 'hardware' && !hardwarePermissionsLoaded) {
+        return;
+      }
+      if (!canAccessTab(currentUser.role, currentTab)) {
+        console.warn(`Unauthorized tab access '${currentTab}' for role '${currentUser.role}'. Enforcing redirect.`);
+        const denialKey = `${currentUser.id}:${currentTab}`;
+        if (lastDeniedTabRef.current !== denialKey) {
+          lastDeniedTabRef.current = denialKey;
+          logAccessDeniedTelemetry(
+            'tab_access',
+            currentTab,
+            `Unauthorized tab access blocked for '${currentTab}' (${currentUser.role})`,
+            currentTab
+          );
+        }
+        const defaultTab = getDefaultTabForRole(currentUser.role);
+        setCurrentTab(defaultTab);
+        setSelectedOrderId(null);
+        return;
+      }
+
+      if (typeof window !== 'undefined' && currentTab !== 'crm') {
+        const url = new URL(window.location.href);
+        url.searchParams.set('tab', currentTab);
+        ['crmTab', 'qTab', 'qSort', 'qAdv', 'qStatus', 'qPay', 'qProd', 'qSearch', 'qDate', 'qFrom', 'qTo', 'qVal', 'qAmt', 'qMin', 'qMax'].forEach(
+          (k) => url.searchParams.delete(k)
+        );
+        window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
+  }, [currentUser, currentTab, hardwarePermissionsLoaded, canAccessTab, logAccessDeniedTelemetry]);
 
   // Save database shifts on mutations
   const updateDbState = (newDb: AppState) => {
+    latestDbRef.current = newDb;
     setDb(newDb);
     saveState(newDb);
   };
@@ -101,13 +407,26 @@ export default function App() {
   // Wire automatic login bypasses when role-swapping in HUD
   const handleHUDUserSwitch = (user: User) => {
     setCurrentUser(user);
-    // Automatically navigate to correct tab
-    if (user.role === 'admin') {
-      setCurrentTab('dashboard');
-    } else {
-      setCurrentTab('my_orders');
-    }
+    const defaultTab = getDefaultTabForRole(user.role);
+    setCurrentTab(defaultTab);
     setSelectedOrderId(null);
+  };
+
+  const [isRestarting, setIsRestarting] = React.useState(false);
+  const [restartStage, setRestartStage] = React.useState(-1);
+
+  const handleRestartApp = () => {
+    setIsRestarting(true);
+    setRestartStage(0);
+    
+    setTimeout(() => setRestartStage(1), 350);
+    setTimeout(() => setRestartStage(2), 700);
+    setTimeout(() => setRestartStage(3), 1050);
+    setTimeout(() => setRestartStage(4), 1400);
+    setTimeout(() => setRestartStage(5), 1750);
+    setTimeout(() => {
+      window.location.reload();
+    }, 2100);
   };
 
   const handleResetDB = () => {
@@ -128,67 +447,154 @@ export default function App() {
   // Trigger login from screen
   const handleLoginSuccess = (matched: User) => {
     const timeString = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-    const dateString = new Date().toLocaleDateString('en-US', { day: 'numeric', month: 'short' });
+    const dateString = formatToDDMMYYYY(new Date());
     const updatedUser: User = {
       ...matched,
-      last_seen: `Today, ${timeString} (${dateString})`
+      last_seen: `Today, ${timeString} (${dateString})`,
     };
 
-    saveUserToFirebase(updatedUser).catch((err) => {
-      console.error("Failed to update last_seen in Firestore:", err);
+    const currentUsers = latestDbRef.current.users || [];
+    const existsInLocal = currentUsers.some((u) => u.id === updatedUser.id);
+    const nextUsers = existsInLocal
+      ? currentUsers.map((u) => (u.id === updatedUser.id ? updatedUser : u))
+      : [...currentUsers, updatedUser];
+    updateDbState({ ...latestDbRef.current, users: nextUsers });
+
+    updateUserLoginMetadataInFirebase(updatedUser.id, {
+      last_seen: updatedUser.last_seen,
+    }).catch((err) => {
+      console.warn("Failed to update last_seen in Firestore:", err);
     });
 
     setCurrentUser(updatedUser);
-    if (matched.role === 'admin') {
-      setCurrentTab('dashboard');
-    } else {
-      setCurrentTab('my_orders');
-    }
+    const urlTab =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('tab')
+        : null;
+    const defaultTab = getDefaultTabForRole(updatedUser.role);
+    setCurrentTab(
+      urlTab === 'hardware' || (urlTab && hasPermission(updatedUser.role, urlTab))
+        ? urlTab
+        : defaultTab
+    );
   };
 
   const handleLogout = () => {
+    signOut(auth).catch(() => {});
     setCurrentUser(null);
     setCurrentTab('dashboard');
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      ['tab', 'crmTab', 'qTab', 'qSort', 'qAdv', 'qStatus', 'qPay', 'qProd', 'qSearch', 'qDate', 'qFrom', 'qTo', 'qVal', 'qAmt', 'qMin', 'qMax'].forEach(
+        (k) => url.searchParams.delete(k)
+      );
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
   };
 
   // Staging CRUD updates actions
-  const handleSaveOrder = (newOrder: Order, newCustomer?: Customer) => {
-    const updatedOrders = [newOrder, ...db.orders];
+  const handleSaveOrder = async (newOrderOrOrders: Order | Order[], newCustomer?: Customer) => {
+    const ordersToAdd = Array.isArray(newOrderOrOrders) ? newOrderOrOrders : [newOrderOrOrders];
+    const currentDb = latestDbRef.current;
+
+    if (currentUser && !canCreateStandaloneOrder(currentUser)) {
+      const eligibleQuoteIds = new Set(
+        (currentDb.crmQuotations || [])
+          .filter((q) => {
+            const st = String(q.status || '').trim().toLowerCase();
+            return st === 'approved' || st === 'invoiced';
+          })
+          .map((q) => q.id.trim().toUpperCase())
+      );
+
+      const hasUnquotedOrder = ordersToAdd.some((order) => {
+        const ref = String(order.quotation_ref || '').trim().toUpperCase();
+        return !ref || !eligibleQuoteIds.has(ref);
+      });
+
+      if (hasUnquotedOrder) {
+        logAccessDeniedTelemetry(
+          'order_create',
+          ordersToAdd[0]?.id || 'standalone',
+          `Standalone unquoted order creation denied for role '${currentUser.role}'`,
+          'create_order'
+        );
+        alert('Permission Denied: Managers can only create Work Orders converted from an Approved or Invoiced CRM quotation.');
+        return;
+      }
+    }
+
+    const updatedOrders = [...ordersToAdd, ...db.orders];
     let updatedCusts = [...db.customers];
     if (newCustomer) {
       updatedCusts = [newCustomer, ...db.customers];
     }
 
-    // Auto log creations phase
-    const log: StatusLog = {
-      id: 'log_' + Math.random().toString(36).substring(2, 9),
-      order_id: newOrder.id,
-      stage: 'Pending',
-      changed_by: currentUser?.id || 'admin',
-      changed_by_name: currentUser?.name || 'Admin',
-      changed_by_role: currentUser?.role || 'admin',
-      timestamp: new Date().toISOString(),
-      note: `Bespoke furniture order registered. Previewing Article Code: ${newOrder.article_no}.`,
-    };
+    let updatedPayments = [...db.payments];
+    const newPayments: Payment[] = [];
+    const newLogs: StatusLog[] = [];
 
-    const updatedLogs = [log, ...db.statusLogs];
+    const firebasePromises: Promise<any>[] = [];
+
+    ordersToAdd.forEach((newOrder) => {
+      if (newOrder.total_amount !== undefined && newOrder.total_amount !== null) {
+        const totalAmt = Number(newOrder.total_amount) || 0;
+        const advPaid = Number(newOrder.advance_paid) || 0;
+        const pid = 'pay_' + Math.random().toString(36).substring(2, 9);
+        const paymentRecord: Payment = {
+          id: pid,
+          order_id: newOrder.id,
+          total_amount: totalAmt,
+          advance_paid: advPaid,
+          balance_due: Math.max(0, totalAmt - advPaid),
+          payment_date: newOrder.order_date || new Date().toISOString().split('T')[0],
+          payment_mode: 'cash',
+          notes: 'Auto-created payment record from Detail Order Form details.',
+          created_by: currentUser?.id || 'admin',
+          created_at: new Date().toISOString(),
+        };
+        newPayments.push(paymentRecord);
+        firebasePromises.push(savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err)));
+      }
+
+      const log: StatusLog = {
+        id: 'log_' + Math.random().toString(36).substring(2, 9),
+        order_id: newOrder.id,
+        stage: 'Pending',
+        changed_by: currentUser?.id || 'admin',
+        changed_by_name: currentUser?.name || 'Admin',
+        changed_by_role: currentUser?.role || 'admin',
+        timestamp: new Date().toISOString(),
+        note: `Bespoke furniture order registered. Article Code: ${newOrder.article_no}.`,
+      };
+      newLogs.push(log);
+      if (!(currentUser && auth.currentUser)) {
+        firebasePromises.push(saveStatusLogToFirebase(log).catch(err => console.error("StatusLog save failed:", err)));
+      }
+      firebasePromises.push(
+        saveOrderToFirebase(newOrder, {
+          actor: currentUser,
+          statusLog: log,
+          isNew: true,
+        }).catch(err => console.error("Order save failed:", err))
+      );
+    });
+
+    if (newCustomer) {
+      firebasePromises.push(saveCustomerToFirebase(newCustomer, currentUser).catch(err => console.error("Customer save failed:", err)));
+    }
 
     updateDbState({
       ...db,
       orders: updatedOrders,
       customers: updatedCusts,
-      statusLogs: updatedLogs,
+      statusLogs: [...newLogs, ...db.statusLogs],
+      payments: [...newPayments, ...db.payments],
     });
 
-    // Write to Firestore asynchronously
-    saveOrderToFirebase(newOrder);
-    if (newCustomer) {
-      saveCustomerToFirebase(newCustomer);
-    }
-    saveStatusLogToFirebase(log);
-
     setCurrentTab('orders'); // Jump back to listings tab
-    alert(`Success: Order registered! Article NO is ${newOrder.article_no}`);
+    const articleSummary = ordersToAdd.map((o) => o.article_no).join(', ');
+    alert(`Success: ${ordersToAdd.length} Work Order(s) registered! Article NO(s): ${articleSummary}`);
   };
 
   const handleUpdateOrder = (updatedOrder: Order, newLog?: StatusLog) => {
@@ -204,15 +610,111 @@ export default function App() {
       statusLogs: freshLogs,
     });
 
-    // Write to Firestore asynchronously
-    saveOrderToFirebase(updatedOrder);
-    if (newLog) {
-      saveStatusLogToFirebase(newLog);
+    // Write to Firestore atomically with activity proof when authenticated
+    saveOrderToFirebase(updatedOrder, {
+      actor: currentUser,
+      statusLog: newLog,
+    }).catch(err => console.error("Failed to update order in Firestore:", err));
+    if (newLog && !(currentUser && auth.currentUser)) {
+      saveStatusLogToFirebase(newLog).catch(err => console.error("Failed to save status log in Firestore:", err));
+    }
+  };
+
+  const handleDeleteOrder = async (orderId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'orders', 'order')) {
+      logAccessDeniedTelemetry('order', orderId, `Permission denied deleting order ${orderId}`, 'orders');
+      alert('Permission Denied: Only Admin and Super Admin can move orders to Recently Deleted.');
+      return;
+    }
+
+    const targetOrder = db.orders.find((o) => o.id === orderId);
+    const label = targetOrder?.article_no ? `order ${targetOrder.article_no}` : "this order";
+    if (
+      !window.confirm(
+        `Move ${label} to Recently Deleted? Related status logs and payments will also be archived and can be restored by an Admin within 30 days.`
+      )
+    ) {
+      return;
+    }
+
+    try {
+      setIsDeletingOrderId(orderId);
+
+      // 1. Archive order + related logs/payments atomically to Recently Deleted Trash
+      await deleteOrderFromFirebase(orderId, currentUser);
+
+      // 2. Optimistically update local state immediately (onSnapshot will also seamlessly sync)
+      updateDbState({
+        ...db,
+        orders: db.orders.filter((o) => o.id !== orderId),
+        statusLogs: db.statusLogs.filter((l) => l.order_id !== orderId),
+        payments: db.payments.filter((p) => p.order_id !== orderId),
+      });
+    } catch (error: any) {
+      console.error("Failed to move order to Recently Deleted:", error);
+      const message = error?.message || "Failed to move order to Recently Deleted. Please check your connection and try again.";
+      alert(`Error deleting order: ${message}`);
+    } finally {
+      setIsDeletingOrderId(null);
+    }
+  };
+
+  const handleSaveCustomerFromDirectory = (cust: Customer, crmCust?: CRMCustomer) => {
+    const updatedCustomers = [cust, ...db.customers.filter((c) => c.id !== cust.id)];
+    const synthesizedCrm: CRMCustomer = crmCust || {
+      id: cust.id,
+      name: cust.name,
+      phone: cust.phone,
+      address: cust.address,
+      notes: cust.notes,
+      preferredContactMethod: cust.whatsapp_opt_in ? 'WhatsApp' : 'Phone',
+      source: 'Walkin',
+      status: 'New Inquiry',
+      created_at: cust.created_at || new Date().toISOString(),
+      created_by: cust.created_by || currentUser?.name || 'Admin',
+    };
+    const updatedCrmCustomers = [synthesizedCrm, ...(db.crmCustomers || []).filter((c) => c.id !== cust.id)];
+
+    updateDbState({
+      ...db,
+      customers: updatedCustomers,
+      crmCustomers: updatedCrmCustomers,
+    });
+
+    saveCustomerToFirebase(cust, currentUser).catch((err) => console.error("Failed saving customer to Firebase:", err));
+    saveCRMCustomerToFirebase(synthesizedCrm, currentUser).catch((err) => console.error("Failed saving CRM customer to Firebase:", err));
+  };
+
+  const handleDeleteCustomer = async (customerId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'customers', 'customer')) {
+      logAccessDeniedTelemetry('customer', customerId, `Permission denied deleting customer ${customerId}`, 'customers');
+      alert('Permission Denied: Only Admin and Super Admin can move customers to Recently Deleted.');
+      return;
+    }
+    if (!window.confirm("Move this customer profile to Recently Deleted? It can be restored by an Admin within 30 days.")) return;
+    const targetId = customerId.trim();
+    try {
+      if (currentUser && auth.currentUser) {
+        await archiveCustomerPairToTrash(targetId, currentUser);
+      } else {
+        await deleteCustomerFromFirebase(targetId);
+        await deleteCRMCustomerFromFirebase(targetId);
+      }
+      const updated = db.customers.filter((c) => c.id !== targetId);
+      const updatedCrm = (db.crmCustomers || []).filter((c) => c && c.id && c.id.trim() !== targetId);
+      updateDbState({
+        ...db,
+        customers: updated,
+        crmCustomers: updatedCrm,
+      });
+    } catch (err: any) {
+      console.error("Failed moving customer to Recently Deleted:", err);
+      alert(`Error deleting customer: ${err?.message || 'Permission or network failure.'}`);
     }
   };
 
   const handleAddPayment = (payment: Payment) => {
-    const existsIdx = db.payments.findIndex(p => p.id === payment.id || p.order_id === payment.order_id);
+    const existsIdx = db.payments.findIndex(p => p.id === payment.id);
     let updatedPayments = [...db.payments];
     if (existsIdx > -1) {
       updatedPayments[existsIdx] = payment;
@@ -224,50 +726,702 @@ export default function App() {
       payments: updatedPayments,
     });
 
-    // Write to Firestore asynchronously
-    savePaymentToFirebase(payment);
+    // Write to Firestore atomically with PAYMENT activity
+    savePaymentToFirebase(payment, currentUser);
   };
 
   const handleAddUser = (newUser: User) => {
     const updatedUsers = [...db.users, newUser];
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'USER_CREATED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `Created authorized user "${newUser.name}" (${newUser.email}) with role ${newUser.role} and status ${newUser.status || 'ACTIVE'}`,
+      timestamp: new Date().toISOString()
+    };
+    const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
     updateDbState({
       ...db,
       users: updatedUsers,
+      auditLogs: updatedAuditLogs,
     });
 
-    // Write to Firestore asynchronously
-    saveUserToFirebase(newUser);
+    if (currentUser) {
+      saveUserWithActivityToFirebase(newUser, currentUser, true).catch(console.error);
+    } else {
+      saveUserToFirebase(newUser);
+    }
+    syncOperatorInviteToFirebase(newUser);
+    saveAuditLogToFirebase(auditLog);
   };
 
   const handleUpdateUser = (updatedUser: User) => {
+    const previousUser = db.users.find((u) => u.id === updatedUser.id);
     const updatedUsers = db.users.map((u) => (u.id === updatedUser.id ? updatedUser : u));
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'USER_MODIFIED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `Modified user "${updatedUser.name}" (${updatedUser.email}) - role: ${updatedUser.role}, status: ${updatedUser.status || 'ACTIVE'}`,
+      timestamp: new Date().toISOString()
+    };
+    const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
     updateDbState({
       ...db,
       users: updatedUsers,
+      auditLogs: updatedAuditLogs,
     });
 
-    // Check if updating currently simulated user
     if (currentUser && currentUser.id === updatedUser.id) {
       setCurrentUser(updatedUser);
     }
 
-    // Write to Firestore asynchronously
-    saveUserToFirebase(updatedUser);
+    if (currentUser) {
+      saveUserWithActivityToFirebase(updatedUser, currentUser, false).catch(console.error);
+    } else {
+      saveUserToFirebase(updatedUser);
+    }
+    syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
+    if (updatedUser.auth_uid) {
+      syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser).catch(() => {});
+    }
+    saveAuditLogToFirebase(auditLog);
   };
 
-  const handleDeleteUser = (userId: string) => {
-    const updatedUsers = db.users.filter((u) => u.id !== userId);
-    updateDbState({
-      ...db,
-      users: updatedUsers,
-    });
-
-    // Logout if user deletes their own current session account
-    if (currentUser && currentUser.id === userId) {
-      handleLogout();
+  const handleDeleteUser = async (userId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'users', 'user')) {
+      logAccessDeniedTelemetry('user', userId, `Permission denied revoking user ${userId}`, 'users');
+      alert('Permission Denied: Only Admin and Super Admin can revoke and archive staff accounts.');
+      return;
     }
 
-    deleteUserFromFirebase(userId).catch(console.error);
+    const targetUser = db.users.find(u => u.id === userId);
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'USER_DELETED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `Revoked user authorization for "${targetUser?.name || userId}" (${targetUser?.email || 'N/A'})`,
+      timestamp: new Date().toISOString()
+    };
+
+    try {
+      await deleteUserFromFirebase(userId, currentUser);
+      if (!(currentUser && auth.currentUser) && targetUser?.email) {
+        deleteOperatorInviteFromFirebase(targetUser.email).catch(console.error);
+      }
+
+      const updatedUsers = db.users.filter((u) => u.id !== userId);
+      const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
+      updateDbState({
+        ...db,
+        users: updatedUsers,
+        auditLogs: updatedAuditLogs,
+      });
+
+      if (currentUser && currentUser.id === userId) {
+        handleLogout();
+      }
+      saveAuditLogToFirebase(auditLog);
+    } catch (err: any) {
+      console.error("Failed archiving user:", err);
+      alert(`Error revoking user: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  // CRM CRUD State Handlers
+  const handleSaveCRMCustomer = (cust: CRMCustomer) => {
+    const exists = db.crmCustomers.some(c => c.id === cust.id);
+    const updated = exists 
+      ? db.crmCustomers.map(c => c.id === cust.id ? cust : c)
+      : [cust, ...db.crmCustomers];
+
+    // Synchronize customer directory
+    const synthesizedCust: Customer = {
+      id: cust.id,
+      name: cust.name,
+      phone: cust.phone,
+      address: [cust.address, cust.city, cust.state, cust.pinCode].filter(Boolean).join(', ') || cust.address,
+      notes: cust.notes || (cust.productRequirement ? `Requirement: ${cust.productRequirement}` : undefined),
+      whatsapp_opt_in: cust.preferredContactMethod === 'WhatsApp' || Boolean(cust.whatsappNumber),
+      created_at: cust.created_at || new Date().toISOString(),
+      created_by: cust.created_by || currentUser?.name || 'Admin',
+    };
+    const updatedCustomers = [synthesizedCust, ...db.customers.filter(c => c.id !== cust.id)];
+
+    updateDbState({ 
+      ...db, 
+      crmCustomers: updated,
+      customers: updatedCustomers,
+    });
+
+    saveCRMCustomerToFirebase(cust, currentUser).catch((err) => console.error("Failed saving CRM customer to Firebase:", err));
+    saveCustomerToFirebase(synthesizedCust, currentUser).catch((err) => console.error("Failed syncing customer to Firebase:", err));
+  };
+
+  const handleDeleteCRMCustomer = async (id: string) => {
+    if (!id) return;
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_customer')) {
+      logAccessDeniedTelemetry('crm_customer', id, `Permission denied deleting CRM customer ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM customers to Recently Deleted.');
+      return;
+    }
+    const targetId = id.trim();
+    try {
+      if (targetId) {
+        if (currentUser && auth.currentUser) {
+          await archiveCustomerPairToTrash(targetId, currentUser);
+        } else {
+          await deleteCRMCustomerFromFirebase(targetId);
+          await deleteCustomerFromFirebase(targetId);
+        }
+      }
+      const updated = (db.crmCustomers || []).filter(c => c && c.id && c.id.trim() !== targetId);
+      const updatedCust = db.customers.filter((c) => c.id !== targetId);
+      updateDbState({ 
+        ...db, 
+        crmCustomers: updated,
+        customers: updatedCust,
+      });
+    } catch (err: any) {
+      console.error("Failed to move CRM customer to Recently Deleted:", err);
+      alert(`Error deleting CRM customer: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  const handleSaveCRMQuotation = (quote: CRMQuotation) => {
+    const currentDb = latestDbRef.current;
+    const custInfo = resolveQuotationCustomer(quote, currentDb.crmCustomers, currentDb.customers);
+    const receivedAmt = Number(quote.received_amount) || 0;
+    const isApproved = quote.status === 'Approved';
+    const isInvoice = !isApproved && (receivedAmt > 0 || quote.status === 'INVOICED' || quote.status === 'Invoiced');
+    const finalStatus = isApproved ? 'Approved' : (isInvoice ? 'INVOICED' : quote.status);
+
+    const sanitizedQuote: CRMQuotation = {
+      ...quote,
+      status: finalStatus,
+      customer_id: custInfo.id || quote.customer_id,
+      customer_name: custInfo.name || quote.customer_name,
+      items: Array.isArray(quote.items) ? quote.items.map((item, idx) => ({
+        ...item,
+        id: item.id || `item_${quote.id}_${idx + 1}`,
+        images: Array.isArray(item.images)
+          ? item.images.map((img: any) => {
+              if (typeof img === 'string') return { url: img, description: '' };
+              if (img && typeof img === 'object' && img.url) return { url: img.url, description: img.description || '' };
+              return null;
+            }).filter(Boolean)
+          : []
+      })) : []
+    };
+
+    const exists = currentDb.crmQuotations.some(q => q.id === sanitizedQuote.id);
+    const updatedQuotations = exists
+      ? currentDb.crmQuotations.map(q => q.id === sanitizedQuote.id ? sanitizedQuote : q)
+      : [sanitizedQuote, ...currentDb.crmQuotations];
+
+    saveCRMQuotationToFirebase(sanitizedQuote, currentUser).catch((err) => console.error("Failed saving quotation to Firebase:", err));
+
+    const grandTotal = Number(sanitizedQuote.totalAmount) || 0;
+
+    // Auto-create or update production orders whenever receivedAmount > 0 (Invoice) or Approved
+    if ((isInvoice || isApproved) && Array.isArray(sanitizedQuote.items) && sanitizedQuote.items.length > 0) {
+      let freshOrders = [...currentDb.orders];
+      let freshPayments = [...currentDb.payments];
+      let freshLogs = [...currentDb.statusLogs];
+      let freshCustomers = [...currentDb.customers];
+      let freshCrmCustomers = [...(currentDb.crmCustomers || [])];
+      let freshCrmPayments = [...(currentDb.crmPayments || [])];
+
+      // Ensure customer exists in db.customers
+      if (!freshCustomers.some(c => c.id === sanitizedQuote.customer_id)) {
+        const newCust: Customer = {
+          id: sanitizedQuote.customer_id,
+          name: sanitizedQuote.customer_name || 'Customer',
+          phone: custInfo.phone || '',
+          address: custInfo.city || custInfo.address || '',
+          notes: custInfo.productRequirement || '',
+          whatsapp_opt_in: true,
+          created_at: new Date().toISOString(),
+          created_by: currentUser?.id || 'admin',
+        };
+        freshCustomers = [newCust, ...freshCustomers];
+        saveCustomerToFirebase(newCust, currentUser).catch(err => console.error("Customer save failed:", err));
+      }
+
+      // Update CRM customer status to Order Confirmed if appropriate
+      const crmCustIdx = freshCrmCustomers.findIndex(c => c.id === sanitizedQuote.customer_id);
+      if (crmCustIdx >= 0 && (!freshCrmCustomers[crmCustIdx].status || freshCrmCustomers[crmCustIdx].status === 'Lead' || freshCrmCustomers[crmCustIdx].status === 'Contacted')) {
+        freshCrmCustomers[crmCustIdx] = {
+          ...freshCrmCustomers[crmCustIdx],
+          status: 'Order Confirmed'
+        };
+        saveCRMCustomerToFirebase(freshCrmCustomers[crmCustIdx], currentUser).catch(err => console.error("CRM Customer save failed:", err));
+      }
+
+      const allocatedItemTotals = allocateQuotationGrandTotalAcrossItems(sanitizedQuote);
+
+      sanitizedQuote.items.forEach((item, idx) => {
+        const itemTotal =
+          allocatedItemTotals[idx] !== undefined
+            ? allocatedItemTotals[idx]
+            : Math.max(0, grandTotal);
+
+        let itemAdvance = 0;
+        if (receivedAmt >= grandTotal && grandTotal > 0) {
+          itemAdvance = itemTotal; // PAID
+        } else if (receivedAmt > 0 && grandTotal > 0) {
+          const ratio = receivedAmt / grandTotal;
+          itemAdvance = Math.round(itemTotal * ratio);
+          // If overall received is less than grand total, ensure item is PARTIAL
+          if (itemAdvance >= itemTotal && receivedAmt < grandTotal) {
+            itemAdvance = Math.max(0, itemTotal - 1);
+          }
+        }
+        const itemBalance = Math.max(0, itemTotal - itemAdvance);
+
+        // Deduplication lookup: Match by quotationRef + productId/itemId
+        const existingOrderIndex = freshOrders.findIndex(o => {
+          const isParentMatch = o.parent_order_id === sanitizedQuote.id || o.quotation_ref === sanitizedQuote.id || o.id === `${sanitizedQuote.id.replace('QT', 'ORD')}-${idx + 1}` || o.id === `${sanitizedQuote.id.replace('QT', 'ORD')}-${item.id}` || o.id === sanitizedQuote.id.replace('QT', 'ORD');
+          const isItemMatch = o.quotation_item_id === item.id || (o as any).item_id === item.id || o.id.endsWith(`-${item.id}`) || o.id.endsWith(`-${idx + 1}`) || (sanitizedQuote.items.length === 1 && (o.parent_order_id === sanitizedQuote.id || o.quotation_ref === sanitizedQuote.id)) || (o.sub_category === item.furnitureItem && (o.parent_order_id === sanitizedQuote.id || o.quotation_ref === sanitizedQuote.id));
+          return isParentMatch && isItemMatch;
+        });
+
+        if (existingOrderIndex >= 0) {
+          // Update existing order while preserving assigned carpenter/progress and historical payment transactions
+          const existing = freshOrders[existingOrderIndex];
+          const existingOrderPayments = freshPayments.filter(p => p.order_id === existing.id);
+          const recordedOrderPaidSum = existingOrderPayments.reduce(
+            (sum, p) => sum + Math.max(0, Number(p.advance_paid) || 0),
+            0
+          );
+          const effectiveOrderAdvance =
+            existingOrderPayments.length > 0 ? recordedOrderPaidSum : itemAdvance;
+
+          const updatedOrder: Order = {
+            ...existing,
+            parent_order_id: sanitizedQuote.id,
+            quotation_ref: sanitizedQuote.id,
+            quotation_item_id: item.id,
+            customer_id: sanitizedQuote.customer_id,
+            sub_category: item.furnitureItem || existing.sub_category,
+            custom_size: item.dimensions || existing.custom_size || 'Custom',
+            material: item.material || existing.material || 'Solid Teak Wood(Sagwan)',
+            no_of_units: Math.max(1, Number(item.quantity) || existing.no_of_units || 1),
+            delivery_date: sanitizedQuote.validUntil || existing.delivery_date,
+            total_amount: itemTotal,
+            advance_paid: effectiveOrderAdvance,
+            special_notes: `Quotation Ref: ${sanitizedQuote.id} | Product: ${item.furnitureItem}`,
+            updated_at: new Date().toISOString(),
+          };
+          freshOrders[existingOrderIndex] = updatedOrder;
+          saveOrderToFirebase(updatedOrder, { actor: currentUser }).catch(err => console.error("Order update failed:", err));
+
+          // Preserve actual recorded historical payment transactions without rewriting or reducing them.
+          // Only create an initial payment log if none exist yet for this order and invoice advance > 0.
+          if (existingOrderPayments.length === 0 && (isInvoice || itemAdvance > 0)) {
+            const paymentRecord: Payment = {
+              id: `pay_${updatedOrder.id}`,
+              order_id: updatedOrder.id,
+              total_amount: itemTotal,
+              advance_paid: itemAdvance,
+              balance_due: itemBalance,
+              payment_date: sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+              payment_mode: 'upi',
+              notes: `Payment for Quotation Invoice ${sanitizedQuote.id} - ${item.furnitureItem}`,
+              created_by: currentUser?.id || 'admin',
+              created_at: new Date().toISOString(),
+            };
+            freshPayments = [paymentRecord, ...freshPayments];
+            savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err));
+          }
+        } else {
+          // Create new order
+          const orderId = sanitizedQuote.items.length > 1
+            ? `${sanitizedQuote.id.replace('QT', 'ORD')}-${idx + 1}`
+            : sanitizedQuote.id.replace('QT', 'ORD');
+
+          const cat = detectCategoryFromFurnitureItem(item.furnitureItem);
+          const artNo = generateArticleNumber(cat, '', freshOrders, currentDb.users, idx);
+
+          const normalizedOrderImages = (item.images || []).map((img: any, imgIdx: number) => ({
+            id: `img_${sanitizedQuote.id}_${item.id || idx}_${imgIdx + 1}`,
+            url: typeof img === 'string' ? img : (img?.url || ''),
+            type: 'Design Reference' as const,
+            uploaded_at: new Date().toISOString(),
+            uploaded_by: sanitizedQuote.created_by || currentUser?.name || 'Admin'
+          })).filter((img: any) => Boolean(img.url));
+
+          const newOrder: Order = {
+            id: orderId,
+            parent_order_id: sanitizedQuote.id,
+            quotation_ref: sanitizedQuote.id,
+            quotation_item_id: item.id,
+            article_no: artNo,
+            customer_id: sanitizedQuote.customer_id,
+            category: cat,
+            sub_category: item.furnitureItem,
+            size: item.dimensions || 'Custom',
+            custom_size: item.dimensions || 'Custom',
+            finish: 'Natural Teak Polish',
+            special_notes: `Quotation Ref: ${sanitizedQuote.id} | Product: ${item.furnitureItem}`,
+            design_type: 'Custom',
+            material: item.material || 'Solid Teak Wood(Sagwan)',
+            color_shade: 'Natural Teak / Walnut',
+            no_of_units: Math.max(1, Number(item.quantity) || 1),
+            carpenter_id: '', // assignedTo = null
+            polish_person_id: '',
+            current_status: 'Pending', // Rule 2 & 6: stage: "Pending"
+            stage: 'Pending',
+            wood_schedule_status: 'Pending',
+            is_delayed: false, // Rule 2 & 6: status: "In Progress"
+            priority: 'normal', // Rule 6: priority = "Normal"
+            order_date: sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+            delivery_date: sanitizedQuote.validUntil || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+            portal_token: Math.random().toString(36).substring(2, 10),
+            portal_token_expires: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+            qr_token: `https://bhisesworkshop.com/order/${orderId}`,
+            created_at: new Date().toISOString(),
+            created_by: sanitizedQuote.created_by || currentUser?.name || 'Admin',
+            images: normalizedOrderImages,
+            total_amount: itemTotal,
+            advance_paid: itemAdvance,
+          };
+
+          freshOrders = [newOrder, ...freshOrders];
+
+          // Create payment record for new order
+          const paymentRecord: Payment = {
+            id: `pay_${orderId}`,
+            order_id: orderId,
+            total_amount: itemTotal,
+            advance_paid: itemAdvance,
+            balance_due: itemBalance,
+            payment_date: sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+            payment_mode: 'upi',
+            notes: `Advance payment for Quotation Invoice ${sanitizedQuote.id} - ${item.furnitureItem}`,
+            created_by: currentUser?.id || 'admin',
+            created_at: new Date().toISOString(),
+          };
+          freshPayments = [paymentRecord, ...freshPayments];
+          savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err));
+
+          // Create status log
+          const log: StatusLog = {
+            id: 'log_' + Math.random().toString(36).substring(2, 9),
+            order_id: orderId,
+            stage: 'Pending',
+            changed_by: currentUser?.id || 'admin',
+            changed_by_name: currentUser?.name || 'Admin',
+            changed_by_role: currentUser?.role || 'admin',
+            timestamp: new Date().toISOString(),
+            note: `Production Order created from Quotation Invoice ${sanitizedQuote.id}. Article: ${artNo}. Item: ${item.furnitureItem}.`,
+          };
+          freshLogs = [log, ...freshLogs];
+          saveOrderToFirebase(newOrder, {
+            actor: currentUser,
+            statusLog: log,
+            isNew: true,
+          }).catch(err => console.error("Order save failed:", err));
+          if (!(currentUser && auth.currentUser)) {
+            saveStatusLogToFirebase(log).catch(err => console.error("StatusLog save failed:", err));
+          }
+        }
+      });
+
+      // Sync CRM payments ledger using latest quotation Grand Total without ever reducing recorded payments
+      const existingCrmPayIdx = freshCrmPayments.findIndex(cp => cp.order_id === sanitizedQuote.id || cp.id === `pay_${sanitizedQuote.id}`);
+      const existingCrmPaid = existingCrmPayIdx >= 0 ? Math.max(0, Number(freshCrmPayments[existingCrmPayIdx].advance_paid) || 0) : 0;
+      const syncedCrmAdvance = Math.max(existingCrmPaid, receivedAmt);
+      const crmPaymentRecord: CRMPayment = {
+        id: existingCrmPayIdx >= 0 ? freshCrmPayments[existingCrmPayIdx].id : `pay_${sanitizedQuote.id}`,
+        customer_id: sanitizedQuote.customer_id,
+        order_id: sanitizedQuote.id,
+        total_amount: grandTotal,
+        advance_paid: syncedCrmAdvance,
+        balance_due: Math.max(0, grandTotal - syncedCrmAdvance),
+        pending_amount: Math.max(0, grandTotal - syncedCrmAdvance),
+        payment_method: existingCrmPayIdx >= 0 ? (freshCrmPayments[existingCrmPayIdx].payment_method || 'UPI') : 'UPI',
+        payment_date: existingCrmPayIdx >= 0
+          ? (freshCrmPayments[existingCrmPayIdx].payment_date || new Date().toISOString().split('T')[0])
+          : (sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0]),
+      };
+      if (existingCrmPayIdx >= 0) {
+        freshCrmPayments[existingCrmPayIdx] = crmPaymentRecord;
+      } else {
+        freshCrmPayments = [crmPaymentRecord, ...freshCrmPayments];
+      }
+      saveCRMPaymentToFirebase(crmPaymentRecord, currentUser).catch(err => console.error("CRM Payment save failed:", err));
+
+      updateDbState({
+        ...currentDb,
+        crmQuotations: updatedQuotations,
+        orders: freshOrders,
+        payments: freshPayments,
+        statusLogs: freshLogs,
+        customers: freshCustomers,
+        crmCustomers: freshCrmCustomers,
+        crmPayments: freshCrmPayments,
+      });
+    } else {
+      updateDbState({ ...currentDb, crmQuotations: updatedQuotations });
+    }
+  };
+
+  const handleDeleteCRMQuotation = async (id: string) => {
+    const targetId = (id || '').trim();
+    if (!targetId) return;
+    if (!canSoftDeleteCRMQuotation(currentUser)) {
+      logAccessDeniedTelemetry('crm_quotation', targetId, `Permission denied deleting quotation ${targetId}`, 'crm');
+      alert('Permission Denied: You are not authorized to move quotations to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMQuotationFromFirebase(targetId, currentUser);
+      setDb((currentDb) => {
+        const updated = (currentDb.crmQuotations || []).filter(
+          q => q && q.id && q.id.trim() !== targetId && (q.customer_name?.trim() || (q.items && q.items.length > 0))
+        );
+        const nextDb = { ...currentDb, crmQuotations: updated };
+        saveState(nextDb);
+        return nextDb;
+      });
+    } catch (err: any) {
+      console.error("Failed to move CRM quotation to Recently Deleted:", err);
+      alert(`Error deleting quotation: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  const handleSaveCRMFollowUp = (item: CRMFollowUp) => {
+    const exists = db.crmFollowUps.some(f => f.id === item.id);
+    const updated = exists
+      ? db.crmFollowUps.map(f => f.id === item.id ? item : f)
+      : [item, ...db.crmFollowUps];
+    updateDbState({ ...db, crmFollowUps: updated });
+    saveCRMFollowUpToFirebase(item, currentUser).catch(console.error);
+  };
+
+  const handleDeleteCRMFollowUp = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_followup')) {
+      logAccessDeniedTelemetry('crm_followup', id, `Permission denied deleting follow-up ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move follow-ups to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMFollowUpFromFirebase(id, currentUser);
+      const updated = db.crmFollowUps.filter(f => f.id !== id);
+      updateDbState({ ...db, crmFollowUps: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM follow-up to Recently Deleted:", err);
+      alert(`Error deleting follow-up: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  const handleSaveCRMPayment = (item: CRMPayment) => {
+    const exists = db.crmPayments.some(p => p.id === item.id);
+    const updated = exists
+      ? db.crmPayments.map(p => p.id === item.id ? item : p)
+      : [item, ...db.crmPayments];
+    updateDbState({ ...db, crmPayments: updated });
+    saveCRMPaymentToFirebase(item, currentUser);
+  };
+
+  const handleDeleteCRMPayment = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_payment')) {
+      logAccessDeniedTelemetry('crm_payment', id, `Permission denied deleting CRM payment ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM payments to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMPaymentFromFirebase(id, currentUser);
+      const updated = db.crmPayments.filter(p => p.id !== id);
+      updateDbState({ ...db, crmPayments: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM payment to Recently Deleted:", err);
+      alert(`Error deleting CRM payment: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  const handleSaveCRMNote = (item: CRMNote) => {
+    const exists = db.crmNotes.some(n => n.id === item.id);
+    const updated = exists
+      ? db.crmNotes.map(n => n.id === item.id ? item : n)
+      : [item, ...db.crmNotes];
+    updateDbState({ ...db, crmNotes: updated });
+    saveCRMNoteToFirebase(item, currentUser).catch(console.error);
+  };
+
+  const handleDeleteCRMNote = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_note')) {
+      logAccessDeniedTelemetry('crm_note', id, `Permission denied deleting CRM note ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM notes to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMNoteFromFirebase(id, currentUser);
+      const updated = db.crmNotes.filter(n => n.id !== id);
+      updateDbState({ ...db, crmNotes: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM note to Recently Deleted:", err);
+      alert(`Error deleting CRM note: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  const handleSaveCRMAttachment = (item: CRMAttachment) => {
+    const exists = db.crmAttachments.some(a => a.id === item.id);
+    const updated = exists
+      ? db.crmAttachments.map(a => a.id === item.id ? item : a)
+      : [item, ...db.crmAttachments];
+    updateDbState({ ...db, crmAttachments: updated });
+    saveCRMAttachmentToFirebase(item, currentUser).catch(console.error);
+  };
+
+  const handleDeleteCRMAttachment = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_attachment')) {
+      logAccessDeniedTelemetry('crm_attachment', id, `Permission denied deleting CRM attachment ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM attachments to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMAttachmentFromFirebase(id, currentUser);
+      const updated = db.crmAttachments.filter(a => a.id !== id);
+      updateDbState({ ...db, crmAttachments: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM attachment to Recently Deleted:", err);
+      alert(`Error deleting CRM attachment: ${err?.message || 'Permission or network failure.'}`);
+    }
+  };
+
+  const handleSaveCRMTimelineEvent = (item: CRMTimelineEvent) => {
+    const exists = db.crmTimelineEvents.some(e => e.id === item.id);
+    const updated = exists
+      ? db.crmTimelineEvents.map(e => e.id === item.id ? item : e)
+      : [item, ...db.crmTimelineEvents];
+    updateDbState({ ...db, crmTimelineEvents: updated });
+    saveCRMTimelineEventToFirebase(item);
+  };
+
+  const handleResequenceCRMCustomers = (): { changesCount: number; idMapping: Record<string, string> } => {
+    const result = resequenceCRMCustomersInState(db);
+    if (result.changesCount > 0) {
+      updateDbState(result.updatedState);
+      syncResequencedCRMCustomersToFirestore(result.idMapping, result.updatedState).catch(console.error);
+    }
+    return { changesCount: result.changesCount, idMapping: result.idMapping };
+  };
+
+  // CNC Workshop Handlers (Jobs & Tooling Inventory)
+  const handleSaveCNCJob = async (job: CNCJob): Promise<void> => {
+    await saveCNCJobToFirebase(job, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const exists = (currentDb.cncJobs || []).some((j) => j.id === job.id);
+    const updatedJobs = exists
+      ? (currentDb.cncJobs || []).map((j) => (j.id === job.id ? job : j))
+      : [job, ...(currentDb.cncJobs || [])];
+
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'STATUS_CHANGED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `${exists ? 'Updated' : 'Recorded'} CNC job "${job.article_no || job.job_number}" (${job.job_type}) - Status: ${job.status}, Machine: ${job.machine_name}, Amount: ₹${job.amount}`,
+      timestamp: new Date().toISOString(),
+    };
+
+    updateDbState({
+      ...currentDb,
+      cncJobs: updatedJobs,
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
+    });
+
+    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+  };
+
+  const handleDeleteCNCJob = async (jobId: string): Promise<void> => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_job') || (currentUser && isOperatorRole(currentUser.role))) {
+      console.warn('Permission Denied: Not authorized to delete CNC job records.');
+      logAccessDeniedTelemetry('cnc_job', jobId, `Permission denied deleting CNC job ${jobId}`, 'cnc_workshop');
+      throw new Error('Permission Denied: You are not authorized to delete CNC job records.');
+    }
+
+    await deleteCNCJobFromFirebase(jobId, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const targetJob = (currentDb.cncJobs || []).find((j) => j.id === jobId);
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'STATUS_CHANGED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `Moved CNC job "${targetJob?.article_no || targetJob?.job_number || jobId}" to Recently Deleted`,
+      timestamp: new Date().toISOString(),
+    };
+
+    const updatedJobs = (currentDb.cncJobs || []).filter((j) => j.id !== jobId);
+    updateDbState({
+      ...currentDb,
+      cncJobs: updatedJobs,
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
+    });
+    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+  };
+
+  const handleSaveCNCTool = async (tool: CNCTool): Promise<void> => {
+    await saveCNCToolToFirebase(tool, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const exists = (currentDb.cncTools || []).some((t) => t.id === tool.id);
+    const updatedTools = exists
+      ? (currentDb.cncTools || []).map((t) => (t.id === tool.id ? tool : t))
+      : [tool, ...(currentDb.cncTools || [])];
+
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'STATUS_CHANGED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `${exists ? 'Updated' : 'Cataloged'} CNC tool "${tool.name}" (${tool.tool_code}) - Condition: ${tool.condition}, Stock: ${tool.quantity_in_stock}`,
+      timestamp: new Date().toISOString(),
+    };
+
+    updateDbState({
+      ...currentDb,
+      cncTools: updatedTools,
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
+    });
+
+    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+  };
+
+  const handleDeleteCNCTool = async (toolId: string): Promise<void> => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_tool')) {
+      logAccessDeniedTelemetry('cnc_tool', toolId, `Permission denied deleting CNC tool ${toolId}`, 'cnc_workshop');
+      throw new Error('Permission Denied: You are not authorized to delete CNC tool records.');
+    }
+
+    await deleteCNCToolFromFirebase(toolId, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const targetTool = (currentDb.cncTools || []).find((t) => t.id === toolId);
+    const auditLog: AuditLog = {
+      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+      event_type: 'STATUS_CHANGED',
+      user_email: currentUser?.email || 'Admin',
+      user_role: currentUser?.role || 'admin',
+      details: `Moved CNC tool "${targetTool?.name || toolId}" (${targetTool?.tool_code || 'N/A'}) to Recently Deleted`,
+      timestamp: new Date().toISOString(),
+    };
+
+    const updatedTools = (currentDb.cncTools || []).filter((t) => t.id !== toolId);
+    updateDbState({
+      ...currentDb,
+      cncTools: updatedTools,
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
+    });
+    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
   // Nav to specific order details tab
@@ -279,17 +1433,33 @@ export default function App() {
   // Production Flag to show/hide Sandbox Simulation controls
   const SHOW_DEBUG_HUD = false;
 
+  // If opened directly from downloaded PDF invoice or external payment link, render Customer Payment Portal
+  if (isPaymentPortal) {
+    return (
+      <React.Suspense fallback={<TabLoadingFallback />}>
+        <PaymentPortal
+          onExit={() => {
+            setIsPaymentPortal(false);
+            window.history.replaceState({}, '', '/');
+          }}
+        />
+      </React.Suspense>
+    );
+  }
+
   // If logged out entirely, render promotional Login Screen
   if (!currentUser) {
     return (
       <div className="min-h-screen bg-stone-100/50 relative">
         {SHOW_DEBUG_HUD && (
-          <SimulationHUD
-            users={db.users}
-            currentUser={null}
-            onUserChange={handleHUDUserSwitch}
-            onReset={handleResetDB}
-          />
+          <React.Suspense fallback={null}>
+            <SimulationHUD
+              users={db.users}
+              currentUser={null}
+              onUserChange={handleHUDUserSwitch}
+              onReset={handleResetDB}
+            />
+          </React.Suspense>
         )}
         <div className="mx-auto transition-all" style={{ maxWidth: simWidth }}>
           <LoginScreen onLoginSuccess={handleLoginSuccess} users={db.users} />
@@ -298,19 +1468,105 @@ export default function App() {
     );
   }
 
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = isAdminRole(currentUser.role);
+  const isManager = currentUser.role === 'manager';
 
   return (
     <div className="min-h-screen bg-stone-100 flex flex-col relative transition-all duration-300">
       
+      {isRestarting && (
+        <div className="fixed inset-0 bg-stone-900/80 backdrop-blur-md z-[9999] flex items-center justify-center p-4">
+          <div className="bg-white max-w-md w-full rounded-2xl border border-stone-200 p-6 shadow-2xl space-y-6 text-left">
+            <div className="flex items-center gap-3">
+              <div className="bg-amber-100 text-[#593622] p-2.5 rounded-xl flex items-center justify-center">
+                <RefreshCw size={20} className="animate-spin text-[#593622]" />
+              </div>
+              <div>
+                <h3 className="font-extrabold text-stone-900 text-sm uppercase tracking-wider">Restarting Workspace</h3>
+                <p className="text-stone-500 text-[11px]">Re-initializing environment state and cache pipelines...</p>
+              </div>
+            </div>
+            
+            <div className="space-y-3 pt-2">
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className={restartStage >= 1 ? "text-[#593622]" : "text-stone-400"}>
+                  Dashboard (Overview of active orders, workers, & workshop)
+                </span>
+                {restartStage > 1 ? (
+                  <Check size={14} className="text-green-600 font-extrabold" />
+                ) : restartStage === 1 ? (
+                  <Loader2 size={14} className="animate-spin text-[#593622]" />
+                ) : (
+                  <span className="w-2.5 h-2.5 rounded-full border border-stone-300" />
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className={restartStage >= 2 ? "text-[#593622]" : "text-stone-400"}>
+                  Financial Ledger Overview
+                </span>
+                {restartStage > 2 ? (
+                  <Check size={14} className="text-green-600 font-extrabold" />
+                ) : restartStage === 2 ? (
+                  <Loader2 size={14} className="animate-spin text-[#593622]" />
+                ) : (
+                  <span className="w-2.5 h-2.5 rounded-full border border-stone-300" />
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className={restartStage >= 3 ? "text-[#593622]" : "text-stone-400"}>
+                  Bespoke CRM (Lead funnels & quotations)
+                </span>
+                {restartStage > 3 ? (
+                  <Check size={14} className="text-green-600 font-extrabold" />
+                ) : restartStage === 3 ? (
+                  <Loader2 size={14} className="animate-spin text-[#593622]" />
+                ) : (
+                  <span className="w-2.5 h-2.5 rounded-full border border-stone-300" />
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className={restartStage >= 4 ? "text-[#593622]" : "text-stone-400"}>
+                  Orders Pipeline
+                </span>
+                {restartStage > 4 ? (
+                  <Check size={14} className="text-green-600 font-extrabold" />
+                ) : restartStage === 4 ? (
+                  <Loader2 size={14} className="animate-spin text-[#593622]" />
+                ) : (
+                  <span className="w-2.5 h-2.5 rounded-full border border-stone-300" />
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className={restartStage >= 5 ? "text-[#593622]" : "text-stone-400"}>
+                  Customer Directory
+                </span>
+                {restartStage > 5 ? (
+                  <Check size={14} className="text-green-600 font-extrabold" />
+                ) : restartStage === 5 ? (
+                  <Loader2 size={14} className="animate-spin text-[#593622]" />
+                ) : (
+                  <span className="w-2.5 h-2.5 rounded-full border border-stone-300" />
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      
       {/* Simulation HUD (Sandbox Controls) */}
       {SHOW_DEBUG_HUD && (
-        <SimulationHUD
-          users={db.users}
-          currentUser={currentUser}
-          onUserChange={handleHUDUserSwitch}
-          onReset={handleResetDB}
-        />
+        <React.Suspense fallback={null}>
+          <SimulationHUD
+            users={db.users}
+            currentUser={currentUser}
+            onUserChange={handleHUDUserSwitch}
+            onReset={handleResetDB}
+          />
+        </React.Suspense>
       )}
 
       {/* Main Sandbox limits wrapper */}
@@ -325,47 +1581,17 @@ export default function App() {
             setCurrentTab(tab);
           }}
           onLogout={handleLogout}
-          notificationsCount={db.orders.filter(o => o.current_status === 'Pending').length}
+          notificationsCount={db.orders.filter(o => normalizeStage(o.current_status || (o as any).stage) === 'Pending').length}
+          hardwarePermissions={hardwarePermissions}
+          hardwareIsSuperAdmin={hardwareIsSuperAdmin}
         />
 
         {/* Dynamic Inner Application Page Canvas */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto pb-20 lg:pb-8">
-          
-          {/* Workshop Live Status Feed Header Row */}
-          <div className="flex justify-between items-center bg-white border border-stone-200/80 rounded-2xl p-4 mb-6 shadow-xs gap-4 workshop-live-feed-header print:hidden">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="bg-amber-100 text-[#593622] p-2.5 rounded-xl hidden sm:flex items-center justify-center">
-                <ShieldCheck size={20} className="stroke-[2.5]" />
-              </div>
-              <div className="min-w-0 text-left">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h4 className="font-extrabold text-[#593622] text-xs uppercase tracking-wider leading-none">Workshop Live Feed</h4>
-                  {firebaseConnected && (
-                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold font-mono tracking-wider uppercase bg-green-500/10 text-green-700 border border-green-500/20">
-                      <span className="h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />
-                      {firebaseSeeding ? "Seeding..." : "Cloud Sync Live"}
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] text-stone-500 mt-1 truncate">
-                  Poller active: Monitoring assignments for <span className="font-semibold text-stone-800">{currentUser.name}</span> ({currentUser.role.replace('_', ' ')})
-                </p>
-              </div>
-            </div>
-            
-            <div className="shrink-0">
-              <NotificationCenter
-                orders={db.orders}
-                currentUser={currentUser}
-                users={db.users}
-                onViewOrder={handleViewOrder}
-                onUpdateOrder={handleUpdateOrder}
-              />
-            </div>
-          </div>
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto pb-6 sm:pb-8">
+          <React.Suspense fallback={<TabLoadingFallback />}>
 
           {/* TAB: DASHBOARD VIEW (Admin Only) */}
-          {currentTab === 'dashboard' && isAdmin && (
+          {currentTab === 'dashboard' && hasPermission(currentUser.role, 'dashboard') && (
             <motion.div
               key="dashboard"
               initial={{ opacity: 0, y: 15 }}
@@ -377,14 +1603,60 @@ export default function App() {
                 users={db.users}
                 customers={db.customers}
                 payments={db.payments}
+                crmQuotations={db.crmQuotations}
+                crmPayments={db.crmPayments}
                 onNavigateTab={(tab) => setCurrentTab(tab)}
+                onViewOrder={handleViewOrder}
+                onQuickCrmAction={(action) => {
+                  setCrmAction(action);
+                  setCurrentTab('crm');
+                }}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: CRM MODULE TAB (Admin & Manager) */}
+          {currentTab === 'crm' && hasPermission(currentUser.role, 'crm') && (
+            <motion.div
+              key="crm"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+            >
+              <CRMTab
+                db={db}
+                onSaveCRMCustomer={handleSaveCRMCustomer}
+                onDeleteCRMCustomer={handleDeleteCRMCustomer}
+                onSaveCRMQuotation={handleSaveCRMQuotation}
+                onDeleteCRMQuotation={handleDeleteCRMQuotation}
+                onSaveCRMFollowUp={handleSaveCRMFollowUp}
+                onDeleteCRMFollowUp={handleDeleteCRMFollowUp}
+                onSaveCRMPayment={handleSaveCRMPayment}
+                onDeleteCRMPayment={handleDeleteCRMPayment}
+                onSaveCRMNote={handleSaveCRMNote}
+                onDeleteCRMNote={handleDeleteCRMNote}
+                onSaveCRMAttachment={handleSaveCRMAttachment}
+                onDeleteCRMAttachment={handleDeleteCRMAttachment}
+                onSaveCRMTimelineEvent={handleSaveCRMTimelineEvent}
+                onSaveOrder={handleSaveOrder}
+                currentUser={currentUser}
+                users={db.users}
+                onResequenceCRMCustomers={handleResequenceCRMCustomers}
+                onApproveQuotation={(quote) => {
+                  setPreselectedQuotationId(quote.id);
+                  setCurrentTab('detail_order_form');
+                }}
+                crmAction={crmAction}
+                onResetCrmAction={() => setCrmAction(null)}
+                crmDeepLink={crmDeepLink}
+                onResetCrmDeepLink={() => setCrmDeepLink(null)}
                 onViewOrder={handleViewOrder}
               />
             </motion.div>
           )}
 
-          {/* TAB: ORDERS DIRECTORY LISTINGS (Admin Only) */}
-          {currentTab === 'orders' && isAdmin && (
+          {/* TAB: ORDERS DIRECTORY LISTINGS (Admin & Manager) */}
+          {currentTab === 'orders' && hasPermission(currentUser.role, 'orders') && (
             <motion.div
               key="orders"
               initial={{ opacity: 0, y: 15 }}
@@ -396,15 +1668,23 @@ export default function App() {
                 users={db.users}
                 customers={db.customers}
                 payments={db.payments}
+                statusLogs={db.statusLogs}
+                crmQuotations={db.crmQuotations}
+                crmCustomers={db.crmCustomers}
+                crmPayments={db.crmPayments}
+                currentUser={currentUser}
                 onViewOrder={handleViewOrder}
+                onUpdateOrder={handleUpdateOrder}
                 onNavigateTab={(tab) => setCurrentTab(tab)}
                 isAdmin={isAdmin}
+                onDeleteOrder={handleDeleteOrder}
+                isDeletingOrderId={isDeletingOrderId}
               />
             </motion.div>
           )}
 
           {/* TAB: CUSTOMER PROFILES PIPELINES & HISTORY (Admin Only) */}
-          {currentTab === 'customers' && isAdmin && (
+          {currentTab === 'customers' && hasPermission(currentUser.role, 'customers') && (
             <motion.div
               key="customers"
               initial={{ opacity: 0, y: 15 }}
@@ -417,30 +1697,97 @@ export default function App() {
                 payments={db.payments}
                 users={db.users}
                 onViewOrder={handleViewOrder}
+                crmQuotations={db.crmQuotations}
+                crmPayments={db.crmPayments}
+                onDeleteCustomer={handleDeleteCustomer}
+                onSaveCustomer={handleSaveCustomerFromDirectory}
+                currentUser={currentUser}
+                onNavigateTab={(tab) => setCurrentTab(tab as any)}
               />
             </motion.div>
           )}
 
-          {/* TAB: CREATE NEW CUSTOM SERIAL ORDER (Wizard Form, Admin Only) */}
-          {currentTab === 'create_order' && isAdmin && (
+          {/* TAB: WOOD MANAGEMENT REQUIREMENT REQUESTS (Admin & Wood Tab Manager) */}
+          {currentTab === 'wood_management' && hasPermission(currentUser.role, 'wood_management') && (
+            <motion.div
+              key="wood_management"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+            >
+              <WoodManagementTab
+                orders={db.orders}
+                customers={db.customers}
+                onOrderUpdate={handleUpdateOrder}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: CNC WORKSHOP (Admin & CNC Manager) */}
+          {currentTab === 'cnc_workshop' && hasPermission(currentUser.role, 'cnc_workshop') && (
+            <motion.div
+              key="cnc_workshop"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+            >
+              <CNCWorkshopTab
+                orders={db.orders}
+                customers={db.customers}
+                users={db.users}
+                currentUser={currentUser!}
+                cncJobs={db.cncJobs || []}
+                cncTools={db.cncTools || []}
+                statusLogs={db.statusLogs || []}
+                onSaveJob={handleSaveCNCJob}
+                onDeleteJob={handleDeleteCNCJob}
+                onSaveTool={handleSaveCNCTool}
+                onDeleteTool={handleDeleteCNCTool}
+                onUpdateOrder={handleUpdateOrder}
+                onAddUser={handleAddUser}
+                onUpdateUser={handleUpdateUser}
+                onDeleteUser={handleDeleteUser}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: CREATE NEW CUSTOM SERIAL ORDER (Wizard Form, Admin & Manager) */}
+          {currentTab === 'create_order' && hasPermission(currentUser.role, 'create_order') && (
             <motion.div
               key="create_order"
               initial={{ opacity: 0, y: 15 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3, ease: 'easeOut' }}
             >
-              <OrderForm
+               <OrderForm
                 orders={db.orders}
                 users={db.users}
                 customers={db.customers}
-                onSave={handleSaveOrder}
-                onCancel={() => setCurrentTab('orders')}
+                currentUser={currentUser}
+                crmQuotations={db.crmQuotations}
+                onOpenDetailOrderForm={(quotationId) => {
+                  if (quotationId) {
+                    setPreselectedQuotationId(quotationId);
+                  }
+                  setCurrentTab('detail_order_form');
+                }}
+                onOpenCRM={() => setCurrentTab('crm')}
+                onSave={(newOrder, newCustomer) => {
+                  handleSaveOrder(newOrder, newCustomer);
+                  setWorkOrderDraft(null);
+                }}
+                onCancel={() => {
+                  setWorkOrderDraft(null);
+                  setCurrentTab('orders');
+                }}
+                initialDraft={workOrderDraft}
+                onClearDraft={() => setWorkOrderDraft(null)}
               />
             </motion.div>
           )}
 
           {/* TAB: CALENDAR DEADLINES TRACKING (Admin Only) */}
-          {currentTab === 'calendar' && isAdmin && (
+          {currentTab === 'calendar' && hasPermission(currentUser.role, 'calendar') && (
             <motion.div
               key="calendar"
               initial={{ opacity: 0, y: 15 }}
@@ -457,7 +1804,7 @@ export default function App() {
           )}
 
           {/* TAB: TEAM MEMBERS DIRECTORY ROSTERS (Admin Only) */}
-          {currentTab === 'users' && isAdmin && (
+          {currentTab === 'users' && hasPermission(currentUser.role, 'users') && (
             <motion.div
               key="users"
               initial={{ opacity: 0, y: 15 }}
@@ -466,6 +1813,7 @@ export default function App() {
             >
               <UsersTab
                 users={db.users}
+                auditLogs={db.auditLogs || []}
                 onAddUser={handleAddUser}
                 onUpdateUser={handleUpdateUser}
                 onDeleteUser={handleDeleteUser}
@@ -474,31 +1822,21 @@ export default function App() {
             </motion.div>
           )}
 
-          {/* TAB: REPORTS GRAPHS VIEW (Simulated, Admin Only) */}
-          {currentTab === 'reports' && isAdmin && (
+          {/* TAB: CARPENTER REPORTS VIEW (Admin Only) */}
+          {currentTab === 'carpenter-reports' && hasPermission(currentUser.role, 'carpenter-reports') && (
             <motion.div
-              key="reports"
+              key="carpenter-reports"
               initial={{ opacity: 0, y: 15 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3, ease: 'easeOut' }}
               className="space-y-6"
             >
-              <div>
-                <h1 className="text-2xl font-black text-stone-900 tracking-tight font-display">Workshop Reports</h1>
-                <p className="text-stone-500 text-xs">Deep dive monthly volume logs and staff workload capacities</p>
-              </div>
-              <div className="bg-white p-12 text-center rounded-2xl border border-stone-200">
-                <SlidersHorizontal size={28} className="mx-auto text-stone-300 mb-2" />
-                <p className="text-xs font-bold text-stone-550">Analytical dashboards are loaded automatically inside the workshop database.</p>
-                <button onClick={() => setCurrentTab('dashboard')} className="mt-4 px-4 py-1.5 bg-[#593622] hover:bg-[#402414] text-white font-bold text-xs rounded-xl">
-                  Go back to Dashboard
-                </button>
-              </div>
+              <CarpenterReportsTab db={db} currentUser={currentUser!} />
             </motion.div>
           )}
 
           {/* TAB: SETTINGS & PARAMETERS (Simulated, Admin Only) */}
-          {currentTab === 'settings' && isAdmin && (
+          {currentTab === 'settings' && hasPermission(currentUser.role, 'settings') && (
             <motion.div
               key="settings"
               initial={{ opacity: 0, y: 15 }}
@@ -529,11 +1867,27 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              <div className="bg-white p-6 rounded-2xl border border-stone-200 space-y-4">
+                <strong className="text-[#593622] text-xs block font-extrabold uppercase tracking-wider">System Control & Refresh</strong>
+                <p className="text-stone-500 text-xs">
+                  Reload the application engine and reinitialize all primary interface modules, live feeds, and caches.
+                </p>
+                <div className="pt-2">
+                  <button
+                    onClick={handleRestartApp}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#593622] hover:bg-[#402414] active:scale-[0.98] text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-xs transition cursor-pointer"
+                  >
+                    <RefreshCw size={13} className="animate-spin-slow" />
+                    Restart App
+                  </button>
+                </div>
+              </div>
             </motion.div>
           )}
 
-          {/* TAB: DETAIL ORDER FORM (Admin Only) */}
-          {currentTab === 'detail_order_form' && isAdmin && (
+          {/* TAB: DETAIL ORDER FORM (Admin & Manager) */}
+          {currentTab === 'detail_order_form' && hasPermission(currentUser.role, 'detail_order_form') && (
             <motion.div
               key="detail_order_form"
               initial={{ opacity: 0, y: 15 }}
@@ -545,12 +1899,21 @@ export default function App() {
                 customers={db.customers}
                 users={db.users}
                 payments={db.payments}
+                crmQuotations={db.crmQuotations}
+                crmCustomers={db.crmCustomers}
+                crmAttachments={db.crmAttachments}
+                preselectedQuotationId={preselectedQuotationId}
+                onClearPreselectedQuotation={() => setPreselectedQuotationId(null)}
+                onSendToWorkOrder={(draft) => {
+                  setWorkOrderDraft(draft);
+                  setCurrentTab('create_order');
+                }}
               />
             </motion.div>
           )}
 
           {/* TAB: MATERIAL REQUIREMENT PLANNING (MRP) (Admin Only) */}
-          {currentTab === 'mrp' && isAdmin && (
+          {currentTab === 'mrp' && hasPermission(currentUser.role, 'mrp') && (
             <motion.div
               key="mrp"
               initial={{ opacity: 0, y: 15 }}
@@ -562,12 +1925,34 @@ export default function App() {
                 orders={db.orders}
                 customers={db.customers}
                 onOrderUpdate={handleUpdateOrder}
+                currentUser={currentUser}
+                hardwarePermissions={hardwarePermissions}
+                hardwareIsSuperAdmin={hardwareIsSuperAdmin}
               />
             </motion.div>
           )}
 
-          {/* TAB: WORKER ASSIGNED WORKBENCH (Carpenter or Polish Person Only) */}
-          {currentTab === 'my_orders' && !isAdmin && (
+          {/* TAB: INDEPENDENT HARDWARE MANAGEMENT MODULE (Granted Hardware capabilities) */}
+          {currentTab === 'hardware' && (hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions)) && (
+            <motion.div
+              key="hardware"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+            >
+              <HardwareManagementModule
+                orders={db.orders}
+                customers={db.customers}
+                selectedOrderId={selectedOrderId || undefined}
+                currentUser={currentUser}
+                permissions={hardwarePermissions}
+                isSuperAdmin={hardwareIsSuperAdmin}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: WORKER ASSIGNED WORKBENCH (Carpenter, Polish Person, QC Staff) */}
+          {currentTab === 'my_orders' && hasPermission(currentUser.role, 'my_orders') && (
             <motion.div
               key="my_orders"
               initial={{ opacity: 0, y: 15 }}
@@ -576,57 +1961,50 @@ export default function App() {
             >
               <WorkerDashboard
                 currentUser={currentUser}
+                users={db.users}
                 orders={db.orders}
                 customers={db.customers}
                 statusLogs={db.statusLogs}
                 onUpdateOrder={handleUpdateOrder}
+                onDeleteOrder={handleDeleteOrder}
+                onAddOrder={handleSaveOrder}
               />
             </motion.div>
           )}
 
-          {/* TAB: PROFILE PAGE (Carpenter or Polish Person Only) */}
-          {currentTab === 'profile' && !isAdmin && (
+          {/* TAB: PROFILE PAGE (Carpenter / Worker Profile Dashboard) */}
+          {currentTab === 'profile' && hasPermission(currentUser.role, 'profile') && (
             <motion.div
               key="profile"
               initial={{ opacity: 0, y: 15 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3, ease: 'easeOut' }}
-              className="space-y-6"
             >
-              <div>
-                <h1 className="text-2xl font-black text-stone-900 tracking-tight font-display">My Team Member Settings</h1>
-                <p className="text-stone-500 text-xs">Review personal workload, telephone details, and workshop credentials</p>
-              </div>
-              <div className="bg-white p-5 rounded-2xl border border-stone-250 max-w-sm space-y-3">
-                <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 bg-amber-500 font-extrabold text-[#1a110a] text-sm tracking-wide rounded-full flex items-center justify-center">
-                    {currentUser.initials}
-                  </div>
-                  <div>
-                    <strong className="text-stone-900 text-xs text-sm block font-bold">{currentUser.name}</strong>
-                    <span className="text-[10px] uppercase font-mono text-stone-450 block font-black">{currentUser.role.replace('_', ' ')}</span>
-                  </div>
-                </div>
-                <div className="text-xs space-y-1 text-stone-500 border-t pt-3 font-sans">
-                  <div className="flex justify-between">
-                    <span>Active Level:</span>
-                    <strong className="text-green-600">ACTIVE</strong>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Contact Line:</span>
-                    <strong className="text-stone-800">{currentUser.phone || '—'}</strong>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Assigned Serial initials:</span>
-                    <strong className="text-stone-900 font-mono">{currentUser.initials}</strong>
-                  </div>
-                </div>
-              </div>
+              <CarpenterProfileDashboard
+                currentUser={currentUser}
+                users={db.users}
+                orders={db.orders}
+                customers={db.customers}
+                statusLogs={db.statusLogs}
+                onRefresh={() => {
+                  const unsub = syncFirestore(
+                    (remoteData) => {
+                      setDb((prev) => ({ ...prev, ...remoteData }));
+                      setTimeout(() => unsub(), 50);
+                    },
+                    (err) => {
+                      console.error(err);
+                      setTimeout(() => unsub(), 50);
+                    },
+                    { currentUser }
+                  );
+                }}
+              />
             </motion.div>
           )}
 
-          {/* SUB-VIEW TAB (Admin Only / Deep view): FULL SPEC SHEET & DETAILS */}
-          {currentTab === 'order_details' && selectedOrderId && (
+          {/* SUB-VIEW TAB: FULL SPEC SHEET & DETAILS */}
+          {currentTab === 'order_details' && selectedOrderId && hasPermission(currentUser.role, 'order_details') && (
             <motion.div
               key="order_details"
               initial={{ opacity: 0, y: 15 }}
@@ -638,17 +2016,67 @@ export default function App() {
                 orders={db.orders}
                 users={db.users}
                 customers={db.customers}
+                crmCustomers={db.crmCustomers}
+                crmQuotations={db.crmQuotations}
+                crmPayments={db.crmPayments}
                 statusLogs={db.statusLogs}
                 payments={db.payments}
                 onBack={() => {
                   setSelectedOrderId(null);
-                  setCurrentTab(isAdmin ? 'orders' : 'my_orders');
+                  setCurrentTab(getDefaultTabForRole(currentUser.role));
                 }}
                 onUpdateOrder={handleUpdateOrder}
                 onAddPayment={handleAddPayment}
+                onNavigateToCRMQuotation={(quoteId, mode) => {
+                  setCrmDeepLink({ quoteId, mode: mode || 'quotation', nonce: Date.now() });
+                  setCurrentTab('crm');
+                }}
                 currentUser={currentUser}
               />
             </motion.div>
+          )}
+
+          {/* FALLBACK / ACCESS DENIED SCREEN */}
+          {!canAccessTab(currentUser.role, currentTab) &&
+            currentTab !== 'order_details' &&
+            !(currentTab === 'hardware' && !hardwarePermissionsLoaded) && (
+            <motion.div
+              key="access_denied"
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              className="bg-white rounded-2xl border border-rose-200 p-8 text-center space-y-4 max-w-lg mx-auto my-12 shadow-sm"
+            >
+              <div className="h-14 w-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-100">
+                <ShieldAlert size={28} />
+              </div>
+              <div>
+                <h3 className="text-lg font-black text-stone-900 font-display">Access Restricted</h3>
+                <p className="text-stone-500 text-xs mt-1">
+                  Your role (<strong className="text-stone-800 uppercase">{getRoleDisplayName(currentUser.role)}</strong>) does not have permission to access the requested module.
+                </p>
+              </div>
+              <button
+                onClick={() => setCurrentTab(getDefaultTabForRole(currentUser.role))}
+                className="bg-[#593622] hover:bg-[#402414] text-white text-xs font-bold px-5 py-2.5 rounded-xl shadow transition cursor-pointer"
+              >
+                Go to Authorized Workspace
+              </button>
+            </motion.div>
+          )}
+
+          </React.Suspense>
+
+          {/* CLOUD SYNC & BACKUP MODAL */}
+          {isCloudSyncOpen && (
+            <React.Suspense fallback={null}>
+              <CloudSyncModal
+                isOpen={isCloudSyncOpen}
+                onClose={() => setIsCloudSyncOpen(false)}
+                db={db}
+                onDbUpdate={updateDbState}
+                firebaseConnected={firebaseConnected}
+              />
+            </React.Suspense>
           )}
 
         </main>

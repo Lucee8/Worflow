@@ -4,15 +4,17 @@
  */
 
 import React from 'react';
-import { Customer, User, Order, OrderPriority, OrderStage } from '../types';
+import { Customer, User, Order, OrderPriority, OrderStage, CRMQuotation, normalizeStage } from '../types';
 import { generateUUID, generateArticleNumber } from '../db/store';
+import { generateNewOrderNo } from '../utils';
+import { canCreateStandaloneOrder } from '../permissions';
 import { 
   Users, 
   HelpCircle, 
   Search, 
   UserPlus, 
   Image as ImageIcon, 
-  Trash2, 
+  Trash2,   
   Calendar, 
   Copy, 
   Check, 
@@ -22,7 +24,8 @@ import {
   Minus,
   Camera,
   UploadCloud,
-  Video
+  Video,
+  Cpu
 } from 'lucide-react';
 
 // Preset photos for workshop previews
@@ -91,12 +94,31 @@ interface OrderFormProps {
   customers: Customer[];
   users: User[];
   orders: Order[];
-  onSave: (newOrder: Order, newCustomer?: Customer) => void;
+  onSave: (newOrder: Order | Order[], newCustomer?: Customer) => void;
   onCancel: () => void;
+  initialDraft?: any | null;
+  onClearDraft?: () => void;
+  currentUser?: User | null;
+  crmQuotations?: CRMQuotation[];
+  onOpenDetailOrderForm?: (quotationId?: string) => void;
+  onOpenCRM?: () => void;
 }
 
-export default function OrderForm({ customers, users, orders, onSave, onCancel }: OrderFormProps) {
+export default function OrderForm({ 
+  customers, 
+  users, 
+  orders, 
+  onSave, 
+  onCancel,
+  initialDraft = null,
+  onClearDraft,
+  currentUser = null,
+  crmQuotations = [],
+  onOpenDetailOrderForm,
+  onOpenCRM,
+}: OrderFormProps) {
   const [step, setStep] = React.useState(1);
+  const allowStandaloneOrder = currentUser ? canCreateStandaloneOrder(currentUser) : true;
 
   // Filter lists
   const activeCarpenters = users.filter((u) => u.role === 'carpenter' && u.is_active);
@@ -104,7 +126,7 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
 
   // Helper workload count
   const getWorkload = (userId: string) => {
-    return orders.filter((o) => (o.carpenter_id === userId || o.polish_person_id === userId) && o.current_status !== 'Ready to Dispatch').length;
+    return orders.filter((o) => (o.carpenter_id === userId || o.polish_person_id === userId) && !['Delivery', 'Ready to Dispatch', 'Ready To Dispatch', 'Dispatched'].includes(normalizeStage(o.current_status))).length;
   };
 
   // --- STEP 1: PRODUCT STATE ---
@@ -118,6 +140,7 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
   const [colorShade, setColorShade] = React.useState('Walnut');
   const [noOfUnits, setNoOfUnits] = React.useState(1);
   const [specialNotes, setSpecialNotes] = React.useState('');
+  const [requiresCnc, setRequiresCnc] = React.useState<boolean>(Boolean(initialDraft?.requiresCnc ?? initialDraft?.requires_cnc ?? false));
 
   // --- STEP 2: CUSTOMER STATE ---
   const [searchCustQuery, setSearchCustQuery] = React.useState('');
@@ -250,6 +273,147 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
   const [polishPersonId, setPolishPersonId] = React.useState(activePolish[0]?.id || '');
   const [carpenterLabourRate, setCarpenterLabourRate] = React.useState<number | ''>('');
   const [polishLabourRate, setPolishLabourRate] = React.useState<number | ''>('');
+  const [carpenterDeliveryDate, setCarpenterDeliveryDate] = React.useState(
+    new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] // default today + 7 days
+  );
+  const [polishDeliveryDate, setPolishDeliveryDate] = React.useState(
+    new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] // default today + 10 days
+  );
+
+  // --- MULTI-PRODUCT ASSIGNMENT TAB STATE ---
+  const [productsList, setProductsList] = React.useState<Array<{
+    id: string;
+    productName: string;
+    category: string;
+    subCategory: string;
+    size: string;
+    customSize?: string;
+    designType: 'Standard' | 'Custom';
+    material: string;
+    finish: string;
+    colorShade: string;
+    qty: number;
+    specialNotes?: string;
+    quotedRate?: number;
+    cushion?: number;
+    discount?: number;
+    hardware?: number;
+    finalRate?: number;
+    amount?: number;
+    refImages?: Array<{ id: string; url: string; type: 'Design Reference' }>;
+    carpenterId: string;
+    carpenterLabourRate: number | '';
+    carpenterDeliveryDate: string;
+    polishPersonId: string;
+    polishLabourRate: number | '';
+    polishDeliveryDate: string;
+    requiresCnc?: boolean;
+  }>>([]);
+  const [activeProductIndex, setActiveProductIndex] = React.useState<number>(0);
+
+  // Sync state for step 4 if productsList is not initialized from draft
+  React.useEffect(() => {
+    if (step === 4 && productsList.length === 0) {
+      const defaultCarpenter = activeCarpenters[0]?.id || '';
+      const defaultPolish = activePolish[0]?.id || '';
+      const defaultCarpDate = carpenterDeliveryDate || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      const defaultPolDate = polishDeliveryDate || new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+      const pName = `${subCategory} (${size === 'Custom' ? customSize || 'Custom' : size})`;
+      setProductsList([
+        {
+          id: 'item_1_' + generateUUID().split('-')[0],
+          productName: pName,
+          category,
+          subCategory,
+          size,
+          customSize,
+          designType,
+          material,
+          finish,
+          colorShade,
+          qty: noOfUnits,
+          specialNotes,
+          refImages,
+          carpenterId: carpenterId || defaultCarpenter,
+          carpenterLabourRate: carpenterLabourRate !== '' ? carpenterLabourRate : '',
+          carpenterDeliveryDate: defaultCarpDate,
+          polishPersonId: polishPersonId || defaultPolish,
+          polishLabourRate: polishLabourRate !== '' ? polishLabourRate : '',
+          polishDeliveryDate: defaultPolDate,
+          requiresCnc,
+        },
+      ]);
+      setActiveProductIndex(0);
+    }
+  }, [step]);
+
+  const handleSelectProductTab = (index: number) => {
+    setActiveProductIndex(index);
+    const prod = productsList[index];
+    if (prod) {
+      setCarpenterId(prod.carpenterId || '');
+      setCarpenterLabourRate(prod.carpenterLabourRate !== undefined ? prod.carpenterLabourRate : '');
+      setCarpenterDeliveryDate(prod.carpenterDeliveryDate || '');
+      setPolishPersonId(prod.polishPersonId || '');
+      setPolishLabourRate(prod.polishLabourRate !== undefined ? prod.polishLabourRate : '');
+      setPolishDeliveryDate(prod.polishDeliveryDate || '');
+    }
+  };
+
+  const handleSelectCarpenter = (cId: string) => {
+    setCarpenterId(cId);
+    if (productsList.length > 0) {
+      setProductsList((prev) =>
+        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, carpenterId: cId } : p))
+      );
+    }
+  };
+
+  const handleChangeCarpenterLabourRate = (rate: number | '') => {
+    setCarpenterLabourRate(rate);
+    if (productsList.length > 0) {
+      setProductsList((prev) =>
+        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, carpenterLabourRate: rate } : p))
+      );
+    }
+  };
+
+  const handleChangeCarpenterDeliveryDate = (dateStr: string) => {
+    setCarpenterDeliveryDate(dateStr);
+    if (productsList.length > 0) {
+      setProductsList((prev) =>
+        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, carpenterDeliveryDate: dateStr } : p))
+      );
+    }
+  };
+
+  const handleSelectPolish = (pId: string) => {
+    setPolishPersonId(pId);
+    if (productsList.length > 0) {
+      setProductsList((prev) =>
+        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, polishPersonId: pId } : p))
+      );
+    }
+  };
+
+  const handleChangePolishLabourRate = (rate: number | '') => {
+    setPolishLabourRate(rate);
+    if (productsList.length > 0) {
+      setProductsList((prev) =>
+        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, polishLabourRate: rate } : p))
+      );
+    }
+  };
+
+  const handleChangePolishDeliveryDate = (dateStr: string) => {
+    setPolishDeliveryDate(dateStr);
+    if (productsList.length > 0) {
+      setProductsList((prev) =>
+        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, polishDeliveryDate: dateStr } : p))
+      );
+    }
+  };
 
   // --- STEP 5: REVIEW STATE ---
   const [orderDate, setOrderDate] = React.useState(new Date().toISOString().split('T')[0]);
@@ -264,11 +428,16 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
   const [copied, setCopied] = React.useState(false);
 
   React.useEffect(() => {
-    if (carpenterId) {
-      const generated = generateArticleNumber(category, carpenterId, orders, users);
+    const activeProd = productsList[activeProductIndex];
+    const catToUse = activeProd ? activeProd.category : category;
+    const carpToUse = activeProd ? activeProd.carpenterId : carpenterId;
+
+    if (carpToUse) {
+      const offset = productsList.length > 0 ? activeProductIndex : 0;
+      const generated = generateArticleNumber(catToUse, carpToUse, orders, users, offset);
       setArticlePreview(generated);
     }
-  }, [category, carpenterId, orders, users]);
+  }, [category, carpenterId, activeProductIndex, productsList, orders, users]);
 
   // Customer filtration
   const filteredCustomers = customers.filter((c) =>
@@ -309,6 +478,180 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
     setRefImages(refImages.filter((img) => img.id !== id));
   };
 
+  React.useEffect(() => {
+    if (initialDraft) {
+      if (initialDraft.category) setCategory(initialDraft.category);
+      if (initialDraft.subCategory) setSubCategory(initialDraft.subCategory);
+      if (initialDraft.size) setSize(initialDraft.size);
+      if (initialDraft.customSize) setCustomSize(initialDraft.customSize);
+      if (initialDraft.designType) setDesignType(initialDraft.designType);
+      if (initialDraft.material) setMaterial(initialDraft.material);
+      if (initialDraft.finish) setFinish(initialDraft.finish);
+      if (initialDraft.colorShade) setColorShade(initialDraft.colorShade);
+      if (initialDraft.qty) setNoOfUnits(initialDraft.qty);
+      if (initialDraft.specialNotes) setSpecialNotes(initialDraft.specialNotes);
+      if (initialDraft.refImages) setRefImages(initialDraft.refImages);
+      if (initialDraft.requiresCnc !== undefined || initialDraft.requires_cnc !== undefined) {
+        setRequiresCnc(Boolean(initialDraft.requiresCnc ?? initialDraft.requires_cnc));
+      }
+
+      // Customer
+      const draftPhone = initialDraft.whatsappNo?.trim();
+      const draftName = initialDraft.customerName?.trim();
+
+      const matchingCust = customers.find((c) => {
+        if (!draftName || !c.name) return false;
+
+        const nameMatches = c.name.toLowerCase() === draftName.toLowerCase();
+        const phoneMatches = draftPhone && c.phone && c.phone.trim() === draftPhone;
+
+        if (phoneMatches) {
+          const cNameLower = c.name.toLowerCase();
+          const dNameLower = draftName.toLowerCase();
+          const nameIsSimilar = 
+            cNameLower.includes(dNameLower) || 
+            dNameLower.includes(cNameLower) ||
+            cNameLower.split(' ')[0] === dNameLower.split(' ')[0];
+          
+          return nameIsSimilar;
+        }
+
+        return nameMatches;
+      });
+
+      if (matchingCust) {
+        setSelectedCustId(matchingCust.id);
+        setIsNewCust(false);
+        setCustName(matchingCust.name);
+        setCustPhone(matchingCust.phone);
+        setCustAddress(matchingCust.address || '');
+      } else {
+        setSelectedCustId(null);
+        setIsNewCust(true);
+        setCustName(initialDraft.customerName || '');
+        setCustPhone(initialDraft.whatsappNo || '');
+        setCustAddress(initialDraft.address || '');
+      }
+
+      // Populate multi-product items list for workshop delegation tabs
+      const defaultCarpenter = activeCarpenters[0]?.id || '';
+      const defaultPolish = activePolish[0]?.id || '';
+      const defaultCarpDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      const defaultPolDate = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+      let initialProds: Array<{
+        id: string;
+        productName: string;
+        category: string;
+        subCategory: string;
+        size: string;
+        customSize?: string;
+        designType: 'Standard' | 'Custom';
+        material: string;
+        finish: string;
+        colorShade: string;
+        qty: number;
+        specialNotes?: string;
+        quotedRate?: number;
+        cushion?: number;
+        discount?: number;
+        hardware?: number;
+        finalRate?: number;
+        amount?: number;
+        refImages?: Array<{ id: string; url: string; type: 'Design Reference' }>;
+        carpenterId: string;
+        carpenterLabourRate: number | '';
+        carpenterDeliveryDate: string;
+        polishPersonId: string;
+        polishLabourRate: number | '';
+        polishDeliveryDate: string;
+        requiresCnc?: boolean;
+      }> = [];
+
+      if (Array.isArray(initialDraft.items) && initialDraft.items.length > 0) {
+        initialProds = initialDraft.items.map((it: any, idx: number) => {
+          const pName = it.productName || it.subCategory || it.category || `Product #${idx + 1}`;
+          return {
+            id: it.id || `item_${idx + 1}_` + generateUUID().split('-')[0],
+            productName: pName,
+            category: it.category || initialDraft.category || 'Door Frames',
+            subCategory: it.subCategory || initialDraft.subCategory || 'Set',
+            size: it.size || initialDraft.size || '6ft',
+            customSize: it.customSize || initialDraft.customSize || '',
+            designType: it.designType || initialDraft.designType || 'Standard',
+            material: it.material || initialDraft.material || 'Plywood',
+            finish: it.finish || initialDraft.finish || 'hand polish',
+            colorShade: it.colorShade || initialDraft.colorShade || 'Walnut',
+            qty: it.qty || it.noOfUnits || 1,
+            specialNotes: it.specialNotes || initialDraft.specialNotes || '',
+            quotedRate: it.quotedRate,
+            cushion: it.cushion,
+            discount: it.discount,
+            hardware: it.hardware,
+            finalRate: it.finalRate,
+            amount: it.amount,
+            refImages: it.refImages || initialDraft.refImages || [],
+            carpenterId: it.carpenterId || defaultCarpenter,
+            carpenterLabourRate: it.carpenterLabourRate !== undefined ? it.carpenterLabourRate : '',
+            carpenterDeliveryDate: it.carpenterDeliveryDate || defaultCarpDate,
+            polishPersonId: it.polishPersonId || defaultPolish,
+            polishLabourRate: it.polishLabourRate !== undefined ? it.polishLabourRate : '',
+            polishDeliveryDate: it.polishDeliveryDate || defaultPolDate,
+            requiresCnc: Boolean(it.requiresCnc ?? it.requires_cnc ?? initialDraft.requiresCnc ?? initialDraft.requires_cnc ?? false),
+          };
+        });
+      } else {
+        const pName = initialDraft.productName || initialDraft.subCategory || initialDraft.category || 'Product #1';
+        initialProds = [
+          {
+            id: 'item_1_' + generateUUID().split('-')[0],
+            productName: pName,
+            category: initialDraft.category || 'Door Frames',
+            subCategory: initialDraft.subCategory || 'Set',
+            size: initialDraft.size || '6ft',
+            customSize: initialDraft.customSize || '',
+            designType: initialDraft.designType || 'Standard',
+            material: initialDraft.material || 'Plywood',
+            finish: initialDraft.finish || 'hand polish',
+            colorShade: initialDraft.colorShade || 'Walnut',
+            qty: initialDraft.qty || 1,
+            specialNotes: initialDraft.specialNotes || '',
+            refImages: initialDraft.refImages || [],
+            carpenterId: defaultCarpenter,
+            carpenterLabourRate: '',
+            carpenterDeliveryDate: defaultCarpDate,
+            polishPersonId: defaultPolish,
+            polishLabourRate: '',
+            polishDeliveryDate: defaultPolDate,
+            requiresCnc: Boolean(initialDraft.requiresCnc ?? initialDraft.requires_cnc ?? false),
+          },
+        ];
+      }
+
+      setProductsList(initialProds);
+      setActiveProductIndex(0);
+      if (initialProds[0]) {
+        setCarpenterId(initialProds[0].carpenterId);
+        setCarpenterLabourRate(initialProds[0].carpenterLabourRate);
+        setCarpenterDeliveryDate(initialProds[0].carpenterDeliveryDate);
+        setPolishPersonId(initialProds[0].polishPersonId);
+        setPolishLabourRate(initialProds[0].polishLabourRate);
+        setPolishDeliveryDate(initialProds[0].polishDeliveryDate);
+      }
+
+      // Rates & Polishing details can be set in internalNotes
+      let noteLines = [];
+      if (initialDraft.polishShade) noteLines.push(`Polish Shade: ${initialDraft.polishShade}`);
+      if (initialDraft.paymentMode) noteLines.push(`Payment Mode: ${initialDraft.paymentMode}`);
+      if (initialDraft.typeOfPolish) noteLines.push(`Polish Application: ${initialDraft.typeOfPolish}`);
+      if (noteLines.length > 0) {
+        setInternalNotes(noteLines.join('\n'));
+      }
+
+      setStep(4); // Start directly at Step 4: Assignment (Carpenter/Polish)
+    }
+  }, [initialDraft, customers]);
+
   // Step Nav validation
   const validateStep = (currentStep: number) => {
     if (currentStep === 1) {
@@ -326,7 +669,15 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
       return true;
     }
     if (currentStep === 4) {
-      if (!carpenterId) {
+      if (productsList.length > 0) {
+        const unassignedIdx = productsList.findIndex((p) => !p.carpenterId);
+        if (unassignedIdx !== -1) {
+          const unassignedItem = productsList[unassignedIdx];
+          alert(`Please select a primary carpenter for product "${unassignedItem.productName || unassignedItem.subCategory || (unassignedIdx + 1)}".`);
+          handleSelectProductTab(unassignedIdx);
+          return false;
+        }
+      } else if (!carpenterId) {
         alert('A dedicated carpenter is required in order to save the production line order.');
         return false;
       }
@@ -353,8 +704,21 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
 
   const handleFormSubmission = (e: React.FormEvent) => {
     e.preventDefault();
+    const resolvedQuoteRef = String(
+      initialDraft?.quotationRef ||
+        initialDraft?.quotation_ref ||
+        (Array.isArray(initialDraft?.sourceQuoteIds) ? initialDraft.sourceQuoteIds[0] : '') ||
+        ''
+    ).trim();
+
+    if (!allowStandaloneOrder && !resolvedQuoteRef) {
+      alert('Permission Denied: Managers can only register Work Orders linked to an Approved or Invoiced CRM quotation.');
+      return;
+    }
+
     if (!validateStep(step)) return;
 
+    const actorUserId = currentUser?.id || 'user_admin';
     let targetCustomerId = selectedCustId || '';
 
     // Create customer profile if selected as new
@@ -369,52 +733,210 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
         notes: custNotes,
         whatsapp_opt_in: whatsappOptIn,
         created_at: new Date().toISOString(),
-        created_by: 'user_admin',
+        created_by: actorUserId,
       };
       targetCustomerId = generatedCustId;
     }
 
-    // Build the order record itself
-    const newOrder: Order = {
-      id: 'order_' + generateUUID().split('-')[0],
-      article_no: articlePreview,
-      customer_id: targetCustomerId,
-      category,
-      sub_category: subCategory,
-      size,
-      custom_size: size === 'Custom' ? customSize : undefined,
-      design_type: designType,
-      material,
-      finish,
-      color_shade: colorShade,
-      no_of_units: noOfUnits,
-      carpenter_id: carpenterId,
-      carpenter_labour_rate: carpenterLabourRate !== '' ? Number(carpenterLabourRate) : undefined,
-      polish_person_id: polishPersonId || undefined,
-      polish_labour_rate: polishLabourRate !== '' ? Number(polishLabourRate) : undefined,
-      current_status: 'Pending',
-      is_delayed: false,
-      priority,
-      order_date: orderDate,
-      delivery_date: deliveryDate,
-      internal_notes: internalNotes || undefined,
-      special_notes: specialNotes || undefined,
-      portal_token: 'pt_' + generateUUID().split('-')[0],
-      portal_token_expires: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      qr_token: 'qr_' + generateUUID().split('-')[0],
-      created_at: new Date().toISOString(),
-      created_by: 'user_admin',
-      images: refImages.map((img) => ({
-        id: img.id,
-        url: img.url,
-        type: 'Design Reference',
-        uploaded_at: new Date().toISOString(),
-        uploaded_by: 'user_admin',
-      })),
-    };
+    const draftFinalRate = initialDraft ? (Number(initialDraft.finalRate) || 0) : 0;
+    const draftQty = initialDraft ? (Number(initialDraft.qty) || 1) : 1;
+    const draftPacking = initialDraft ? (Number(initialDraft.packingForwarding) || 0) : 0;
+    const draftTransportation = initialDraft ? (Number(initialDraft.transportation) || 0) : 0;
+    const draftAdvance = initialDraft ? (Number(initialDraft.advance) || 0) : 0;
+    const draftTotalInvoiced = initialDraft ? ((draftFinalRate * draftQty) + draftPacking + draftTransportation) : undefined;
+    const draftAdvancePaid = initialDraft ? draftAdvance : undefined;
 
-    onSave(newOrder, newCustomerObj);
+    const baseOrderId = (initialDraft && initialDraft.orderNo)
+      ? initialDraft.orderNo
+      : generateNewOrderNo(orderDate, orders);
+
+    const listToSave = productsList.length > 0 ? productsList : [
+      {
+        id: generateUUID(),
+        productName: subCategory || category,
+        category,
+        subCategory,
+        size,
+        customSize,
+        designType,
+        material,
+        finish,
+        colorShade,
+        qty: noOfUnits,
+        specialNotes,
+        refImages,
+        carpenterId,
+        carpenterLabourRate,
+        carpenterDeliveryDate,
+        polishPersonId,
+        polishLabourRate,
+        polishDeliveryDate,
+        requiresCnc,
+      }
+    ];
+
+    const createdOrders: Order[] = [];
+
+    listToSave.forEach((prod, idx) => {
+      const orderId = listToSave.length > 1 ? `${baseOrderId}-${idx + 1}` : baseOrderId;
+      const artNo = generateArticleNumber(
+        prod.category || category,
+        prod.carpenterId || carpenterId,
+        orders,
+        users,
+        idx
+      );
+
+      const orderRequiresCnc = Boolean(prod.requiresCnc ?? requiresCnc);
+
+      const newOrder: Order = {
+        id: orderId,
+        parent_order_id: baseOrderId,
+        ...(resolvedQuoteRef ? { quotation_ref: resolvedQuoteRef } : {}),
+        article_no: artNo,
+        customer_id: targetCustomerId,
+        category: prod.category || category,
+        sub_category: prod.subCategory || subCategory,
+        size: prod.size || size,
+        custom_size: (prod.size || size) === 'Custom' ? (prod.customSize || customSize) : undefined,
+        design_type: prod.designType || designType,
+        material: prod.material || material,
+        finish: prod.finish || finish,
+        color_shade: prod.colorShade || colorShade,
+        no_of_units: prod.qty || noOfUnits,
+        carpenter_id: prod.carpenterId || carpenterId,
+        carpenter_labour_rate: prod.carpenterLabourRate !== '' ? Number(prod.carpenterLabourRate) : undefined,
+        carpenter_delivery_date: prod.carpenterDeliveryDate || carpenterDeliveryDate,
+        polish_person_id: prod.polishPersonId || polishPersonId || undefined,
+        polish_labour_rate: prod.polishLabourRate !== '' ? Number(prod.polishLabourRate) : undefined,
+        polish_delivery_date: prod.polishPersonId ? (prod.polishDeliveryDate || polishDeliveryDate) : undefined,
+        current_status: 'Designing',
+        wood_schedule_status: 'Pending',
+        is_delayed: false,
+        priority,
+        order_date: orderDate,
+        delivery_date: deliveryDate,
+        internal_notes: internalNotes || undefined,
+        special_notes: prod.specialNotes || specialNotes || undefined,
+        requires_cnc: orderRequiresCnc,
+        cnc_status: orderRequiresCnc ? 'pending' : 'not_required',
+        portal_token: 'pt_' + generateUUID().split('-')[0],
+        portal_token_expires: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+        qr_token: 'qr_' + generateUUID().split('-')[0],
+        created_at: new Date().toISOString(),
+        created_by: actorUserId,
+        images: (prod.refImages && prod.refImages.length > 0 ? prod.refImages : refImages).map((img) => ({
+          id: img.id,
+          url: img.url,
+          type: 'Design Reference',
+          uploaded_at: new Date().toISOString(),
+          uploaded_by: actorUserId,
+        })),
+        total_amount: prod.amount || (prod.finalRate ? prod.finalRate * prod.qty : draftTotalInvoiced),
+        advance_paid: idx === 0 ? draftAdvancePaid : 0,
+      };
+
+      createdOrders.push(newOrder);
+    });
+
+    onSave(createdOrders, newCustomerObj);
   };
+
+  if (!allowStandaloneOrder && !initialDraft) {
+    const eligibleQuotations = (crmQuotations || [])
+      .filter((q) => {
+        const statusLower = String(q.status || '').trim().toLowerCase();
+        return statusLower === 'approved' || statusLower === 'invoiced';
+      })
+      .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+    return (
+      <div className="space-y-6 max-w-5xl mx-auto">
+        <div className="bg-white rounded-2xl border border-stone-200/80 p-6 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-stone-100 pb-4">
+            <div>
+              <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-md bg-amber-100 text-[#593622] mb-2">
+                Quotation-Backed Work Orders
+              </span>
+              <h1 className="text-2xl font-black font-display text-stone-900 tracking-tight">
+                Work Orders &amp; Quotation Conversion
+              </h1>
+              <p className="text-stone-500 text-xs mt-1">
+                Managers convert Approved or Invoiced CRM quotations into production Work Orders via the Detail Order Form and assign workshop carpenters. Standalone unquoted order creation is restricted to Administrators.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 shrink-0">
+              {onOpenCRM && (
+                <button
+                  type="button"
+                  onClick={onOpenCRM}
+                  className="px-3.5 py-2 border border-stone-200 rounded-xl text-stone-700 hover:bg-stone-50 text-xs font-bold transition"
+                >
+                  Open CRM Quotations
+                </button>
+              )}
+              {onOpenDetailOrderForm && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDetailOrderForm()}
+                  className="px-4 py-2 bg-[#593622] hover:bg-[#402414] text-white rounded-xl text-xs font-bold shadow transition"
+                >
+                  Open Detail Order Form
+                </button>
+              )}
+            </div>
+          </div>
+
+          {eligibleQuotations.length === 0 ? (
+            <div className="py-10 text-center border border-dashed border-stone-300 rounded-2xl bg-stone-50/50 space-y-2">
+              <p className="text-sm font-bold text-stone-700">No Approved or Invoiced quotations waiting for conversion</p>
+              <p className="text-xs text-stone-500 max-w-md mx-auto">
+                Approve a quotation in CRM first, then convert it through the Detail Order Form to delegate carpenters and start production.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-xs font-bold uppercase tracking-wider text-stone-500">
+                Eligible Approved / Invoiced CRM Quotations ({eligibleQuotations.length})
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {eligibleQuotations.slice(0, 12).map((q) => (
+                  <div
+                    key={q.id}
+                    className="p-4 rounded-xl border border-stone-200 bg-stone-50/60 hover:border-amber-300 transition flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-black text-[#593622]">{q.id}</span>
+                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                          {q.status}
+                        </span>
+                      </div>
+                      <p className="text-xs font-bold text-stone-800 truncate mt-1">
+                        {q.customer_name || 'Customer'}
+                      </p>
+                      <p className="text-[11px] text-stone-500">
+                        {(q.items || []).length} item(s) • ₹{Number(q.totalAmount || 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    {onOpenDetailOrderForm && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenDetailOrderForm(q.id)}
+                        className="px-3 py-2 bg-[#593622] hover:bg-[#402414] text-white text-[11px] font-bold rounded-xl shrink-0 transition"
+                      >
+                        Assign &amp; Convert
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -631,6 +1153,49 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                     <Plus size={13} />
                   </button>
                 </div>
+              </div>
+
+              {/* CNC Wood Carving Requirement Toggle */}
+              <div className="p-3.5 bg-amber-50/70 border border-amber-200/80 rounded-xl flex items-center justify-between transition-colors">
+                <div className="flex items-center gap-3">
+                  <div className={`p-2 rounded-lg ${requiresCnc ? 'bg-[#593622] text-amber-300' : 'bg-stone-200 text-stone-500'}`}>
+                    <Cpu size={18} />
+                  </div>
+                  <div>
+                    <label htmlFor="requires-cnc-toggle" className="block text-xs font-bold text-stone-900 cursor-pointer">
+                      Requires CNC Wood Carving?
+                    </label>
+                    <p className="text-[11px] text-stone-500">
+                      {requiresCnc 
+                        ? 'Production workflow: Making Started → CNC Wood Carving → Assembly → QC 1' 
+                        : 'Standard workflow: Making Started → Assembly → QC 1'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  id="requires-cnc-toggle"
+                  role="switch"
+                  aria-checked={requiresCnc}
+                  onClick={() => {
+                    const newVal = !requiresCnc;
+                    setRequiresCnc(newVal);
+                    if (productsList.length > 0) {
+                      setProductsList((prev) =>
+                        prev.map((p, idx) => (idx === activeProductIndex ? { ...p, requiresCnc: newVal } : p))
+                      );
+                    }
+                  }}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    requiresCnc ? 'bg-[#593622]' : 'bg-stone-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      requiresCnc ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
               </div>
 
               <div>
@@ -960,9 +1525,69 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
           {/* STEP 4: WORKSHOP DELEGATE */}
           {step === 4 && (
             <div className="space-y-6 animate-in fade-in duration-200">
-              <h2 className="text-sm font-bold uppercase tracking-wider text-stone-500 border-b border-stone-100 pb-2">
-                4. Delegate Workshop Staff
-              </h2>
+              <div className="border-b border-stone-100 pb-2">
+                <h2 className="text-sm font-bold uppercase tracking-wider text-stone-500">
+                  4. Delegate Workshop Staff
+                </h2>
+                <p className="text-[11px] text-stone-400 mt-0.5">
+                  Assign primary carpenter and polish person independently for each product in this order.
+                </p>
+              </div>
+
+              {/* Product Tab Navigation */}
+              {productsList.length > 0 && (
+                <div className="bg-amber-50/40 p-3.5 rounded-2xl border border-amber-200/80 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-extrabold text-[#593622] uppercase tracking-wider flex items-center gap-1.5">
+                      ★ Select Product Line Item ({productsList.length} Total)
+                    </span>
+                    <span className="text-[10px] text-stone-500 font-semibold hidden sm:inline">
+                      Click tab to switch assignment per product
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {productsList.map((prod, idx) => {
+                      const isSelected = idx === activeProductIndex;
+                      const carpUser = activeCarpenters.find((u) => u.id === prod.carpenterId);
+                      const polUser = activePolish.find((u) => u.id === prod.polishPersonId);
+
+                      return (
+                        <button
+                          key={prod.id || idx}
+                          type="button"
+                          onClick={() => handleSelectProductTab(idx)}
+                          className={`px-3 py-2 rounded-xl border text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#593622] text-white border-[#593622] shadow-sm ring-2 ring-[#593622]/20'
+                              : 'bg-white hover:bg-stone-100 border-stone-200 text-stone-700'
+                          }`}
+                        >
+                          <span
+                            className={`h-5 w-5 rounded-lg text-[10px] flex items-center justify-center font-mono font-black ${
+                              isSelected ? 'bg-amber-300 text-[#593622]' : 'bg-stone-100 text-stone-600'
+                            }`}
+                          >
+                            {idx + 1}
+                          </span>
+                          <div className="text-left">
+                            <div className="font-bold leading-tight truncate max-w-[160px]">
+                              {prod.productName || prod.subCategory || prod.category} ({prod.qty}x)
+                            </div>
+                            <div
+                              className={`text-[9.5px] font-medium leading-tight mt-0.5 ${
+                                isSelected ? 'text-amber-200' : 'text-stone-400'
+                              }`}
+                            >
+                              Carp: {carpUser ? carpUser.name.split(' ')[0] : 'None'} | Pol: {polUser ? polUser.name.split(' ')[0] : 'None'}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Carpenter Selector */}
               <div className="space-y-3">
@@ -970,11 +1595,12 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {activeCarpenters.map((carp) => {
                     const workload = getWorkload(carp.id);
-                    const isSelected = carpenterId === carp.id;
+                    const activeProd = productsList[activeProductIndex];
+                    const isSelected = activeProd ? activeProd.carpenterId === carp.id : carpenterId === carp.id;
                     return (
                       <label
                         key={carp.id}
-                        onClick={() => setCarpenterId(carp.id)}
+                        onClick={() => handleSelectCarpenter(carp.id)}
                         className={`border rounded-xl p-3 flex justify-between items-center cursor-pointer transition shadow-xs ${
                           isSelected
                             ? 'bg-amber-50/50 border-amber-500 ring-2 ring-amber-500/15 text-[#593622]'
@@ -984,9 +1610,9 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                         <div className="flex items-center gap-2.5">
                           <input
                             type="radio"
-                            name="carpenterGroup"
+                            name={`carpenterGroup_${activeProductIndex}`}
                             checked={isSelected}
-                            onChange={() => setCarpenterId(carp.id)}
+                            onChange={() => handleSelectCarpenter(carp.id)}
                             className="text-amber-600 focus:ring-amber-500 shrink-0"
                           />
                           <div>
@@ -1002,22 +1628,36 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                   })}
                 </div>
 
-                {/* Labour Rate Input for selected Carpenter */}
-                <div className="mt-3 max-w-xs animate-in slide-in-from-top-1 duration-200">
-                  <label className="block text-xs font-bold text-stone-700 mb-1.5 uppercase tracking-wide">
-                    Carpenter Labour Rate (₹)
-                  </label>
-                  <div className="relative rounded-xl shadow-xs">
-                    <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
-                      <span className="text-stone-400 text-xs font-semibold">₹</span>
+                {/* Labour Rate Input and Delivery Date for selected Carpenter */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-xl mt-3 animate-in slide-in-from-top-1 duration-200">
+                  <div>
+                    <label className="block text-xs font-bold text-stone-700 mb-1.5 uppercase tracking-wide">
+                      Carpenter Labour Rate (₹)
+                    </label>
+                    <div className="relative rounded-xl shadow-xs">
+                      <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
+                        <span className="text-stone-400 text-xs font-semibold">₹</span>
+                      </div>
+                      <input
+                        type="number"
+                        min="0"
+                        value={productsList[activeProductIndex]?.carpenterLabourRate ?? carpenterLabourRate}
+                        onChange={(e) => handleChangeCarpenterLabourRate(e.target.value === '' ? '' : Number(e.target.value))}
+                        placeholder="Enter carpenter labour rate"
+                        className="w-full pl-7 pr-3 py-2 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none focus:ring-0 text-stone-700 font-semibold"
+                      />
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-stone-700 mb-1.5 uppercase tracking-wide">
+                      Carpenter Delivery Date
+                    </label>
                     <input
-                      type="number"
-                      min="0"
-                      value={carpenterLabourRate}
-                      onChange={(e) => setCarpenterLabourRate(e.target.value === '' ? '' : Number(e.target.value))}
-                      placeholder="Enter carpenter labour rate"
-                      className="w-full pl-7 pr-3 py-2 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none focus:ring-0 text-stone-700 font-semibold"
+                      type="date"
+                      value={productsList[activeProductIndex]?.carpenterDeliveryDate ?? carpenterDeliveryDate}
+                      onChange={(e) => handleChangeCarpenterDeliveryDate(e.target.value)}
+                      className="w-full px-3 py-2 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none focus:ring-0 text-stone-700 font-semibold"
                     />
                   </div>
                 </div>
@@ -1029,11 +1669,12 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {activePolish.map((pol) => {
                     const workload = getWorkload(pol.id);
-                    const isSelected = polishPersonId === pol.id;
+                    const activeProd = productsList[activeProductIndex];
+                    const isSelected = activeProd ? activeProd.polishPersonId === pol.id : polishPersonId === pol.id;
                     return (
                       <label
                         key={pol.id}
-                        onClick={() => setPolishPersonId(pol.id)}
+                        onClick={() => handleSelectPolish(pol.id)}
                         className={`border rounded-xl p-3 flex justify-between items-center cursor-pointer transition shadow-xs ${
                           isSelected
                             ? 'bg-amber-50/50 border-amber-500 ring-2 ring-amber-500/15 text-[#593622]'
@@ -1043,9 +1684,9 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                         <div className="flex items-center gap-2.5">
                           <input
                             type="radio"
-                            name="polishGroup"
+                            name={`polishGroup_${activeProductIndex}`}
                             checked={isSelected}
-                            onChange={() => setPolishPersonId(pol.id)}
+                            onChange={() => handleSelectPolish(pol.id)}
                             className="text-amber-600 focus:ring-amber-500 shrink-0"
                           />
                           <div>
@@ -1061,22 +1702,36 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                   })}
                 </div>
 
-                {/* Labour Rate Input for selected Polish Person */}
-                <div className="mt-3 max-w-xs animate-in slide-in-from-top-1 duration-200">
-                  <label className="block text-xs font-bold text-stone-700 mb-1.5 uppercase tracking-wide">
-                    Polish Person Labour Rate (₹)
-                  </label>
-                  <div className="relative rounded-xl shadow-xs">
-                    <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
-                      <span className="text-stone-400 text-xs font-semibold">₹</span>
+                {/* Labour Rate Input and Delivery Date for selected Polish Person */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-xl mt-3 animate-in slide-in-from-top-1 duration-200">
+                  <div>
+                    <label className="block text-xs font-bold text-stone-700 mb-1.5 uppercase tracking-wide">
+                      Polish Person Labour Rate (₹)
+                    </label>
+                    <div className="relative rounded-xl shadow-xs">
+                      <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
+                        <span className="text-stone-400 text-xs font-semibold">₹</span>
+                      </div>
+                      <input
+                        type="number"
+                        min="0"
+                        value={productsList[activeProductIndex]?.polishLabourRate ?? polishLabourRate}
+                        onChange={(e) => handleChangePolishLabourRate(e.target.value === '' ? '' : Number(e.target.value))}
+                        placeholder="Enter polish person labour rate"
+                        className="w-full pl-7 pr-3 py-2 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none focus:ring-0 text-stone-700 font-semibold"
+                      />
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-stone-700 mb-1.5 uppercase tracking-wide">
+                      Polish Person Delivery Date
+                    </label>
                     <input
-                      type="number"
-                      min="0"
-                      value={polishLabourRate}
-                      onChange={(e) => setPolishLabourRate(e.target.value === '' ? '' : Number(e.target.value))}
-                      placeholder="Enter polish person labour rate"
-                      className="w-full pl-7 pr-3 py-2 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none focus:ring-0 text-stone-700 font-semibold"
+                      type="date"
+                      value={productsList[activeProductIndex]?.polishDeliveryDate ?? polishDeliveryDate}
+                      onChange={(e) => handleChangePolishDeliveryDate(e.target.value)}
+                      className="w-full px-3 py-2 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none focus:ring-0 text-stone-700 font-semibold"
                     />
                   </div>
                 </div>
@@ -1112,6 +1767,20 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
                     onChange={(e) => setDeliveryDate(e.target.value)}
                     className="w-full px-3 py-2.5 bg-stone-50 border border-stone-200 focus:outline-none focus:border-[#593622] rounded-xl text-xs font-semibold text-stone-850"
                   />
+                </div>
+              </div>
+
+              <div className="bg-amber-50/40 border border-amber-200/60 rounded-xl p-4 space-y-2.5">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#593622]">Workshop Staff Delivery Schedule</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="bg-white border border-stone-150 p-2.5 rounded-lg flex flex-col justify-center">
+                    <span className="text-stone-500 text-[10px] uppercase font-bold">Carpenter Delivery Date</span>
+                    <strong className="text-stone-800 mt-0.5">{carpenterDeliveryDate}</strong>
+                  </div>
+                  <div className="bg-white border border-stone-150 p-2.5 rounded-lg flex flex-col justify-center">
+                    <span className="text-stone-500 text-[10px] uppercase font-bold">Polish Person Delivery Date</span>
+                    <strong className="text-stone-800 mt-0.5">{polishPersonId ? polishDeliveryDate : 'Not delegated'}</strong>
+                  </div>
                 </div>
               </div>
 
@@ -1219,55 +1888,92 @@ export default function OrderForm({ customers, users, orders, onSave, onCancel }
 
           {/* Dynamic Order Summary card */}
           <div className="rounded-xl border border-stone-150 bg-stone-50/50 p-4 space-y-3 text-xs leading-relaxed">
-            <p className="font-bold text-stone-800 uppercase tracking-wide border-b border-stone-150 pb-1.5">Order Summary</p>
-            <div className="space-y-1.5 text-stone-600 font-sans">
-              <div className="flex justify-between">
-                <span>Category:</span>
-                <strong className="text-stone-900">{category}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Sub-category:</span>
-                <strong className="text-stone-900">{subCategory}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Size constraint:</span>
-                <strong className="text-stone-900">{size === 'Custom' ? 'Custom' : size}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Design:</span>
-                <strong className="text-stone-900">{designType}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Material:</span>
-                <strong className="text-stone-900">{material}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Finish:</span>
-                <strong className="text-stone-900">{finish.split(' ')[0]}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Units counts:</span>
-                <strong className="text-stone-900">{noOfUnits}</strong>
-              </div>
-              {carpenterLabourRate !== '' && (
-                <div className="flex justify-between">
-                  <span>Carpenter Rate:</span>
-                  <strong className="text-stone-900">₹{carpenterLabourRate}</strong>
-                </div>
-              )}
-              {polishLabourRate !== '' && (
-                <div className="flex justify-between">
-                  <span>Polish Rate:</span>
-                  <strong className="text-stone-900">₹{polishLabourRate}</strong>
-                </div>
-              )}
-              {custName && (
-                <div className="flex justify-between pt-1 border-t border-stone-150 font-serif">
-                  <span>Customer:</span>
-                  <strong className="text-stone-900 font-sans">{custName}</strong>
-                </div>
+            <div className="flex items-center justify-between border-b border-stone-150 pb-1.5">
+              <p className="font-bold text-stone-800 uppercase tracking-wide">Order Summary</p>
+              {productsList.length > 1 && (
+                <span className="text-[10px] text-[#593622] font-black bg-amber-100/80 px-2 py-0.5 rounded-md">
+                  Item {activeProductIndex + 1} of {productsList.length}
+                </span>
               )}
             </div>
+
+            {(() => {
+              const cur = productsList[activeProductIndex];
+              const displayCat = cur ? cur.category : category;
+              const displaySub = cur ? cur.subCategory : subCategory;
+              const displaySize = cur ? (cur.size === 'Custom' ? (cur.customSize || 'Custom') : cur.size) : (size === 'Custom' ? customSize || 'Custom' : size);
+              const displayDesign = cur ? cur.designType : designType;
+              const displayMat = cur ? cur.material : material;
+              const displayFinish = cur ? cur.finish : finish;
+              const displayQty = cur ? cur.qty : noOfUnits;
+              const displayCarpRate = cur ? cur.carpenterLabourRate : carpenterLabourRate;
+              const displayCarpDate = cur ? cur.carpenterDeliveryDate : carpenterDeliveryDate;
+              const displayPolRate = cur ? cur.polishLabourRate : polishLabourRate;
+              const displayPolDate = cur ? cur.polishDeliveryDate : polishDeliveryDate;
+
+              return (
+                <div className="space-y-1.5 text-stone-600 font-sans">
+                  <div className="flex justify-between">
+                    <span>Category:</span>
+                    <strong className="text-stone-900">{displayCat}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Sub-category:</span>
+                    <strong className="text-stone-900">{displaySub}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Size constraint:</span>
+                    <strong className="text-stone-900">{displaySize}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Design:</span>
+                    <strong className="text-stone-900">{displayDesign}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Material:</span>
+                    <strong className="text-stone-900">{displayMat}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Finish:</span>
+                    <strong className="text-stone-900">{displayFinish.split(' ')[0]}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Units counts:</span>
+                    <strong className="text-stone-900">{displayQty}</strong>
+                  </div>
+                  {displayCarpRate !== '' && (
+                    <div className="flex justify-between">
+                      <span>Carpenter Rate:</span>
+                      <strong className="text-stone-900">₹{displayCarpRate}</strong>
+                    </div>
+                  )}
+                  {displayCarpDate && (
+                    <div className="flex justify-between text-stone-500 text-[11px]">
+                      <span>Carpenter Target Date:</span>
+                      <strong>{displayCarpDate}</strong>
+                    </div>
+                  )}
+                  {displayPolRate !== '' && (
+                    <div className="flex justify-between">
+                      <span>Polish Rate:</span>
+                      <strong className="text-stone-900">₹{displayPolRate}</strong>
+                    </div>
+                  )}
+                  {displayPolDate && (
+                    <div className="flex justify-between text-stone-500 text-[11px]">
+                      <span>Polish Target Date:</span>
+                      <strong>{displayPolDate}</strong>
+                    </div>
+                  )}
+                  {custName && (
+                    <div className="flex justify-between pt-1 border-t border-stone-150 font-serif">
+                      <span>Customer:</span>
+                      <strong className="text-stone-900 font-sans">{custName}</strong>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>

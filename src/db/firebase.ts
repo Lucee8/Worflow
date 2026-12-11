@@ -5,19 +5,71 @@
 
 import { initializeApp, getApp, getApps } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { 
+  initializeFirestore, 
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager 
+} from 'firebase/firestore';
+import { getStorage } from 'firebase/storage';
+import { getFunctions } from 'firebase/functions';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Initialize Firebase (Singleton pattern to prevent re-initialization errors)
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
-// Use custom database ID in the platform environment but fallback to default database ID when run locally 
-const databaseId = firebaseConfig.projectId === "adroit-acronym-78gvj" 
-  ? firebaseConfig.firestoreDatabaseId 
-  : undefined;
+// Resolve Firestore database ID properly (respects named databases including ai-studio-* instances)
+const rawDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+const databaseId = rawDbId && rawDbId !== '(default)' ? rawDbId : undefined;
 
-export const db = getFirestore(app, databaseId);
+function getOrInitFirestore() {
+  let cacheConfig: Record<string, unknown> = {};
+  try {
+    cacheConfig = {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    };
+  } catch (err) {
+    console.warn('Local cache initialization notice, falling back:', err);
+  }
+
+  const settings = {
+    experimentalForceLongPolling: true,
+    ...cacheConfig,
+  };
+
+  try {
+    return databaseId
+      ? initializeFirestore(app, settings, databaseId)
+      : initializeFirestore(app, settings);
+  } catch {
+    try {
+      const minimalSettings = { experimentalForceLongPolling: true };
+      return databaseId
+        ? initializeFirestore(app, minimalSettings, databaseId)
+        : initializeFirestore(app, minimalSettings);
+    } catch {
+      return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+    }
+  }
+}
+
+export const db = getOrInitFirestore();
+
+// Clean Auth initialization
 export const auth = getAuth(app);
+
+// Initialize Firebase Storage & Cloud Functions
+export const storage = getStorage(app);
+export const functions = getFunctions(app, 'us-central1');
+try {
+  // Prevent uploads from hanging indefinitely when network drops or bucket is unreachable
+  storage.maxUploadRetryTime = 12000; // 12 seconds instead of default 10 minutes (600,000ms)
+  storage.maxOperationRetryTime = 12000;
+} catch (err) {
+  console.warn('Could not set custom storage retry times:', err);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -46,8 +98,9 @@ export interface FirestoreErrorInfo {
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errMessage = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: errMessage,
     authInfo: {
       userId: auth.currentUser?.uid || 'offline-simulated-user',
       email: auth.currentUser?.email || 'admin@bhisesworkshop.com',
@@ -62,6 +115,6 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.warn(`[Firestore ${operationType} ${path || ''}] Warning/Error:`, errMessage);
+  return errInfo;
 }

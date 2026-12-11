@@ -5,8 +5,29 @@
 
 import React from 'react';
 import { motion } from 'motion/react';
-import { Order, User, Customer, OrderStage, StatusLog, Payment } from '../types';
+import {
+  Order,
+  User,
+  Customer,
+  CRMCustomer,
+  CRMQuotation,
+  CRMPayment,
+  OrderStage,
+  StatusLog,
+  Payment,
+  normalizeStage,
+  QCFailureInfo,
+} from '../types';
+import OrderQuotationAccess from './OrderQuotationAccess';
+import { isAdminRole } from './cncHelpers';
+import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { db as firestorePlatformDb } from '../db/firebase';
 import { generateUUID } from '../db/store';
+import { formatToDDMMYYYY, parseToInputDate, compressImage } from '../utils';
+import {
+  extractUniqueQuotationRefsFromOrder,
+  resolveOrderFinancialSummary,
+} from './orderQuotationHelpers';
 import { 
   ChevronLeft, 
   Edit, 
@@ -27,7 +48,8 @@ import {
   Camera,
   UploadCloud,
   Video,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Cpu
 } from 'lucide-react';
 
 interface OrderDetailsViewProps {
@@ -35,11 +57,18 @@ interface OrderDetailsViewProps {
   orders: Order[];
   users: User[];
   customers: Customer[];
+  crmCustomers?: CRMCustomer[];
+  crmQuotations?: CRMQuotation[];
+  crmPayments?: CRMPayment[];
   statusLogs: StatusLog[];
   payments: Payment[];
   onBack: () => void;
   onUpdateOrder: (updatedOrder: Order, newLog?: StatusLog) => void;
   onAddPayment: (p: Payment) => void;
+  onNavigateToCRMQuotation?: (
+    quoteId: string,
+    mode?: 'quotation' | 'invoice'
+  ) => void;
   currentUser: User;
 }
 
@@ -48,11 +77,15 @@ export default function OrderDetailsView({
   orders,
   users,
   customers,
+  crmCustomers = [],
+  crmQuotations = [],
+  crmPayments = [],
   statusLogs,
   payments = [],
   onBack,
   onUpdateOrder,
   onAddPayment,
+  onNavigateToCRMQuotation,
   currentUser,
 }: OrderDetailsViewProps) {
   const order = orders.find((o) => o.id === orderId);
@@ -154,23 +187,22 @@ export default function OrderDetailsView({
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    Array.from(files).forEach((file: File) => {
+    Array.from(files).forEach(async (file: File) => {
       if (!file.type.startsWith('image/')) {
         alert('Please choose an image file (PNG, JPG, WEBP, etc).');
         return;
       }
 
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          const base64Url = event.target.result as string;
+      try {
+        const compressed = await compressImage(file);
+        if (compressed) {
           const updatedOrder: Order = {
             ...order,
             images: [
               ...order.images,
               {
                 id: 'img_' + generateUUID().split('-')[0],
-                url: base64Url,
+                url: compressed,
                 type: imgType,
                 uploaded_at: new Date().toISOString(),
                 uploaded_by: currentUser.name,
@@ -179,10 +211,10 @@ export default function OrderDetailsView({
             updated_at: new Date().toISOString(),
           };
           onUpdateOrder(updatedOrder);
-          alert(`Selected file (${file.name}) uploaded and added!`);
         }
-      };
-      reader.readAsDataURL(file);
+      } catch (err) {
+        console.error("Failed to compress image:", err);
+      }
     });
     
     e.target.value = '';
@@ -210,19 +242,133 @@ export default function OrderDetailsView({
 
   // QC Failure Note State
   const [showQcFailModal, setShowQcFailModal] = React.useState(false);
-  const [qcFailLogStage, setQcFailLogStage] = React.useState<OrderStage>('Carpentry');
+  const [qcFailLogStage, setQcFailLogStage] = React.useState<OrderStage>('Assembly');
   const [qcFailNote, setQcFailNote] = React.useState('');
 
   // Tab Navigation State
   const [activeTab, setActiveTab] = React.useState<'details' | 'payments'>('details');
 
+  // Remote fallback fetch for any linked quotation refs missing from live synced state
+  const [remoteLinkedQuotations, setRemoteLinkedQuotations] = React.useState<CRMQuotation[]>([]);
+  const [remoteLinkedCrmPayments, setRemoteLinkedCrmPayments] = React.useState<CRMPayment[]>([]);
+
+  const candidateQuotationRefs = React.useMemo(
+    () => extractUniqueQuotationRefsFromOrder(order, orders),
+    [order, orders]
+  );
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const localIds = new Set(
+      (crmQuotations || []).map((q) => (q?.id || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const missingRefs = candidateQuotationRefs.filter(
+      (ref) => !localIds.has(ref.trim().toUpperCase())
+    );
+
+    if (missingRefs.length === 0) {
+      setRemoteLinkedQuotations([]);
+      setRemoteLinkedCrmPayments([]);
+      return;
+    }
+
+    const fetchMissing = async () => {
+      try {
+        const fetchedQuotes: CRMQuotation[] = [];
+        const fetchedCrmPayments: CRMPayment[] = [];
+
+        await Promise.all(
+          missingRefs.map(async (refId) => {
+            try {
+              const snap = await getDoc(doc(firestorePlatformDb, 'crmQuotations', refId));
+              if (snap.exists()) {
+                fetchedQuotes.push({ id: snap.id, ...snap.data() } as CRMQuotation);
+              }
+            } catch {
+              // Offline/permission fallback handled safely via live props
+            }
+          })
+        );
+
+        const lookupIds = Array.from(
+          new Set([...candidateQuotationRefs, ...fetchedQuotes.map((q) => q.id)])
+        ).slice(0, 10);
+
+        if (lookupIds.length > 0) {
+          try {
+            const paySnap = await getDocs(
+              query(collection(firestorePlatformDb, 'crmPayments'), where('order_id', 'in', lookupIds))
+            );
+            paySnap.forEach((pDoc) => {
+              fetchedCrmPayments.push({ id: pDoc.id, ...pDoc.data() } as CRMPayment);
+            });
+          } catch {
+            // Offline/permission fallback
+          }
+        }
+
+        if (!cancelled) {
+          setRemoteLinkedQuotations(fetchedQuotes);
+          setRemoteLinkedCrmPayments(fetchedCrmPayments);
+        }
+      } catch {
+        // Ignore network/uninitialized errors cleanly
+      }
+    };
+
+    fetchMissing();
+    return () => {
+      cancelled = true;
+    };
+  }, [order.id, candidateQuotationRefs.join('|'), crmQuotations]);
+
+  const mergedCrmQuotations = React.useMemo(() => {
+    const byId = new Map<string, CRMQuotation>();
+    for (const q of crmQuotations || []) {
+      if (q?.id) byId.set(q.id, q);
+    }
+    for (const rq of remoteLinkedQuotations) {
+      if (rq?.id && !byId.has(rq.id)) byId.set(rq.id, rq);
+    }
+    return Array.from(byId.values());
+  }, [crmQuotations, remoteLinkedQuotations]);
+
+  const mergedCrmPayments = React.useMemo(() => {
+    const byId = new Map<string, CRMPayment>();
+    for (const cp of crmPayments || []) {
+      if (cp?.id) byId.set(cp.id, cp);
+    }
+    for (const rcp of remoteLinkedCrmPayments) {
+      if (rcp?.id && !byId.has(rcp.id)) byId.set(rcp.id, rcp);
+    }
+    return Array.from(byId.values());
+  }, [crmPayments, remoteLinkedCrmPayments]);
+
+  const financialSummary = React.useMemo(
+    () =>
+      resolveOrderFinancialSummary({
+        order,
+        allOrders: orders,
+        crmQuotations: mergedCrmQuotations,
+        payments,
+        crmPayments: mergedCrmPayments,
+      }),
+    [order, orders, mergedCrmQuotations, payments, mergedCrmPayments]
+  );
+
+  const hasInvoicedQuotation = financialSummary.isInvoicedQuotation;
+  const linkedInvoicedQuote = financialSummary.invoicedQuotation;
+  const orderPaymentHistory = financialSummary.orderPayments;
+  const existingPayment = orderPaymentHistory[orderPaymentHistory.length - 1];
+  const hasRecordedOrderPayments = orderPaymentHistory.length > 0;
+
   // Payments form states
-  const [totalAmount, setTotalAmount] = React.useState<number>(0);
-  const [advancePaid, setAdvancePaid] = React.useState<number>(0);
+  const [fallbackTotalAmountInput, setFallbackTotalAmountInput] = React.useState<string>('');
+  const [paymentAmountInput, setPaymentAmountInput] = React.useState<string>('');
   const [paymentDate, setPaymentDate] = React.useState<string>(new Date().toISOString().split('T')[0]);
   const [paymentMode, setPaymentMode] = React.useState<'cash' | 'upi' | 'transfer'>('cash');
   const [paymentNotes, setPaymentNotes] = React.useState<string>('');
-  
+
   const [toasts, setToasts] = React.useState<Array<{ id: string; msg: string; type: 'success' | 'error' }>>([]);
 
   const addToast = (msg: string, type: 'success' | 'error' = 'success') => {
@@ -233,42 +379,134 @@ export default function OrderDetailsView({
     }, 4000);
   };
 
-  const existingPayment = payments.find((p) => p.order_id === order.id);
-
   React.useEffect(() => {
-    if (existingPayment) {
-      setTotalAmount(existingPayment.total_amount);
-      setAdvancePaid(existingPayment.advance_paid);
-      setPaymentDate(existingPayment.payment_date);
-      setPaymentMode(existingPayment.payment_mode);
-      setPaymentNotes(existingPayment.notes || '');
-    } else {
-      setTotalAmount(0);
-      setAdvancePaid(0);
-      setPaymentDate(new Date().toISOString().split('T')[0]);
-      setPaymentMode('cash');
-      setPaymentNotes('');
-    }
-  }, [existingPayment, order.id]);
-
-  const balanceDue = Math.max(0, totalAmount - advancePaid);
-
-  const handleSavePaymentForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (totalAmount <= 0) {
-      alert('Please enter a total amount greater than zero.');
+    if (hasInvoicedQuotation) {
+      if (hasRecordedOrderPayments) {
+        // Historical payments exist: keep them preserved and allow logging a new subsequent payment
+        setPaymentAmountInput('');
+        setPaymentDate(new Date().toISOString().split('T')[0]);
+        setPaymentMode(existingPayment?.payment_mode || 'upi');
+        setPaymentNotes('');
+      } else {
+        setPaymentAmountInput(financialSummary.advancePaid > 0 ? String(financialSummary.advancePaid) : '');
+        setPaymentDate(order.order_date || new Date().toISOString().split('T')[0]);
+        setPaymentMode('upi');
+        setPaymentNotes(
+          linkedInvoicedQuote
+            ? `Advance payment for Quotation Invoice ${linkedInvoicedQuote.id} - ${order.sub_category}`
+            : ''
+        );
+      }
       return;
     }
 
-    const pid = existingPayment?.id || 'pay_' + Math.random().toString(36).substring(2, 9);
-    
+    // Fallback non-invoiced order behavior
+    if (existingPayment && orderPaymentHistory.length === 1) {
+      setFallbackTotalAmountInput(existingPayment.total_amount ? String(existingPayment.total_amount) : '');
+      setPaymentAmountInput(existingPayment.advance_paid ? String(existingPayment.advance_paid) : '');
+      setPaymentDate(existingPayment.payment_date || new Date().toISOString().split('T')[0]);
+      setPaymentMode(existingPayment.payment_mode || 'cash');
+      setPaymentNotes(existingPayment.notes || '');
+    } else if (hasRecordedOrderPayments) {
+      setFallbackTotalAmountInput(financialSummary.totalAmount ? String(financialSummary.totalAmount) : '');
+      setPaymentAmountInput('');
+      setPaymentDate(new Date().toISOString().split('T')[0]);
+      setPaymentMode(existingPayment?.payment_mode || 'cash');
+      setPaymentNotes('');
+    } else {
+      setFallbackTotalAmountInput(order.total_amount ? String(order.total_amount) : '');
+      setPaymentAmountInput(order.advance_paid ? String(order.advance_paid) : '');
+      setPaymentDate(order.order_date || new Date().toISOString().split('T')[0]);
+      setPaymentMode('cash');
+      setPaymentNotes(order.total_amount !== undefined ? 'Prefilled from Detail Order Form details.' : '');
+    }
+  }, [
+    order.id,
+    hasInvoicedQuotation,
+    financialSummary.totalAmount,
+    financialSummary.advancePaid,
+    hasRecordedOrderPayments,
+    orderPaymentHistory.length,
+    existingPayment?.id,
+    existingPayment?.total_amount,
+    existingPayment?.advance_paid,
+    linkedInvoicedQuote?.id,
+    order.total_amount,
+    order.advance_paid,
+    order.order_date,
+    order.sub_category,
+  ]);
+
+  const effectiveTotalAmount = hasInvoicedQuotation
+    ? financialSummary.totalAmount
+    : Math.max(0, Number(fallbackTotalAmountInput) || 0);
+
+  const parsedInputPayment =
+    paymentAmountInput.trim() === '' ? 0 : Math.max(0, Number(paymentAmountInput) || 0);
+
+  const isSubsequentPaymentMode =
+    (hasInvoicedQuotation && hasRecordedOrderPayments) ||
+    (!hasInvoicedQuotation && orderPaymentHistory.length > 1);
+
+  const effectiveTotalReceived = isSubsequentPaymentMode
+    ? financialSummary.advancePaid + parsedInputPayment
+    : parsedInputPayment;
+
+  const balanceDue = Math.max(0, effectiveTotalAmount - effectiveTotalReceived);
+  const currentRecordedReceived = hasRecordedOrderPayments
+    ? financialSummary.advancePaid
+    : financialSummary.advancePaid;
+  const currentRecordedBalanceDue = Math.max(0, effectiveTotalAmount - currentRecordedReceived);
+
+  const handleSavePaymentForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (effectiveTotalAmount <= 0) {
+      addToast('Total contract/invoice amount must be greater than zero.', 'error');
+      return;
+    }
+
+    if (isSubsequentPaymentMode) {
+      if (parsedInputPayment <= 0) {
+        addToast('Enter a subsequent payment amount greater than zero.', 'error');
+        return;
+      }
+
+      const newPid = `pay_${order.id}_${Date.now().toString(36)}`;
+      const paymentRecord: Payment = {
+        id: newPid,
+        order_id: order.id,
+        total_amount: effectiveTotalAmount,
+        advance_paid: parsedInputPayment,
+        balance_due: Math.max(0, effectiveTotalAmount - (financialSummary.advancePaid + parsedInputPayment)),
+        payment_date: paymentDate || new Date().toISOString().split('T')[0],
+        payment_mode: paymentMode,
+        notes:
+          paymentNotes.trim() ||
+          (linkedInvoicedQuote
+            ? `Subsequent payment for Invoice ${linkedInvoicedQuote.id} - ${order.sub_category}`
+            : `Subsequent payment for Order ${order.article_no}`),
+        created_by: currentUser.id,
+        created_at: new Date().toISOString(),
+      };
+
+      onAddPayment(paymentRecord);
+      setPaymentAmountInput('');
+      setPaymentNotes('');
+      addToast('Subsequent payment logged while preserving prior payment history!', 'success');
+      return;
+    }
+
+    const pid =
+      (!hasInvoicedQuotation && existingPayment?.id) ||
+      `pay_${order.id}`;
+
     const paymentRecord: Payment = {
       id: pid,
       order_id: order.id,
-      total_amount: totalAmount,
-      advance_paid: advancePaid,
-      balance_due: balanceDue,
-      payment_date: paymentDate,
+      total_amount: effectiveTotalAmount,
+      advance_paid: parsedInputPayment,
+      balance_due: Math.max(0, effectiveTotalAmount - parsedInputPayment),
+      payment_date: paymentDate || new Date().toISOString().split('T')[0],
       payment_mode: paymentMode,
       notes: paymentNotes,
       created_by: currentUser.id,
@@ -276,36 +514,67 @@ export default function OrderDetailsView({
     };
 
     onAddPayment(paymentRecord);
-
-    try {
-      const { collection, doc, setDoc } = await import('firebase/firestore');
-      const { db: firestorePlatformDb } = await import('../db/firebase');
-      const pRef = doc(collection(firestorePlatformDb, 'payments'), pid);
-      await setDoc(pRef, paymentRecord);
-      addToast('Payment record updated and secured inside Firestore successfully!', 'success');
-    } catch (err) {
-      console.warn('Firestore write offline fallback:', err);
-      addToast('Payment record saved successfully!', 'success');
-    }
+    addToast('Payment record updated and secured inside Firestore successfully!', 'success');
   };
 
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = isAdminRole(currentUser.role);
+  const isManager = currentUser.role === 'manager';
+  const canManageQC = isAdmin || isManager || currentUser.role === 'qc_staff';
 
   const stages: OrderStage[] = [
     'Pending',
-    'Design',
-    'Carpentry',
-    'QC Check 1',
+    'Designing',
+    'Wood Procurement',
+    'Making Started',
+    'CNC Wood Carving',
+    'Assembly',
+    'QC 1',
+    'Making Completed',
     'Polish',
-    'QC Check 2',
-    'Ready to Dispatch',
-    'Dispatched',
+    'QC 2',
+    'Delivery',
   ];
 
-  const currentStageIndex = stages.indexOf(order.current_status);
+  const getStageIndex = (status: string) => {
+    const norm = normalizeStage(status);
+    if (norm === 'Ready to Dispatch' || norm === 'Ready To Dispatch' || norm === 'Dispatched' || norm === 'Delivery') {
+      return 10;
+    }
+    const idx = stages.indexOf(norm);
+    return idx !== -1 ? idx : 0;
+  };
+
+  const normalizedStatus = normalizeStage(order.current_status);
+  const currentStageIndex = getStageIndex(order.current_status);
+
+  // Debouncing lock to prevent accidental double-clicks from skipping stages
+  const [isAdvancing, setIsAdvancing] = React.useState(false);
+
+  // Dispatch Modal state
+  const [showDispatchModal, setShowDispatchModal] = React.useState(false);
+  const [dispatchForm, setDispatchForm] = React.useState({
+    dispatchDate: order.dispatchDate || order.delivery_date || new Date().toISOString().split('T')[0],
+    deliveryPersonName: order.deliveryPersonName || '',
+    deliveryPersonContact: order.deliveryPersonContact || '',
+    vehicleNumber: order.vehicleNumber || '',
+    dispatchNotes: order.dispatchNotes || '',
+  });
 
   // Administrative transition actions
   const triggerTransition = (nextStage: OrderStage, notesText = '', qcPassedValue: boolean | null = null) => {
+    if (isAdvancing) return;
+
+    if (nextStage === 'Making Started') {
+      const isApproved = order.wood_schedule_status === 'Approved' || order.wood_schedule?.status === 'Approved';
+      if (!isApproved) {
+        alert('Cannot move order to "Making Started". Admin approval for the Wood Schedule is required first.');
+        return;
+      }
+    }
+
+    setIsAdvancing(true);
+    setTimeout(() => setIsAdvancing(false), 1000);
+
     const log: StatusLog = {
       id: 'log_' + generateUUID().split('-')[0],
       order_id: order.id,
@@ -321,23 +590,259 @@ export default function OrderDetailsView({
     const updatedOrder: Order = {
       ...order,
       current_status: nextStage,
+      stage: nextStage,
       // If going backwards, we mark delayed if QC failed
       is_delayed: qcPassedValue === false ? true : order.is_delayed,
       updated_at: new Date().toISOString(),
     };
 
     onUpdateOrder(updatedOrder, log);
-    alert(`Order updated & status logged successful: now in "${nextStage}" stage.`);
+  };
+
+  const handleConfirmDispatch = () => {
+    if (isAdvancing) return;
+    setIsAdvancing(true);
+    setTimeout(() => setIsAdvancing(false), 1000);
+
+    const updatedOrder: Order = {
+      ...order,
+      current_status: 'Dispatched',
+      dispatchDate: dispatchForm.dispatchDate || new Date().toISOString().split('T')[0],
+      dispatchedAt: new Date().toISOString(),
+      dispatchedBy: currentUser.name || currentUser.id,
+      dispatchNotes: dispatchForm.dispatchNotes,
+      deliveryPersonName: dispatchForm.deliveryPersonName,
+      deliveryPersonContact: dispatchForm.deliveryPersonContact,
+      vehicleNumber: dispatchForm.vehicleNumber,
+      updated_at: new Date().toISOString(),
+    };
+
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: 'Dispatched',
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: new Date().toISOString(),
+      note: `Order physically dispatched from workshop. Driver: ${dispatchForm.deliveryPersonName || 'N/A'}, Vehicle: ${dispatchForm.vehicleNumber || 'N/A'}. ${dispatchForm.dispatchNotes}`,
+      qc_passed: true,
+    };
+
+    onUpdateOrder(updatedOrder, log);
+    setShowDispatchModal(false);
+  };
+
+  // QC Checkbox States
+  const [qc1Measurements, setQc1Measurements] = React.useState(
+    !!order.qc_1_measurements_verified || !!order.wood_schedule?.qc_check_1_details?.measurement
+  );
+  const [qc1Finish, setQc1Finish] = React.useState(
+    !!order.qc_1_finish_verified || !!order.wood_schedule?.qc_check_1_details?.finishing
+  );
+  const [qc1Buffer, setQc1Buffer] = React.useState(
+    !!order.qc_1_buffer_verified || !!order.wood_schedule?.qc_check_1_details?.buffer
+  );
+
+  const [qc2Polish, setQc2Polish] = React.useState(!!order.qc_2_polish_quality_verified);
+  const [qc2Surface, setQc2Surface] = React.useState(!!order.qc_2_surface_finish_approved);
+  const [qc2Final, setQc2Final] = React.useState(!!order.qc_2_final_product_approved);
+
+  // Sync state when order prop changes
+  React.useEffect(() => {
+    setQc1Measurements(!!order.qc_1_measurements_verified || !!order.wood_schedule?.qc_check_1_details?.measurement);
+    setQc1Finish(!!order.qc_1_finish_verified || !!order.wood_schedule?.qc_check_1_details?.finishing);
+    setQc1Buffer(!!order.qc_1_buffer_verified || !!order.wood_schedule?.qc_check_1_details?.buffer);
+    setQc2Polish(!!order.qc_2_polish_quality_verified);
+    setQc2Surface(!!order.qc_2_surface_finish_approved);
+    setQc2Final(!!order.qc_2_final_product_approved);
+  }, [
+    order.qc_1_measurements_verified,
+    order.qc_1_finish_verified,
+    order.qc_1_buffer_verified,
+    order.wood_schedule?.qc_check_1_details,
+    order.qc_2_polish_quality_verified,
+    order.qc_2_surface_finish_approved,
+    order.qc_2_final_product_approved,
+  ]);
+
+  // Stage Specific Action Handlers
+  const handleMoveToDesigning = () => {
+    triggerTransition('Designing', 'Order moved from Pending to Designing.');
+  };
+
+  const handleFinalizeDesign = () => {
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: 'Wood Procurement',
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: new Date().toISOString(),
+      note: 'Design specifications finalized. Order moved to Wood Procurement. Wood Schedule status set to Pending.',
+    };
+    const updatedOrder: Order = {
+      ...order,
+      current_status: 'Wood Procurement',
+      wood_schedule_status: 'Pending',
+      wood_schedule: order.wood_schedule
+        ? { ...order.wood_schedule, status: 'Pending' }
+        : undefined,
+      updated_at: new Date().toISOString(),
+    };
+    onUpdateOrder(updatedOrder, log);
+  };
+
+  const handleApproveWoodSchedule = () => {
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: 'Making Started',
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: new Date().toISOString(),
+      note: 'Admin approved Wood Schedule. Wood Procurement completed. Order automatically advanced to Making Started.',
+    };
+    const updatedOrder: Order = {
+      ...order,
+      wood_schedule_status: 'Approved',
+      wood_schedule: order.wood_schedule
+        ? { ...order.wood_schedule, status: 'Approved' }
+        : undefined,
+      current_status: 'Making Started',
+      carpenter_sub_status: 'under_carpentry',
+      updated_at: new Date().toISOString(),
+    };
+    onUpdateOrder(updatedOrder, log);
+  };
+
+  const handleRejectWoodSchedule = () => {
+    const note = prompt('Enter reason for rejecting Wood Sheet (optional):', 'Wood schedule requires revision.');
+    if (note === null) return;
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: 'Wood Procurement',
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: new Date().toISOString(),
+      note: note ? `Admin rejected Wood Schedule: ${note}` : 'Admin rejected Wood Schedule.',
+    };
+    const updatedOrder: Order = {
+      ...order,
+      wood_schedule_status: 'Rejected',
+      wood_schedule: order.wood_schedule
+        ? { ...order.wood_schedule, status: 'Rejected' }
+        : undefined,
+      wood_rejection_note: note || undefined,
+      current_status: 'Wood Procurement',
+      updated_at: new Date().toISOString(),
+    };
+    onUpdateOrder(updatedOrder, log);
+  };
+
+  const handleCompleteCarpentry = () => {
+    if (order.requires_cnc) {
+      triggerTransition('CNC Wood Carving', 'Carpentry completed. Order moved to CNC Wood Carving.');
+    } else {
+      triggerTransition('Assembly', 'Carpentry completed. Order moved to Assembly.');
+    }
+  };
+
+  const handlePassQC1 = () => {
+    const updatedWoodSchedule = order.wood_schedule
+      ? {
+          ...order.wood_schedule,
+          qc_check_1_details: {
+            measurement: true,
+            finishing: true,
+            buffer: true,
+          },
+        }
+      : undefined;
+
+    const updatedOrder: Order = {
+      ...order,
+      qc_1_measurements_verified: true,
+      qc_1_finish_verified: true,
+      qc_1_buffer_verified: true,
+      qc_1_status: 'passed',
+      carpenter_sub_status: 'completed',
+      wood_schedule: updatedWoodSchedule,
+      last_qc_failure: order.last_qc_failure?.stage === 'QC 1' ? { ...order.last_qc_failure, resolved: true } : order.last_qc_failure,
+      current_status: 'Making Completed',
+      stage: 'Making Completed',
+      completion_popup_acknowledged: false,
+      completionPopupShown: false,
+      updated_at: new Date().toISOString(),
+    };
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: 'Making Completed',
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: new Date().toISOString(),
+      note: 'QC 1 passed: Measurements, Finish, and Buffer verified. Production advanced to Making Completed.',
+      qc_passed: true,
+    };
+    onUpdateOrder(updatedOrder, log);
+    addToast('QC 1 verified & saved! Production advanced to Making Completed.');
+  };
+
+  const handleMoveToPolish = () => {
+    triggerTransition('Polish', 'Carpentry completed and verified. Order moved to Polish stage.');
+  };
+
+  const handleCompletePolish = () => {
+    triggerTransition('QC 2', 'Polish completed. Order moved to QC 2.');
+  };
+
+  const handlePassQC2 = () => {
+    const updatedOrder: Order = {
+      ...order,
+      qc_2_polish_quality_verified: true,
+      qc_2_surface_finish_approved: true,
+      qc_2_final_product_approved: true,
+      qc_2_status: 'passed',
+      last_qc_failure: order.last_qc_failure?.stage === 'QC 2' ? { ...order.last_qc_failure, resolved: true } : order.last_qc_failure,
+      current_status: 'Delivery',
+      stage: 'Delivery',
+      updated_at: new Date().toISOString(),
+    };
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: 'Delivery',
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: new Date().toISOString(),
+      note: 'QC 2 passed: Polish Quality, Surface Finish, and Final Product approved. Order moved to Delivery stage.',
+      qc_passed: true,
+    };
+    onUpdateOrder(updatedOrder, log);
+    addToast('QC 2 verified & approved! Order moved to Delivery.');
   };
 
   const handleAdminStepAction = (actionType: 'forward' | 'fail_qc_1' | 'fail_qc_2') => {
+    if (isAdvancing) return;
     if (actionType === 'forward') {
       const nextIdx = currentStageIndex + 1;
       if (nextIdx < stages.length) {
-        triggerTransition(stages[nextIdx], `Admin advanced order to "${stages[nextIdx]}".`);
+        const nextStage = stages[nextIdx];
+        if (nextStage === 'Dispatched' || nextStage === 'Delivery') {
+          setShowDispatchModal(true);
+        } else {
+          triggerTransition(nextStage, `Admin advanced order to "${nextStage}".`);
+        }
       }
     } else if (actionType === 'fail_qc_1') {
-      setQcFailLogStage('Carpentry');
+      setQcFailLogStage('Assembly');
       setShowQcFailModal(true);
     } else if (actionType === 'fail_qc_2') {
       setQcFailLogStage('Polish');
@@ -346,13 +851,81 @@ export default function OrderDetailsView({
   };
 
   const submitQcFailure = () => {
-    if (!qcFailNote.trim()) {
-      alert('Please fill out a specific note text detailing what failed during quality audits.');
-      return;
-    }
+    const isQc1 = normalizedStatus === 'QC 1' || normalizedStatus === 'QC Check 1' || qcFailLogStage === 'Assembly' || qcFailLogStage === 'Making Started';
+    const failedStageName = isQc1 ? 'QC 1' : 'QC 2';
+    const revertTargetStage: OrderStage = isQc1 ? 'Assembly' : 'Polish';
+
+    const failTimestamp = new Date().toISOString();
+    const inspectorName = currentUser.name || (isAdmin ? 'Admin' : 'Manager');
+
+    const failureInfo: QCFailureInfo = {
+      stage: failedStageName,
+      failed_by: inspectorName,
+      failed_at: failTimestamp,
+      notes: qcFailNote.trim(),
+      acknowledged: false,
+      resolved: false,
+    };
+
+    const log: StatusLog = {
+      id: 'log_' + generateUUID().split('-')[0],
+      order_id: order.id,
+      stage: revertTargetStage,
+      changed_by: currentUser.id,
+      changed_by_name: currentUser.name,
+      changed_by_role: currentUser.role,
+      timestamp: failTimestamp,
+      note: qcFailNote.trim() ? `QC Audit Failed (${failedStageName}): ${qcFailNote.trim()}` : `QC Audit Failed (${failedStageName})`,
+      qc_passed: false,
+    };
+
+    const updatedWoodSchedule = isQc1 && order.wood_schedule
+      ? {
+          ...order.wood_schedule,
+          qc_check_1_details: {
+            measurement: false,
+            finishing: false,
+            buffer: false,
+          },
+        }
+      : order.wood_schedule;
+
+    const updatedOrder: Order = {
+      ...order,
+      current_status: revertTargetStage,
+      stage: revertTargetStage,
+      wood_schedule: updatedWoodSchedule,
+      is_delayed: true,
+      last_qc_failure: failureInfo,
+      ...(isQc1 ? {
+        qc_1_measurements_verified: false,
+        qc_1_finish_verified: false,
+        qc_1_buffer_verified: false,
+        qc_1_status: 'failed',
+        qc_1_fail_notes: qcFailNote.trim(),
+        qc_1_failed_at: failTimestamp,
+        qc_1_failed_by: inspectorName,
+      } : {
+        qc_2_polish_quality_verified: false,
+        qc_2_surface_finish_approved: false,
+        qc_2_final_product_approved: false,
+        qc_2_status: 'failed',
+        qc_2_fail_notes: qcFailNote.trim(),
+        qc_2_failed_at: failTimestamp,
+        qc_2_failed_by: inspectorName,
+      }),
+      updated_at: failTimestamp,
+    };
+
     setShowQcFailModal(false);
-    triggerTransition(qcFailLogStage, `QC audit failed: ${qcFailNote}`, false);
+    onUpdateOrder(updatedOrder, log);
     setQcFailNote('');
+    if (isQc1) {
+      setQc1Measurements(false);
+      setQc1Finish(false);
+      setQc1Buffer(false);
+    }
+    addToast(isQc1 ? 'QC 1 marked failed. Order reverted to Assembly.' : 'QC 2 marked failed. Order reverted to Polish.');
   };
 
   const handleAddImage = () => {
@@ -425,37 +998,57 @@ export default function OrderDetailsView({
       </div>
 
       {/* Main Order Title bar detail */}
-      <div className="bg-[#fcfcfb] border border-stone-200 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
-        <div className="space-y-1">
+      <div className="bg-[#fcfcfb] border border-stone-200 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-xs">
+        <div className="space-y-1 min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h1 className="text-xl md:text-2xl font-black font-display text-stone-900 tracking-tight">{order.article_no}</h1>
             <span
               className={`px-3 py-0.5 text-[10px] uppercase font-mono font-black border rounded-md ${
-                order.current_status === 'Ready to Dispatch'
+                normalizedStatus === 'Ready to Dispatch' || normalizedStatus === 'Ready To Dispatch' || normalizedStatus === 'Delivery'
                   ? 'bg-green-150 text-green-800 border-green-300'
-                  : order.current_status === 'Dispatched'
+                  : normalizedStatus === 'Dispatched'
                   ? 'bg-emerald-100 text-emerald-850 border-emerald-300'
                   : 'bg-amber-100 text-[#593622] border-amber-300 animate-pulse'
               }`}
             >
-              {order.current_status === 'Ready to Dispatch' ? 'Ready' : order.current_status === 'Dispatched' ? 'Dispatched' : 'In Production'}
+              {normalizedStatus === 'Ready to Dispatch' || normalizedStatus === 'Ready To Dispatch' || normalizedStatus === 'Delivery'
+                ? 'Ready'
+                : normalizedStatus === 'Dispatched'
+                ? 'Dispatched'
+                : 'In Production'}
             </span>
           </div>
           <p className="text-stone-500 text-xs">
             Customer: <strong>{cust?.name || 'Walk-In'}</strong> ({cust?.phone || 'No Phone'}) | Assigned Carpenter:{' '}
             <strong>{carpenter?.name || 'Unassigned'}</strong>
+            {order.parent_order_id && (
+              <span> | Parent Order Ref: <strong className="font-mono text-[#593622]">{order.parent_order_id}</strong></span>
+            )}
           </p>
         </div>
 
+        {/* Quotation / Invoice quick-access component in header */}
+        <OrderQuotationAccess
+          order={order}
+          orders={orders}
+          customers={customers}
+          crmCustomers={crmCustomers}
+          crmQuotations={crmQuotations}
+          crmPayments={crmPayments}
+          payments={payments}
+          currentUser={currentUser}
+          onNavigateToCRMQuotation={onNavigateToCRMQuotation}
+        />
+
         {/* Dense visual dates metadata row */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 bg-white p-3 rounded-xl border border-stone-150 font-sans text-xs">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 bg-white p-3 rounded-xl border border-stone-150 font-sans text-xs shrink-0">
           <div>
             <span className="text-[10px] text-stone-400 font-bold block uppercase">Order Date</span>
-            <strong className="text-stone-850 mt-0.5 block">{order.order_date}</strong>
+            <strong className="text-stone-850 mt-0.5 block">{formatToDDMMYYYY(order.order_date)}</strong>
           </div>
           <div>
             <span className="text-[10px] text-stone-400 font-bold block uppercase">Delivery Target</span>
-            <strong className="text-stone-850 mt-0.5 block font-mono text-[11px] font-black">{order.delivery_date}</strong>
+            <strong className="text-stone-850 mt-0.5 block font-mono text-[11px] font-black">{formatToDDMMYYYY(order.delivery_date)}</strong>
           </div>
           <div>
             <span className="text-[10px] text-stone-400 font-bold block uppercase">Priority</span>
@@ -515,8 +1108,12 @@ export default function OrderDetailsView({
               {/* Mobile View: Vertical Timeline */}
               <div className="md:hidden space-y-3.5 relative pl-1.5 py-1">
                 {stages.map((stg, i) => {
-                  const passed = i < currentStageIndex;
-                  const active = i === currentStageIndex;
+                  const isDispatched = normalizedStatus === 'Dispatched';
+                  const isQc1Failed = stg === 'QC 1' && order.qc_1_status === 'failed';
+                  const isQc2Failed = stg === 'QC 2' && order.qc_2_status === 'failed';
+                  const isFailed = (isQc1Failed || isQc2Failed) && !isDispatched && i >= currentStageIndex;
+                  const passed = isDispatched || (i < currentStageIndex && !isFailed);
+                  const active = !isDispatched && i === currentStageIndex;
                   return (
                     <div key={stg} className="flex items-center gap-4 relative">
                       {i < stages.length - 1 && (
@@ -529,17 +1126,21 @@ export default function OrderDetailsView({
                         className={`h-7 w-7 rounded-full flex items-center justify-center shrink-0 z-10 text-[10px] font-mono font-bold transition ${
                           active
                             ? 'bg-[#593622] text-amber-300 border-amber-500 shadow-md ring-4 ring-amber-500/10'
+                            : isFailed
+                            ? 'bg-rose-50 text-rose-700 border-rose-500 shadow-xs ring-2 ring-rose-400/20'
                             : passed
                             ? 'bg-green-600 text-white border-green-700'
                             : 'bg-white text-stone-400 border-stone-200'
                         }`}
                       >
-                        {passed ? (
+                        {isFailed ? (
+                          <span className="text-rose-600 font-bold">✕</span>
+                        ) : passed ? (
                           <motion.span initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ delay: 0.1 }}>✓</motion.span>
                         ) : i + 1}
                       </motion.div>
                       <div className="flex-1">
-                        <span className={`text-[11px] font-semibold ${active ? 'text-stone-900 font-bold' : 'text-stone-500'}`}>
+                        <span className={`text-[11px] font-semibold ${active ? 'text-stone-900 font-bold' : isFailed ? 'text-rose-700 font-bold' : 'text-stone-500'}`}>
                           {stg}
                         </span>
                         {active && (
@@ -551,6 +1152,11 @@ export default function OrderDetailsView({
                             Current Stage
                           </motion.span>
                         )}
+                        {isFailed && (
+                          <span className="text-[9px] text-rose-600 font-bold uppercase tracking-wider block leading-none mt-1">
+                            Audit Failed (Reverted)
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
@@ -559,13 +1165,17 @@ export default function OrderDetailsView({
 
               {/* Desktop View: Horizontal Stepper */}
               <div className="hidden md:block overflow-x-auto no-scrollbar w-full py-1">
-                <div className="relative flex justify-between min-w-[720px] font-mono text-[10px] font-bold text-stone-400 py-2">
+                <div className="relative flex justify-between min-w-[940px] font-mono text-[10px] font-bold text-stone-400 py-2 px-3">
                   <div className="absolute top-6 left-6 right-6 h-0.5 bg-stone-100 -translate-y-1/2" />
                   {stages.map((stg, i) => {
-                    const passed = i < currentStageIndex;
-                    const active = i === currentStageIndex;
+                    const isDispatched = normalizedStatus === 'Dispatched';
+                    const isQc1Failed = stg === 'QC 1' && order.qc_1_status === 'failed';
+                    const isQc2Failed = stg === 'QC 2' && order.qc_2_status === 'failed';
+                    const isFailed = (isQc1Failed || isQc2Failed) && !isDispatched && i >= currentStageIndex;
+                    const passed = isDispatched || (i < currentStageIndex && !isFailed);
+                    const active = !isDispatched && i === currentStageIndex;
                     return (
-                      <div key={stg} className="relative z-10 flex flex-col items-center shrink-0 w-[80px]">
+                      <div key={stg} className="relative z-10 flex flex-col items-center shrink-0 w-[78px]">
                         <motion.div
                           initial={active ? { scale: 0.75, y: 4 } : { scale: 1, y: 0 }}
                           animate={active ? { scale: [1, 1.08, 1], y: [0, -3, 0] } : { scale: 1, y: 0 }}
@@ -573,18 +1183,22 @@ export default function OrderDetailsView({
                           className={`h-7 w-7 rounded-full flex items-center justify-center border transition ${
                             active
                               ? 'bg-[#593622] text-amber-300 border-amber-500 shadow-md ring-4 ring-amber-500/10'
+                              : isFailed
+                              ? 'bg-rose-50 text-rose-700 border-rose-500 shadow-xs ring-2 ring-rose-400/20'
                               : passed
                               ? 'bg-green-600 text-white border-green-700'
                               : 'bg-white text-stone-400 border-stone-200'
                           }`}
                         >
-                          {passed ? (
+                          {isFailed ? (
+                            <span className="text-rose-600 font-bold">✕</span>
+                          ) : passed ? (
                             <motion.span initial={{ scale: 0 }} animate={{ scale: 1 }}>✓</motion.span>
                           ) : (
                             i + 1
                           )}
                         </motion.div>
-                        <span className={`text-[9px] font-sans text-center mt-2 block truncate w-full ${active ? 'text-stone-900 font-extrabold' : 'text-stone-400'}`}>
+                        <span className={`text-[9px] font-sans text-center mt-2 block leading-tight w-full ${active ? 'text-stone-900 font-extrabold' : isFailed ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
                           {stg}
                         </span>
                       </div>
@@ -606,84 +1220,430 @@ export default function OrderDetailsView({
                 <div>
                   <span className="text-[10px] font-bold text-[#593622] uppercase tracking-wider">Current Active Gate</span>
                   <p className="text-stone-850 font-bold font-sans text-sm mt-0.5">
-                    {order.current_status}
+                    {normalizedStatus}
                   </p>
                 </div>
-                <div className="font-mono text-stone-400 text-[10px] font-bold">
-                  Staged order tracking: {currentStageIndex + 1} of 7 completed
+                <div className="font-mono text-stone-500 text-[11px] font-bold bg-stone-100 px-2.5 py-1 rounded-lg border border-stone-200">
+                  Stage tracking: {normalizedStatus === 'Dispatched' ? 11 : currentStageIndex} of 11 stages completed
                 </div>
               </div>
 
-              <p className="text-stone-600 text-[11px]">
-                {order.current_status === 'Pending' && 'Order registered. Design drawing specifications draft validation pending.'}
-                {order.current_status === 'Design' && 'Draft blueprint measurements and catalog reviews active under designers.'}
-                {order.current_status === 'Carpentry' && 'Carpentry workshop underway. Assembly, edge-banding and framework cutting.'}
-                {order.current_status === 'QC Check 1' && 'Administrator checking structural integrity, dimension margins and joints before routing to polish.'}
-                {order.current_status === 'Polish' && 'Polish department staining, sealing, high-gloss PU sealer coating.'}
-                {order.current_status === 'QC Check 2' && 'Admin final review checking varnish thickness, lacquer evenness, soft-closes.'}
-                {order.current_status === 'Ready to Dispatch' && 'Pass checks! Secure wrapping processed and item logged for dispatch truck.'}
-                {order.current_status === 'Dispatched' && 'Furniture item has been securely dispatched to the customer delivery destination.'}
-              </p>
+              <div className="text-stone-600 text-[11px] space-y-2">
+                {normalizedStatus === 'Pending' && <p>Order has just been created. No department has received it yet.</p>}
+                {normalizedStatus === 'Designing' && <p>Drafting blueprints, measurements, reference drawings, and catalogue selections.</p>}
+                {normalizedStatus === 'Wood Procurement' && <p>Raw timber calculation and component wood schedule preparation.</p>}
+                {normalizedStatus === 'Making Started' && <p>Carpentry manufacturing and framework assembly in progress.</p>}
+                {normalizedStatus === 'CNC Wood Carving' && <p>Computer numerical control routing and decorative wood carving in progress.</p>}
+                {normalizedStatus === 'Assembly' && <p>Woodwork components and carved elements assembly in progress.</p>}
+                {normalizedStatus === 'QC 1' && <p>First Quality Check (Carpentry & Assembly Audit) before polishing.</p>}
+                {normalizedStatus === 'Making Completed' && <p>Carpentry & assembly work fully finished, sanded, and ready for polishing.</p>}
+                {normalizedStatus === 'Polish' && <p>Surface polishing, staining, and protective lacquer coating in progress.</p>}
+                {normalizedStatus === 'QC 2' && <p>Final Quality Check (Polish & Finish Inspection) before dispatch.</p>}
+                {(normalizedStatus === 'Ready To Dispatch' || normalizedStatus === 'Ready to Dispatch' || normalizedStatus === 'Delivery') && <p>Product packaging complete and placed in dispatch bay.</p>}
+                {normalizedStatus === 'Dispatched' && <p>Product has been physically dispatched from workshop to customer.</p>}
+              </div>
 
-              {/* Administrative Transition triggers buttons */}
-              {isAdmin && order.current_status !== 'Dispatched' && (
-                <div className="pt-2 flex flex-wrap gap-2 border-t border-stone-150">
-                  <span className="text-[10px] font-bold text-stone-400 block w-full">ADMIN CONTROLLER GATEWAYS:</span>
-                  
-                  {order.current_status !== 'Carpentry' && order.current_status !== 'Polish' && order.current_status !== 'Ready to Dispatch' && (
-                    <button
-                      onClick={() => handleAdminStepAction('forward')}
-                      className="bg-[#593622] hover:bg-[#402414] text-white px-3 py-1.5 font-bold rounded-lg text-[10px] uppercase tracking-wider transition shadow-sm flex items-center gap-1"
-                    >
-                      <CheckCircle2 size={11} /> Advanced Stage Forward
-                    </button>
+              {/* STAGE SPECIFIC ACTION CONTROLS */}
+              {normalizedStatus !== 'Dispatched' ? (
+                <div className="pt-3 border-t border-stone-200/80 space-y-3">
+                  {/* STAGE 1: PENDING */}
+                  {normalizedStatus === 'Pending' && (isAdmin || isManager) && (
+                    <div className="flex items-center justify-between bg-stone-100 p-3 rounded-xl border border-stone-200">
+                      <span className="text-stone-700 font-semibold text-xs">Ready to begin design phase?</span>
+                      <button
+                        disabled={isAdvancing}
+                        onClick={handleMoveToDesigning}
+                        className="bg-[#593622] hover:bg-[#402414] text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 size={13} /> Move to Designing
+                      </button>
+                    </div>
                   )}
 
-                  {order.current_status === 'Ready to Dispatch' && (
-                    <button
-                      onClick={() => triggerTransition('Dispatched', 'Admin authorized logistics departure: Order registered on transport manifest.', true)}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 font-bold rounded-lg text-[10px] uppercase tracking-wider transition shadow-sm flex items-center gap-1"
-                    >
-                      <CheckCircle2 size={11} /> Ship & Dispatch Furniture
-                    </button>
+                  {/* STAGE 2: DESIGNING */}
+                  {normalizedStatus === 'Designing' && (isAdmin || isManager) && (
+                    <div className="flex items-center justify-between bg-stone-100 p-3 rounded-xl border border-stone-200">
+                      <span className="text-stone-700 font-semibold text-xs">Finalize design blueprints & measurements</span>
+                      <button
+                        disabled={isAdvancing}
+                        onClick={handleFinalizeDesign}
+                        className="bg-[#593622] hover:bg-[#402414] text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 size={13} /> Finalize Design
+                      </button>
+                    </div>
                   )}
 
-                  {order.current_status === 'QC Check 1' && (
-                    <>
-                      <button
-                        onClick={() => triggerTransition('Polish', 'Admin audited structural joints: QC Pass 1 successful.', true)}
-                        className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 font-bold rounded-lg text-[10px] uppercase tracking-wider transition"
-                      >
-                        Pass QC Check 1
-                      </button>
-                      <button
-                        onClick={() => handleAdminStepAction('fail_qc_1')}
-                        className="bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 font-bold rounded-lg text-[10px] uppercase tracking-wider transition"
-                      >
-                        Fail (Send back to Carpentry)
-                      </button>
-                    </>
+                  {/* STAGE 3: WOOD PROCUREMENT */}
+                  {normalizedStatus === 'Wood Procurement' && (
+                    <div className="space-y-2 bg-amber-50/60 p-3 rounded-xl border border-amber-200">
+                      {order.wood_schedule_status === 'Pending' || order.wood_schedule_status === 'Pending Review' || (!order.wood_schedule_status && order.wood_schedule) ? (
+                        <div className="space-y-2">
+                          <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
+                            <Clock size={15} className="text-amber-700" />
+                            <span>Wood Sheet Submitted - Awaiting Admin Approval</span>
+                          </div>
+                          {(isAdmin || isManager) && (
+                            <div className="flex gap-2 pt-1">
+                              <button
+                                disabled={isAdvancing}
+                                onClick={handleApproveWoodSchedule}
+                                className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1 cursor-pointer"
+                              >
+                                <CheckCircle2 size={13} /> Approve Wood Sheet
+                              </button>
+                              <button
+                                disabled={isAdvancing}
+                                onClick={handleRejectWoodSchedule}
+                                className="bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1 cursor-pointer"
+                              >
+                                Reject Wood Sheet
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : order.wood_schedule_status === 'Rejected' ? (
+                        <div className="text-rose-900 text-xs space-y-1">
+                          <strong className="block font-bold">⚠️ Wood Sheet Rejected: {order.wood_rejection_note}</strong>
+                          <p className="text-stone-600 text-[11px]">Please edit the Wood Schedule table below and resubmit.</p>
+                        </div>
+                      ) : (
+                        <div className="text-stone-700 text-xs">
+                          <span>Fill out the Wood Schedule calculation table below and click Submit Wood Schedule.</span>
+                        </div>
+                      )}
+                    </div>
                   )}
 
-                  {order.current_status === 'QC Check 2' && (
-                    <>
+                  {/* STAGE 4: MAKING STARTED */}
+                  {normalizedStatus === 'Making Started' && (
+                    <div className="flex items-center justify-between bg-stone-100 p-3 rounded-xl border border-stone-200">
+                      <div>
+                        <span className="text-stone-800 font-bold text-xs block">Carpentry framework assembly underway</span>
+                        <span className="text-[11px] text-stone-500">
+                          {order.requires_cnc ? 'Next stage: CNC Wood Carving' : 'Next stage: Assembly'}
+                        </span>
+                      </div>
                       <button
-                        onClick={() => triggerTransition('Ready to Dispatch', 'Admin audited PU luster coats: QC Pass 2 successful.', true)}
-                        className="bg-green-600 hover:bg-green-700 text-white px-2.5 py-1.5 font-bold rounded-lg text-[10px] uppercase tracking-wider transition"
+                        disabled={isAdvancing}
+                        onClick={handleCompleteCarpentry}
+                        className="bg-[#593622] hover:bg-[#402414] text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer"
                       >
-                        Pass QC Check 2
+                        <CheckCircle2 size={13} /> {order.requires_cnc ? 'Complete Carpentry → CNC' : 'Complete Carpentry → Assembly'}
                       </button>
-                      <button
-                        onClick={() => handleAdminStepAction('fail_qc_2')}
-                        className="bg-[#be123c] hover:bg-[#9f1239] text-white px-2.5 py-1.5 font-bold rounded-lg text-[10px] uppercase tracking-wider transition"
-                      >
-                        Fail (Send back to Polish)
-                      </button>
-                    </>
+                    </div>
                   )}
+
+                  {/* STAGE 5: CNC WOOD CARVING */}
+                  {normalizedStatus === 'CNC Wood Carving' && (
+                    <div className="bg-cyan-50/80 p-3.5 rounded-xl border border-cyan-300 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-xs text-cyan-950 uppercase tracking-wide flex items-center gap-1.5">
+                          <Cpu size={14} className="text-cyan-800" />
+                          CNC Wood Carving in Progress
+                        </span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-cyan-200 text-cyan-900">
+                          {order.cnc_status === 'in_progress' ? 'CNC working ⚙' : 'Queued for Carving'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-stone-600">
+                        Order is active in the CNC Workshop. CNC Manager or Admin can record machine details and advance order to Assembly.
+                      </p>
+                      <div className="flex gap-2 pt-1">
+                        <button
+                          disabled={isAdvancing}
+                          onClick={() => triggerTransition('Assembly', 'CNC Wood Carving completed. Order moved to Assembly.')}
+                          className="bg-cyan-800 hover:bg-cyan-900 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <CheckCircle2 size={13} /> Complete CNC Carving → Assembly
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STAGE 6: ASSEMBLY */}
+                  {normalizedStatus === 'Assembly' && (
+                    <div className="bg-amber-50/70 p-4 rounded-xl border border-amber-300 space-y-3">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div className="flex items-center gap-2">
+                          <Hammer size={16} className="text-[#593622]" />
+                          <span className="font-bold text-sm text-[#593622]">Assembly</span>
+                        </div>
+                        <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-amber-200/80 text-amber-900">
+                          Stage 6 of 11 • Active
+                        </span>
+                      </div>
+
+                      {order.last_qc_failure?.stage === 'QC 1' && !order.last_qc_failure?.resolved && (
+                        <div className="bg-rose-50 border border-rose-200 text-rose-800 p-2.5 rounded-lg text-xs space-y-1">
+                          <div className="flex items-center gap-1.5 font-bold">
+                            <AlertCircle size={14} className="text-rose-600" />
+                            <span>QC 1 Reinspection Required</span>
+                          </div>
+                          <p className="text-[11px] text-rose-700">
+                            Order was returned from QC 1 by {order.last_qc_failure.failed_by}
+                            {order.last_qc_failure.notes ? `: "${order.last_qc_failure.notes}"` : '.'}
+                          </p>
+                        </div>
+                      )}
+
+                      <p className="text-xs text-stone-600">
+                        Assembly of woodwork and carved components underway. Once assembly is finalized, mark as completed to send to QC 1.
+                      </p>
+
+                      <div className="pt-1">
+                        <button
+                          disabled={isAdvancing}
+                          onClick={() => {
+                            setQc1Measurements(false);
+                            setQc1Finish(false);
+                            setQc1Buffer(false);
+                            triggerTransition('QC 1', 'Assembly completed. Order moved to QC 1.');
+                          }}
+                          className="bg-[#593622] hover:bg-[#402414] text-white px-4 py-2 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-2 cursor-pointer"
+                        >
+                          <CheckCircle2 size={14} /> Mark Assembly as Completed
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STAGE 7: QC 1 */}
+                  {normalizedStatus === 'QC 1' && (
+                    <div className="bg-amber-50/80 p-3.5 rounded-xl border border-amber-300 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-xs text-amber-950 uppercase tracking-wide block">
+                          QC Check 1 (Carpentry & Assembly Audit)
+                        </span>
+                        {order.qc_1_status === 'failed' && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 border border-rose-200">
+                            Previous Audit Failed
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs text-stone-800">
+                        <label className="flex items-center gap-2 bg-white p-2 rounded-lg border border-stone-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={qc1Measurements}
+                            onChange={(e) => setQc1Measurements(e.target.checked)}
+                            className="rounded text-amber-700 focus:ring-amber-500 h-4 w-4"
+                          />
+                          <span className="font-semibold">Measurements Verified</span>
+                        </label>
+                        <label className="flex items-center gap-2 bg-white p-2 rounded-lg border border-stone-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={qc1Finish}
+                            onChange={(e) => setQc1Finish(e.target.checked)}
+                            className="rounded text-amber-700 focus:ring-amber-500 h-4 w-4"
+                          />
+                          <span className="font-semibold">Finish Verified</span>
+                        </label>
+                        <label className="flex items-center gap-2 bg-white p-2 rounded-lg border border-stone-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={qc1Buffer}
+                            onChange={(e) => setQc1Buffer(e.target.checked)}
+                            className="rounded text-amber-700 focus:ring-amber-500 h-4 w-4"
+                          />
+                          <span className="font-semibold">Buffer Verified</span>
+                        </label>
+                      </div>
+                      <div className="flex gap-2 pt-1">
+                        <button
+                          disabled={isAdvancing || !(qc1Measurements && qc1Finish && qc1Buffer)}
+                          onClick={handlePassQC1}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-bold text-white transition flex items-center gap-1.5 ${
+                            qc1Measurements && qc1Finish && qc1Buffer
+                              ? 'bg-green-600 hover:bg-green-700 cursor-pointer shadow-xs'
+                              : 'bg-stone-300 cursor-not-allowed opacity-70'
+                          }`}
+                        >
+                          <CheckCircle2 size={13} /> Save QC 1
+                        </button>
+                        {canManageQC && (
+                          <button
+                            disabled={isAdvancing}
+                            onClick={() => handleAdminStepAction('fail_qc_1')}
+                            className="bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition shadow-xs cursor-pointer"
+                          >
+                            Fail QC 1 (Revert)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STAGE 8: MAKING COMPLETED */}
+                  {normalizedStatus === 'Making Completed' && (
+                    <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 space-y-2">
+                      <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs">
+                        <CheckCircle2 size={16} className="text-emerald-600" />
+                        <span>✔ Carpentry & Assembly Completed Successfully</span>
+                      </div>
+                      <button
+                        disabled={isAdvancing}
+                        onClick={handleMoveToPolish}
+                        className="bg-[#593622] hover:bg-[#402414] text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer mt-1"
+                      >
+                        <CheckCircle2 size={13} /> Carpentry Done - Move to Polish
+                      </button>
+                    </div>
+                  )}
+
+                  {/* STAGE 9: POLISH */}
+                  {normalizedStatus === 'Polish' && (
+                    <div className="flex items-center justify-between bg-stone-100 p-3 rounded-xl border border-stone-200">
+                      <span className="text-stone-700 font-semibold text-xs">Polishing, staining & protective sealer coat</span>
+                      <button
+                        disabled={isAdvancing}
+                        onClick={handleCompletePolish}
+                        className="bg-[#593622] hover:bg-[#402414] text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 size={13} /> Complete Polish
+                      </button>
+                    </div>
+                  )}
+
+                  {/* STAGE 10: QC 2 */}
+                  {normalizedStatus === 'QC 2' && (
+                    <div className="bg-amber-50/80 p-3.5 rounded-xl border border-amber-300 space-y-3">
+                      <span className="font-bold text-xs text-amber-950 uppercase tracking-wide block">
+                        QC Check 2 (Polish & Final Product Inspection)
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs text-stone-800">
+                        <label className="flex items-center gap-2 bg-white p-2 rounded-lg border border-stone-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={qc2Polish}
+                            onChange={(e) => setQc2Polish(e.target.checked)}
+                            className="rounded text-amber-700 focus:ring-amber-500 h-4 w-4"
+                          />
+                          <span className="font-semibold">Polish Quality Verified</span>
+                        </label>
+                        <label className="flex items-center gap-2 bg-white p-2 rounded-lg border border-stone-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={qc2Surface}
+                            onChange={(e) => setQc2Surface(e.target.checked)}
+                            className="rounded text-amber-700 focus:ring-amber-500 h-4 w-4"
+                          />
+                          <span className="font-semibold">Surface Finish Approved</span>
+                        </label>
+                        <label className="flex items-center gap-2 bg-white p-2 rounded-lg border border-stone-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={qc2Final}
+                            onChange={(e) => setQc2Final(e.target.checked)}
+                            className="rounded text-amber-700 focus:ring-amber-500 h-4 w-4"
+                          />
+                          <span className="font-semibold">Final Product Approved</span>
+                        </label>
+                      </div>
+                      <div className="flex gap-2 pt-1">
+                        <button
+                          disabled={isAdvancing || !(qc2Polish && qc2Surface && qc2Final)}
+                          onClick={handlePassQC2}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-bold text-white transition flex items-center gap-1.5 ${
+                            qc2Polish && qc2Surface && qc2Final
+                              ? 'bg-green-600 hover:bg-green-700 cursor-pointer shadow-xs'
+                              : 'bg-stone-300 cursor-not-allowed opacity-70'
+                          }`}
+                        >
+                          <CheckCircle2 size={13} /> Approve Final QC
+                        </button>
+                        {canManageQC && (
+                          <button
+                            disabled={isAdvancing}
+                            onClick={() => handleAdminStepAction('fail_qc_2')}
+                            className="bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition shadow-xs cursor-pointer"
+                          >
+                            Fail QC 2 (Revert)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STAGE 11: DELIVERY / READY TO DISPATCH */}
+                  {(normalizedStatus === 'Ready To Dispatch' || normalizedStatus === 'Ready to Dispatch' || normalizedStatus === 'Delivery') && (
+                    <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 space-y-2">
+                      <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs">
+                        <CheckCircle2 size={16} className="text-emerald-600" />
+                        <span>✔ Product Ready for Delivery / Dispatch</span>
+                      </div>
+                      {canManageQC && (
+                        <button
+                          disabled={isAdvancing}
+                          onClick={() => setShowDispatchModal(true)}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer mt-1"
+                        >
+                          <CheckCircle2 size={13} /> Dispatch Order
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 text-xs text-emerald-900 font-bold flex items-center gap-2">
+                  <CheckCircle2 size={18} className="text-emerald-600" />
+                  <span>✔ Order Dispatched & Complete — Read Only Mode</span>
                 </div>
               )}
             </motion.div>
+
+            {/* Dispatch details card if order is Dispatched */}
+            {(normalizedStatus === 'Dispatched' || order.dispatchDate || order.vehicleNumber) && (
+              <div className="bg-emerald-50/80 border border-emerald-200 p-4 rounded-xl space-y-3 text-xs text-stone-800">
+                <div className="flex items-center gap-2 border-b border-emerald-200/80 pb-2 text-emerald-800 font-bold">
+                  <CheckCircle2 size={16} className="text-emerald-600" />
+                  <span className="uppercase tracking-wider text-[11px]">Logistics & Dispatch Information</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                  <div>
+                    <span className="text-[10px] font-bold text-stone-500 uppercase block">Dispatch Date</span>
+                    <strong className="text-stone-900 text-xs">
+                      {order.dispatchDate ? formatToDDMMYYYY(order.dispatchDate) : (order.delivery_date ? formatToDDMMYYYY(order.delivery_date) : 'Dispatched')}
+                    </strong>
+                  </div>
+                  {order.deliveryPersonName && (
+                    <div>
+                      <span className="text-[10px] font-bold text-stone-500 uppercase block">Delivery Agent / Driver</span>
+                      <strong className="text-stone-900 text-xs">
+                        {order.deliveryPersonName} {order.deliveryPersonContact ? `(${order.deliveryPersonContact})` : ''}
+                      </strong>
+                    </div>
+                  )}
+                  {order.vehicleNumber && (
+                    <div>
+                      <span className="text-[10px] font-bold text-stone-500 uppercase block">Vehicle NO</span>
+                      <strong className="text-stone-900 text-xs">{order.vehicleNumber}</strong>
+                    </div>
+                  )}
+                  {order.dispatchedBy && (
+                    <div>
+                      <span className="text-[10px] font-bold text-stone-500 uppercase block">Dispatched By</span>
+                      <strong className="text-stone-900 text-xs">{order.dispatchedBy}</strong>
+                    </div>
+                  )}
+                  {order.dispatchedAt && (
+                    <div>
+                      <span className="text-[10px] font-bold text-stone-500 uppercase block">Dispatched Timestamp</span>
+                      <strong className="text-stone-900 text-xs">
+                        {new Date(order.dispatchedAt).toLocaleString()}
+                      </strong>
+                    </div>
+                  )}
+                </div>
+                {order.dispatchNotes && (
+                  <div className="pt-2 border-t border-emerald-200/60">
+                    <span className="text-[10px] font-bold text-stone-500 uppercase block">Dispatch Notes</span>
+                    <p className="text-stone-700 text-xs mt-0.5">{order.dispatchNotes}</p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* SECTION 2: PRODUCT DETAILS */}
@@ -894,7 +1854,7 @@ export default function OrderDetailsView({
                           <strong className="text-stone-900">{log.stage}</strong>
                           <span className="text-stone-400 text-[10px]">by {log.changed_by_name} ({log.changed_by_role.toUpperCase()})</span>
                           <span className="text-stone-400 text-[10px] font-mono shrink-0 ml-auto bg-stone-50 border p-0.5 px-2 rounded">
-                            {new Date(log.timestamp).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                            {formatToDDMMYYYY(log.timestamp)} {new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                         </div>
                         {log.note && <p className="text-stone-600 mt-1 bg-stone-50/55 p-2 rounded-lg border border-stone-100 italic">{log.note}</p>}
@@ -931,6 +1891,11 @@ export default function OrderDetailsView({
                       Labour Rate: <strong className="text-amber-800 font-black">₹{order.carpenter_labour_rate}</strong>
                     </span>
                   )}
+                  {order.carpenter_delivery_date && (
+                    <span className="text-[10px] text-stone-500 block mt-0.5">
+                      Delivery Target: <strong className="text-amber-950 font-bold">{order.carpenter_delivery_date}</strong>
+                    </span>
+                  )}
                   {carpenter?.phone && (
                     <a href={`tel:${carpenter.phone}`} className="inline-flex items-center gap-1 text-[10px] text-amber-700 hover:underline font-bold mt-1">
                       <Phone size={10} /> Call ({carpenter.phone})
@@ -950,6 +1915,11 @@ export default function OrderDetailsView({
                   {order.polish_labour_rate !== undefined && (
                     <span className="text-[10px] text-stone-500 block mt-0.5">
                       Labour Rate: <strong className="text-teal-800 font-black">₹{order.polish_labour_rate}</strong>
+                    </span>
+                  )}
+                  {order.polish_delivery_date && (
+                    <span className="text-[10px] text-stone-500 block mt-0.5">
+                      Delivery Target: <strong className="text-teal-950 font-bold">{order.polish_delivery_date}</strong>
                     </span>
                   )}
                   {polish?.phone && (
@@ -1041,44 +2011,109 @@ export default function OrderDetailsView({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left panel: Log Payment Form */}
           <div className="lg:col-span-6 bg-white p-6 rounded-2xl border border-stone-200/80 shadow-xs space-y-5">
-            <div className="pb-3 border-b border-stone-100 flex items-center justify-between">
+            <div className="pb-3 border-b border-stone-100 flex items-center justify-between gap-2">
               <div>
                 <h3 className="font-display font-black text-stone-900 text-sm">Log Payment Audit</h3>
                 <p className="text-[10px] text-stone-400 font-mono mt-0.5">Secure payment records on internal ledger</p>
               </div>
               <span className="text-[10px] bg-[#593622]/5 text-[#593622] font-semibold border border-[#593622]/20 px-2.5 py-0.5 rounded-lg font-mono">
-                {existingPayment ? 'EDITING RECORD' : 'NEW CONTRACT'}
+                {hasInvoicedQuotation && linkedInvoicedQuote
+                  ? `SYNCED: ${linkedInvoicedQuote.id}`
+                  : existingPayment
+                  ? 'EDITING RECORD'
+                  : 'NEW CONTRACT'}
               </span>
             </div>
 
             <form onSubmit={handleSavePaymentForm} className="space-y-4 text-xs">
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Total Amount (₹)</label>
+                  <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">
+                    {hasInvoicedQuotation ? 'Invoice Grand Total (₹)' : 'Total Amount (₹)'}
+                  </label>
                   <input
                     type="number"
                     required
                     min={1}
-                    value={totalAmount || ''}
-                    onChange={(e) => setTotalAmount(Number(e.target.value))}
+                    readOnly={hasInvoicedQuotation}
+                    value={hasInvoicedQuotation ? effectiveTotalAmount : fallbackTotalAmountInput}
+                    onChange={(e) => {
+                      if (!hasInvoicedQuotation) setFallbackTotalAmountInput(e.target.value);
+                    }}
                     placeholder="Enter contract value"
-                    className="w-full p-2.5 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-bold text-stone-900"
+                    className={`w-full p-2.5 border rounded-xl font-bold text-stone-900 focus:outline-none ${
+                      hasInvoicedQuotation
+                        ? 'bg-stone-100 border-stone-200 cursor-not-allowed text-stone-800'
+                        : 'bg-stone-50 border-stone-250 focus:border-[#593622]'
+                    }`}
                   />
+                  {hasInvoicedQuotation && linkedInvoicedQuote && financialSummary.breakdown && (
+                    <p className="mt-1 text-[10px] font-mono text-stone-500">
+                      From {linkedInvoicedQuote.id}
+                      {financialSummary.breakdown.discount > 0
+                        ? ` (Subtotal ₹${financialSummary.breakdown.subtotal.toLocaleString('en-IN')} − Disc ₹${financialSummary.breakdown.discount.toLocaleString('en-IN')})`
+                        : ''}
+                    </p>
+                  )}
                 </div>
 
+                {isSubsequentPaymentMode ? (
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">
+                      Advance / Recorded Paid (₹)
+                    </label>
+                    <input
+                      type="text"
+                      readOnly
+                      value={`₹ ${currentRecordedReceived.toLocaleString('en-IN')}`}
+                      className="w-full p-2.5 bg-emerald-50/70 border border-emerald-200 cursor-not-allowed rounded-xl font-bold text-emerald-800"
+                    />
+                    <p className="mt-1 text-[10px] font-mono text-stone-500">
+                      Across {orderPaymentHistory.length} recorded payment{orderPaymentHistory.length > 1 ? 's' : ''}
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Advance Paid (₹)</label>
+                    <input
+                      type="number"
+                      required
+                      min={0}
+                      value={paymentAmountInput}
+                      onChange={(e) => setPaymentAmountInput(e.target.value)}
+                      placeholder="Enter paid amount"
+                      className="w-full p-2.5 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-bold text-stone-900"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {isSubsequentPaymentMode && (
                 <div>
-                  <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Advance Paid (₹)</label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider font-mono">
+                      Record Subsequent Payment (₹)
+                    </label>
+                    {currentRecordedBalanceDue > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentAmountInput(String(currentRecordedBalanceDue))}
+                        className="text-[10px] font-mono font-bold text-[#593622] hover:underline cursor-pointer"
+                      >
+                        Fill Balance (₹{currentRecordedBalanceDue.toLocaleString('en-IN')})
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="number"
-                    required
                     min={0}
-                    value={advancePaid || ''}
-                    onChange={(e) => setAdvancePaid(Number(e.target.value))}
-                    placeholder="Enter paid amount"
+                    value={paymentAmountInput}
+                    onChange={(e) => setPaymentAmountInput(e.target.value)}
+                    placeholder="Enter new installment / balance payment amount"
                     className="w-full p-2.5 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-bold text-stone-900"
                   />
                 </div>
-              </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Balance Due (Auto-calculated, Read-only)</label>
@@ -1136,7 +2171,7 @@ export default function OrderDetailsView({
                 type="submit"
                 className="w-full bg-[#593622] hover:bg-[#402414] text-white text-xs font-black py-3 rounded-xl shadow-md cursor-pointer transition uppercase tracking-wider flex items-center justify-center gap-2"
               >
-                💾 Secure Payment Log
+                {isSubsequentPaymentMode ? '💾 Log Subsequent Payment' : '💾 Secure Payment Log'}
               </button>
             </form>
           </div>
@@ -1147,13 +2182,16 @@ export default function OrderDetailsView({
               <div className="pb-3 border-b border-dashed border-stone-200 flex justify-between items-center">
                 <div>
                   <strong className="block text-stone-900 text-sm">Bhise'z Workshop Bill</strong>
-                  <span className="text-[10px] text-stone-400 font-mono tracking-widest block font-bold uppercase mt-0.5">Order Ref: {order.article_no}</span>
+                  <span className="text-[10px] text-stone-400 font-mono tracking-widest block font-bold uppercase mt-0.5">
+                    Order Ref: {order.article_no}
+                    {hasInvoicedQuotation && linkedInvoicedQuote ? ` • Invoice: ${linkedInvoicedQuote.id}` : ''}
+                  </span>
                 </div>
-                {balanceDue === 0 && totalAmount > 0 ? (
+                {balanceDue === 0 && effectiveTotalAmount > 0 ? (
                   <span className="h-fit px-3 py-1 rounded bg-green-50 text-green-700 border-2 border-green-300 text-[10px] font-black uppercase font-mono tracking-wider rotate-[-2deg]">
                     ★ FULLY PAID ★
                   </span>
-                ) : totalAmount > 0 && advancePaid > 0 ? (
+                ) : effectiveTotalAmount > 0 && effectiveTotalReceived > 0 ? (
                   <span className="h-fit px-3 py-1 rounded bg-amber-50 text-amber-700 border-2 border-amber-300 text-[10px] font-black uppercase font-mono tracking-wider rotate-[-2deg]">
                     PARTIAL DUES
                   </span>
@@ -1183,13 +2221,39 @@ export default function OrderDetailsView({
                 </div>
 
                 <div className="bg-stone-50 border border-stone-150 rounded-xl p-4 space-y-2 text-xs font-mono">
-                  <div className="flex justify-between text-stone-550 font-semibold">
-                    <span>Base Contract Value:</span>
-                    <span>₹ {totalAmount.toLocaleString('en-IN')}</span>
+                  {hasInvoicedQuotation && financialSummary.breakdown && (
+                    <>
+                      <div className="flex justify-between text-stone-500">
+                        <span>Invoice Subtotal:</span>
+                        <span>₹ {financialSummary.breakdown.subtotal.toLocaleString('en-IN')}</span>
+                      </div>
+                      {financialSummary.breakdown.transportationCharges > 0 && (
+                        <div className="flex justify-between text-stone-500">
+                          <span>Transportation:</span>
+                          <span>+ ₹ {financialSummary.breakdown.transportationCharges.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                      {financialSummary.breakdown.discount > 0 && (
+                        <div className="flex justify-between text-emerald-700">
+                          <span>Invoice Discount:</span>
+                          <span>- ₹ {financialSummary.breakdown.discount.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                      {financialSummary.breakdown.gstAmount > 0 && (
+                        <div className="flex justify-between text-stone-500">
+                          <span>GST ({financialSummary.breakdown.gstPercent}%):</span>
+                          <span>+ ₹ {financialSummary.breakdown.gstAmount.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div className="flex justify-between text-stone-700 font-bold">
+                    <span>{hasInvoicedQuotation ? 'Invoiced Grand Total:' : 'Base Contract Value:'}</span>
+                    <span>₹ {effectiveTotalAmount.toLocaleString('en-IN')}</span>
                   </div>
                   <div className="flex justify-between text-emerald-600 font-bold">
-                    <span>Advance Payment Logged:</span>
-                    <span>- ₹ {advancePaid.toLocaleString('en-IN')}</span>
+                    <span>{hasRecordedOrderPayments ? 'Total Payments Received:' : 'Advance Payment Logged:'}</span>
+                    <span>- ₹ {effectiveTotalReceived.toLocaleString('en-IN')}</span>
                   </div>
                   <div className="h-[1px] bg-stone-200 my-2" />
                   <div className="flex justify-between text-stone-900 font-black text-sm">
@@ -1202,17 +2266,26 @@ export default function OrderDetailsView({
               </div>
             </div>
 
-            {existingPayment ? (
-              <div className="bg-[#fcf8f6] border border-[#593622]/20 rounded-xl p-4 space-y-2 text-stone-700 text-xs">
+            {orderPaymentHistory.length > 0 ? (
+              <div className="bg-[#fcf8f6] border border-[#593622]/20 rounded-xl p-4 space-y-3 text-stone-700 text-xs">
                 <div className="flex justify-between items-center">
-                  <span className="text-[10px] uppercase font-bold tracking-wider font-mono text-stone-400">LEDGER STATEMENT</span>
+                  <span className="text-[10px] uppercase font-bold tracking-wider font-mono text-stone-400">
+                    LEDGER STATEMENT ({orderPaymentHistory.length} TRANSACTION{orderPaymentHistory.length > 1 ? 'S' : ''})
+                  </span>
                   <span className="text-[10px] text-[#593622] font-semibold bg-[#593622]/5 px-2 py-0.5 rounded font-mono">FIRESTORE SECURED</span>
                 </div>
-                <div className="space-y-1 text-[11px] leading-relaxed text-stone-605 text-stone-650">
-                  <p>• Receipt Reference ID: <strong className="font-mono text-stone-900">{existingPayment.id}</strong></p>
-                  <p>• Transacted Mode: <strong className="capitalize text-stone-900">{existingPayment.payment_mode}</strong> on <strong className="font-mono">{existingPayment.payment_date}</strong></p>
-                  {existingPayment.notes && <p>• Audited Notes: <span className="italic">"{existingPayment.notes}"</span></p>}
-                  <p className="text-[9px] text-stone-400 font-mono text-right mt-1.5">Last verified on {new Date(existingPayment.created_at).toLocaleString('en-GB')}</p>
+                <div className="space-y-2.5 divide-y divide-[#593622]/10">
+                  {orderPaymentHistory.map((payEntry) => (
+                    <div key={payEntry.id} className="pt-2 first:pt-0 space-y-1 text-[11px] leading-relaxed text-stone-650">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>• Receipt ID: <strong className="font-mono text-stone-900">{payEntry.id}</strong></span>
+                        <strong className="font-mono text-emerald-700">₹ {(Number(payEntry.advance_paid) || 0).toLocaleString('en-IN')}</strong>
+                      </div>
+                      <p>• Transacted Mode: <strong className="capitalize text-stone-900">{payEntry.payment_mode}</strong> on <strong className="font-mono">{formatToDDMMYYYY(payEntry.payment_date)}</strong></p>
+                      {payEntry.notes && <p>• Audited Notes: <span className="italic">"{payEntry.notes}"</span></p>}
+                      <p className="text-[9px] text-stone-400 font-mono text-right">Recorded on {formatToDDMMYYYY(payEntry.created_at)} {new Date(payEntry.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</p>
+                    </div>
+                  ))}
                 </div>
               </div>
             ) : (
@@ -1260,9 +2333,8 @@ export default function OrderDetailsView({
                 QC audits failures will trigger order state routing backward to <strong>{qcFailLogStage}</strong> department.
               </p>
               <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-widest mb-1.5">Specify Fail Audit notes *</label>
+                <label className="block text-xs font-bold text-stone-700 uppercase tracking-widest mb-1.5">Specify Fail Audit notes</label>
                 <textarea
-                  required
                   rows={3}
                   value={qcFailNote}
                   onChange={(e) => setQcFailNote(e.target.value)}
@@ -1457,6 +2529,119 @@ export default function OrderDetailsView({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Dispatch Confirmation Modal */}
+      {showDispatchModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-stone-200 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-stone-100 pb-3">
+              <div className="flex items-center gap-2 text-emerald-700">
+                <CheckCircle2 size={22} />
+                <h3 className="font-bold text-lg text-stone-900 font-sans">
+                  Confirm Order Dispatch
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowDispatchModal(false)}
+                className="text-stone-400 hover:text-stone-600 p-1 rounded-lg"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 font-medium">
+              Confirm that this order has physically left the workshop and is now dispatched?
+            </div>
+
+            <div className="space-y-3 text-xs text-stone-700">
+              <div>
+                <label className="block text-[11px] font-bold text-stone-700 mb-1">
+                  Dispatch Date *
+                </label>
+                <input
+                  type="date"
+                  value={dispatchForm.dispatchDate}
+                  onChange={(e) => setDispatchForm({ ...dispatchForm, dispatchDate: e.target.value })}
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl focus:border-emerald-600 focus:outline-none font-medium"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-700 mb-1">
+                    Delivery Person / Driver Name
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Rajesh Kumar"
+                    value={dispatchForm.deliveryPersonName}
+                    onChange={(e) => setDispatchForm({ ...dispatchForm, deliveryPersonName: e.target.value })}
+                    className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl focus:border-emerald-600 focus:outline-none font-medium"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-700 mb-1">
+                    Contact Phone
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. +91 9876543210"
+                    value={dispatchForm.deliveryPersonContact}
+                    onChange={(e) => setDispatchForm({ ...dispatchForm, deliveryPersonContact: e.target.value })}
+                    className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl focus:border-emerald-600 focus:outline-none font-medium"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-stone-700 mb-1">
+                  Vehicle Registration Number
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. MH 04 AB 1234"
+                  value={dispatchForm.vehicleNumber}
+                  onChange={(e) => setDispatchForm({ ...dispatchForm, vehicleNumber: e.target.value })}
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl focus:border-emerald-600 focus:outline-none font-medium"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-stone-700 mb-1">
+                  Dispatch Notes / Transport Manifest
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="Add packaging or dispatch notes..."
+                  value={dispatchForm.dispatchNotes}
+                  onChange={(e) => setDispatchForm({ ...dispatchForm, dispatchNotes: e.target.value })}
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl focus:border-emerald-600 focus:outline-none font-medium"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-stone-100">
+              <button
+                onClick={() => setShowDispatchModal(false)}
+                className="px-4 py-2 rounded-xl text-stone-600 font-bold hover:bg-stone-100 transition text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={isAdvancing}
+                onClick={handleConfirmDispatch}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                <CheckCircle2 size={14} /> Confirm &amp; Mark Dispatched
+              </button>
+            </div>
+          </motion.div>
         </div>
       )}
     </div>

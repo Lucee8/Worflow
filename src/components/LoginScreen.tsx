@@ -4,587 +4,1032 @@
  */
 
 import React from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { User } from '../types';
-import { 
-  AlertCircle, 
-  Eye, 
-  EyeOff, 
-  ShieldCheck, 
-  Mail, 
-  Lock, 
-  ArrowRight, 
+import logoImg from '../assets/images/logo.png';
+import { motion } from 'motion/react';
+import { User, UserRole } from '../types';
+import {
+  AlertCircle,
+  ShieldCheck,
+  Mail,
+  ArrowRight,
   CheckCircle2,
-  X
+  Lock,
+  KeyRound,
+  ShieldAlert,
+  Copy,
+  ExternalLink,
+  Globe,
+  Eye,
+  EyeOff,
+  UserPlus,
+  LogIn,
 } from 'lucide-react';
 import { auth } from '../db/firebase';
-import { saveUserToFirebase } from '../db/firebaseService';
-import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
+import {
+  saveAuditLogToFirebase,
+  saveUserToFirebase,
+  updateUserLoginMetadataInFirebase,
+  syncUserAuthMapToFirebase,
+  syncOperatorInviteToFirebase,
+  markOperatorInvitePasswordConfigured,
+  checkOperatorInviteByEmail,
+  resolveAuthenticatedUserFromFirebase,
+  recordClientTelemetryActivity,
+} from '../db/firebaseService';
+import {
+  signInWithPopup,
+  GoogleAuthProvider,
+  signOut,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+} from 'firebase/auth';
+import { isAdminRole, isUserActiveStatus } from './cncHelpers';
 
 interface LoginScreenProps {
   users: User[];
   onLoginSuccess: (user: User) => void;
 }
 
+type AuthMode = 'signin' | 'activate' | 'reset';
+
 export default function LoginScreen({ users, onLoginSuccess }: LoginScreenProps) {
+  const [authMode, setAuthMode] = React.useState<AuthMode>('signin');
   const [email, setEmail] = React.useState('');
   const [password, setPassword] = React.useState('');
+  const [confirmPassword, setConfirmPassword] = React.useState('');
   const [showPassword, setShowPassword] = React.useState(false);
-  const [rememberMe, setRememberMe] = React.useState(true);
+
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+  const [isAccessDenied, setIsAccessDenied] = React.useState(false);
   const [isPopupBlockedError, setIsPopupBlockedError] = React.useState(false);
+  const [isUnauthorizedDomain, setIsUnauthorizedDomain] = React.useState(false);
+  const [isEmailProviderDisabled, setIsEmailProviderDisabled] = React.useState(false);
+  const [offerActivationForEmail, setOfferActivationForEmail] = React.useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = React.useState(false);
   const [successMessage, setSuccessMessage] = React.useState<string | null>(null);
+  const [isProcessing, setIsProcessing] = React.useState(false);
 
-  // Google Single Sign On interactive modal
-  const [showGoogleModal, setShowGoogleModal] = React.useState(false);
-  const [gEmail, setGEmail] = React.useState('');
-  const [gPass, setGPass] = React.useState('');
-  const [gError, setGError] = React.useState<string | null>(null);
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
 
-  // Trigger real production-grade Google Authentication with Firebase Auth
-  const handleRealGoogleLogin = async () => {
+  const handleCopyDomain = () => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(currentHostname);
+      setCopiedDomain(true);
+      setTimeout(() => setCopiedDomain(false), 2200);
+    }
+  };
+
+  const resetMessages = () => {
     setErrorMessage(null);
-    setIsPopupBlockedError(false);
     setSuccessMessage(null);
+    setIsAccessDenied(false);
+    setIsPopupBlockedError(false);
+    setIsUnauthorizedDomain(false);
+    setIsEmailProviderDisabled(false);
+    setOfferActivationForEmail(null);
+  };
+
+  const logAudit = async (
+    eventType: 'LOGIN_SUCCESS' | 'LOGIN_DENIED' | 'PASSWORD_RESET_REQUESTED',
+    userEmail: string,
+    userRole?: string,
+    details?: string
+  ) => {
+    try {
+      const auditId = 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now();
+      await saveAuditLogToFirebase({
+        id: auditId,
+        event_type: eventType,
+        user_email: userEmail,
+        user_role: userRole || 'UNKNOWN',
+        details: details || `Authentication event: ${eventType}`,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (e) {
+      console.warn('Audit log dispatch note:', e);
+    }
+  };
+
+  /**
+   * Resolves an authorized staff member from local cache OR non-PII Firestore operatorInvites.
+   */
+  const resolvePreApprovedUser = async (targetEmail: string): Promise<User | null> => {
+    const emailLower = targetEmail.trim().toLowerCase();
+    const localMatch = users.find((u) => u.email.trim().toLowerCase() === emailLower);
+    if (localMatch) return localMatch;
+
+    const invite = await checkOperatorInviteByEmail(emailLower);
+    if (invite && invite.userId) {
+      const fallbackName = invite.name || emailLower.split('@')[0];
+      return {
+        id: invite.userId,
+        name: fallbackName,
+        email: emailLower,
+        role: (invite.role || 'cnc_operator') as UserRole,
+        initials: invite.initials || fallbackName.slice(0, 2).toUpperCase(),
+        status: (invite.status || 'ACTIVE') as User['status'],
+        is_active: String(invite.status || 'ACTIVE').toUpperCase() === 'ACTIVE',
+        password_configured: Boolean(invite.password_configured),
+        activation_status: invite.password_configured ? 'ACTIVE' : 'PENDING_ACTIVATION',
+        created_at: new Date().toISOString(),
+        google_linked: false,
+      };
+    }
+    return null;
+  };
+
+  /**
+   * Finalizes authenticated Firebase Auth user mapping and enters application.
+   */
+  const finalizeAuthenticatedSession = async (
+    matched: User,
+    firebaseUid: string,
+    authMethod: 'google' | 'password' | 'activation'
+  ) => {
+    const emailLower = matched.email.trim().toLowerCase();
+    const isBootstrapAdmin = emailLower === 'admin@bhisesworkshop.com';
+    const updatedUser: User = {
+      ...matched,
+      email: emailLower,
+      auth_uid: firebaseUid,
+      google_linked: authMethod === 'google' ? true : matched.google_linked,
+      password_configured: authMethod === 'password' || authMethod === 'activation' ? true : matched.password_configured,
+      activation_status: 'ACTIVE',
+    };
+
+    try {
+      // Bootstrap admin on a fresh DB may need their /users doc created before /userAuthMap
+      if (isBootstrapAdmin) {
+        await saveUserToFirebase(updatedUser);
+      }
+      await syncUserAuthMapToFirebase(firebaseUid, updatedUser);
+    } catch (mapErr: any) {
+      console.error('Firebase UID mapping failed:', mapErr);
+      await recordClientTelemetryActivity({
+        actor: updatedUser,
+        module: 'auth',
+        action: 'LOGIN_DENIED',
+        entityType: 'session',
+        entityId: updatedUser.id,
+        entityLabel: emailLower,
+        summary: `UID mapping failed during ${authMethod.toUpperCase()} login for ${emailLower}`,
+        metadata: { authMethod, reason: mapErr?.code || 'uid_mapping_failed' },
+      }).catch(() => {});
+      await signOut(auth).catch(() => {});
+      await logAudit(
+        'LOGIN_DENIED',
+        emailLower,
+        updatedUser.role,
+        `UID mapping failed (${mapErr?.code || mapErr?.message || 'unknown error'}).`
+      );
+      setIsProcessing(false);
+      setIsAccessDenied(true);
+      const errCode = mapErr?.code || '';
+      const errText = mapErr?.message || String(mapErr);
+      setErrorMessage(
+        errCode === 'permission-denied' || errText.includes('Missing or insufficient permissions')
+          ? `Sign-in succeeded, but Firebase authorization mapping (/userAuthMap) failed for "${emailLower}". Verify your /users record matches this exact email, active status, and role, or contact an Administrator.`
+          : `Failed to verify Firebase authorization mapping for "${emailLower}": ${errText}`
+      );
+      return;
+    }
+
+    try {
+      if (!isBootstrapAdmin) {
+        await updateUserLoginMetadataInFirebase(updatedUser.id, {
+          auth_uid: firebaseUid,
+          google_linked: updatedUser.google_linked,
+          password_configured: updatedUser.password_configured,
+          activation_status: 'ACTIVE',
+        });
+      }
+      if (authMethod === 'password' || authMethod === 'activation') {
+        if (isAdminRole(updatedUser.role)) {
+          await syncOperatorInviteToFirebase(updatedUser);
+        } else {
+          await markOperatorInvitePasswordConfigured(emailLower);
+        }
+      }
+    } catch (syncErr) {
+      console.warn('Post-auth user metadata update notice:', syncErr);
+    }
+
+    await logAudit(
+      'LOGIN_SUCCESS',
+      emailLower,
+      updatedUser.role,
+      `Authenticated via ${authMethod.toUpperCase()} for role: ${updatedUser.role.toUpperCase()}`
+    );
+    await recordClientTelemetryActivity({
+      actor: updatedUser,
+      module: 'auth',
+      action: 'LOGIN',
+      entityType: 'session',
+      entityId: updatedUser.id,
+      entityLabel: updatedUser.name || emailLower,
+      summary: `${updatedUser.name} signed in via ${authMethod.toUpperCase()}`,
+      metadata: { authMethod },
+    }).catch(() => {});
+
+    setSuccessMessage(
+      `Identity verified. Entering as ${updatedUser.name} (${updatedUser.role.replace(/_/g, ' ').toUpperCase()}).`
+    );
+
+    setTimeout(() => {
+      onLoginSuccess(updatedUser);
+    }, 350);
+  };
+
+  // Authenticate with Google OAuth — Authentication only, checked against directory
+  const handleRealGoogleLogin = async () => {
+    resetMessages();
+    setIsProcessing(true);
+
     try {
       const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({
-        prompt: 'select_account',
-      });
-      
+      provider.addScope('email');
+      provider.addScope('profile');
+      provider.setCustomParameters({ prompt: 'select_account' });
+
       const result = await signInWithPopup(auth, provider);
       const googleUser = result.user;
-      
+
       if (!googleUser.email) {
-        throw new Error("Google account authentication returned no valid email address.");
+        await signOut(auth);
+        throw new Error('Google account authentication returned no valid email address.');
       }
 
       const emailLower = googleUser.email.trim().toLowerCase();
-      // Look up within loaded workshop registers
-      let matched = users.find(
-        (u) => u.email.trim().toLowerCase() === emailLower
-      );
+      // Prefer authoritative Firestore profile for authenticated user, falling back to local cache or invite
+      let matched =
+        (await resolveAuthenticatedUserFromFirebase(googleUser.uid, googleUser.email)) ||
+        users.find(
+          (u) =>
+            u.email.trim().toLowerCase() === emailLower ||
+            u.auth_uid === googleUser.uid ||
+            u.id === googleUser.uid ||
+            u.id === 'user_' + googleUser.uid
+        ) ||
+        (await resolvePreApprovedUser(emailLower)) ||
+        undefined;
 
       if (!matched) {
-        // Automatically register and onboard this real credentials profile as an Administrator!
-        // Initials generation
-        const cleanName = googleUser.displayName || googleUser.email.split('@')[0];
-        const computedInitials = cleanName
-          .split(' ')
-          .map((word) => word[0])
-          .join('')
-          .substring(0, 2)
-          .toUpperCase() || 'AD';
-
-        const finalInitials = computedInitials.length === 2 ? computedInitials : (computedInitials + 'X').substring(0, 2);
-
-        const newUser: User = {
-          id: 'user_' + googleUser.uid,
-          name: cleanName,
-          email: googleUser.email,
-          role: 'admin', // Auto onboard as admin so developer is fully privileged
-          initials: finalInitials,
-          is_active: true,
-          created_at: new Date().toISOString(),
-          last_seen: 'Just now',
-          google_linked: true,
-          password: 'google_linked_sign_in_auth',
-        };
-
-        try {
-          await saveUserToFirebase(newUser);
-        } catch (dbErr) {
-          console.warn("Could not write new Google user profile directly to database: ", dbErr);
-        }
-
-        matched = newUser;
-      } else {
-        // Account exists! Update google link status if not set
-        if (!matched.google_linked) {
-          matched.google_linked = true;
-          try {
-            await saveUserToFirebase(matched);
-          } catch (dbErr) {
-            console.warn("Failed to synchronize existing google_linked state: ", dbErr);
-          }
-        }
-      }
-
-      if (matched && !matched.is_active) {
-        setErrorMessage(`Security Warning: Account linked to ${emailLower} is deactivated by admins.`);
+        await recordClientTelemetryActivity({
+          module: 'auth',
+          action: 'LOGIN_DENIED',
+          entityType: 'session',
+          entityId: googleUser.uid,
+          entityLabel: emailLower,
+          summary: `Access denied: Google account ${emailLower} is not in approved directory.`,
+          metadata: { authMethod: 'google', reason: 'unlisted_email' },
+        }).catch(() => {});
+        await signOut(auth);
+        await logAudit(
+          'LOGIN_DENIED',
+          emailLower,
+          undefined,
+          'Access denied: Google account is not in the approved user directory.'
+        );
+        setIsAccessDenied(true);
+        setErrorMessage(
+          `Access denied: The Google account "${emailLower}" is not authorized. This is a private management application.`
+        );
+        setIsProcessing(false);
         return;
       }
 
-      setSuccessMessage(`Google Account Authenticated! Logging you in as ${matched.name}...`);
-      setTimeout(() => {
-        onLoginSuccess(matched);
-      }, 500);
+      if (!isUserActiveStatus(matched)) {
+        const statusLabel = (matched.status || (matched.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+        await recordClientTelemetryActivity({
+          actor: matched,
+          module: 'auth',
+          action: 'LOGIN_DENIED',
+          entityType: 'session',
+          entityId: matched.id,
+          entityLabel: emailLower,
+          summary: `Access denied for ${emailLower}: account status is ${statusLabel}.`,
+          metadata: { authMethod: 'google', status: statusLabel },
+        }).catch(() => {});
+        await signOut(auth);
+        await logAudit('LOGIN_DENIED', emailLower, matched.role, `Access denied: Account status is ${statusLabel}.`);
+        setIsAccessDenied(true);
+        setErrorMessage(`Access denied: Your account status is currently ${statusLabel}. Access is restricted to ACTIVE users.`);
+        setIsProcessing(false);
+        return;
+      }
 
+      await finalizeAuthenticatedSession(matched, googleUser.uid, 'google');
     } catch (err: any) {
-      console.error("Firebase Google Auth exception:", err);
-      let friendlyMessage = err.message || String(err);
-      if (friendlyMessage.includes('popup-closed-by-user') || err?.code === 'auth/popup-closed-by-user') {
-        setErrorMessage('Google Authentication was interrupted. In an embedded development sandbox (such as these virtual iframes), browsers often block popups or restrict third-party authentication cookies.');
+      setIsProcessing(false);
+      const friendlyMessage = err?.message || String(err);
+      const isPopupError =
+        friendlyMessage.includes('popup-closed-by-user') ||
+        err?.code === 'auth/popup-closed-by-user' ||
+        friendlyMessage.includes('cancelled-popup-request') ||
+        err?.code === 'auth/cancelled-popup-request' ||
+        friendlyMessage.includes('popup-blocked') ||
+        err?.code === 'auth/popup-blocked';
+
+      if (isPopupError) {
+        setErrorMessage(
+          'Google Authentication popup was closed or blocked. Try Email & Password sign-in below or allow popups for this tab.'
+        );
         setIsPopupBlockedError(true);
-      } else if (friendlyMessage.includes('auth/unauthorized-domain')) {
-        setErrorMessage('This domain is currently unauthorized for Google OAuth in Firebase settings.');
-        setIsPopupBlockedError(false);
+      } else if (
+        friendlyMessage.includes('auth/unauthorized-domain') ||
+        err?.code === 'auth/unauthorized-domain'
+      ) {
+        setIsUnauthorizedDomain(true);
+        setErrorMessage(
+          `The current domain "${currentHostname}" is not yet registered in your Firebase project's Authorized Domains list.`
+        );
+      } else if (
+        friendlyMessage.includes('auth/operation-not-allowed') ||
+        friendlyMessage.includes('CONFIGURATION_NOT_FOUND')
+      ) {
+        setErrorMessage(
+          'Google Sign-In provider is not enabled yet in Firebase Console. Enable Google under Authentication → Sign-in method.'
+        );
       } else {
-        setErrorMessage(`Google Auth Error: ${friendlyMessage}`);
-        setIsPopupBlockedError(false);
+        setErrorMessage(`Authentication Error: ${friendlyMessage}`);
       }
     }
   };
 
-  // Handle traditional credential login form submission
-  const handleClassicSubmit = (e: React.FormEvent) => {
+  // Sign In with Email + Password (Firebase Auth)
+  const handleEmailPasswordSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage(null);
-    setSuccessMessage(null);
+    resetMessages();
 
-    if (!email) {
-      setErrorMessage('Please enter your workshop email address.');
+    const inputEmail = email.trim().toLowerCase();
+    if (!inputEmail) {
+      setErrorMessage('Please enter your assigned staff email address.');
+      return;
+    }
+    if (!password) {
+      setErrorMessage('Please enter your password (or use "Activate Account" if signing in for the first time).');
       return;
     }
 
-    const matched = users.find(
-      (u) => u.email.trim().toLowerCase() === email.trim().toLowerCase()
-    );
+    setIsProcessing(true);
+    try {
+      // Pre-check if local cache or invite explicitly marks account non-active
+      const preCheckMatch = await resolvePreApprovedUser(inputEmail);
+      if (preCheckMatch && !isUserActiveStatus(preCheckMatch)) {
+        const statusLabel = (preCheckMatch.status || (preCheckMatch.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+        await logAudit('LOGIN_DENIED', inputEmail, preCheckMatch.role, `Access denied: Account status is ${statusLabel}.`);
+        setIsAccessDenied(true);
+        setErrorMessage(
+          `Access denied: Your account status is currently ${statusLabel}. Contact your Administrator to reactivate access.`
+        );
+        setIsProcessing(false);
+        return;
+      }
 
-    if (!matched) {
-      setErrorMessage(`No credentials registered for "${email}". Check spelling or proceed via "Continue with Google".`);
-      return;
+      // Sign in with Firebase Auth first so fresh browsers can read /userAuthMap and /users/{userId}
+      const cred = await signInWithEmailAndPassword(auth, inputEmail, password);
+      const matched =
+        (await resolveAuthenticatedUserFromFirebase(cred.user.uid, cred.user.email || inputEmail)) ||
+        preCheckMatch;
+
+      if (!matched) {
+        await recordClientTelemetryActivity({
+          module: 'auth',
+          action: 'LOGIN_DENIED',
+          entityType: 'session',
+          entityId: cred.user.uid,
+          entityLabel: inputEmail,
+          summary: `Access denied: Email ${inputEmail} not in approved directory.`,
+          metadata: { authMethod: 'password', reason: 'unlisted_email' },
+        }).catch(() => {});
+        await signOut(auth);
+        await logAudit('LOGIN_DENIED', inputEmail, undefined, 'Access denied: Email not in approved directory.');
+        setIsAccessDenied(true);
+        setErrorMessage(
+          `Access denied: "${inputEmail}" is not registered in the approved staff directory. Contact an Administrator.`
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      if (!isUserActiveStatus(matched)) {
+        const statusLabel = (matched.status || (matched.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+        await recordClientTelemetryActivity({
+          actor: matched,
+          module: 'auth',
+          action: 'LOGIN_DENIED',
+          entityType: 'session',
+          entityId: matched.id,
+          entityLabel: inputEmail,
+          summary: `Access denied for ${inputEmail}: account status is ${statusLabel}.`,
+          metadata: { authMethod: 'password', status: statusLabel },
+        }).catch(() => {});
+        await signOut(auth);
+        await logAudit('LOGIN_DENIED', inputEmail, matched.role, `Access denied: Account status is ${statusLabel}.`);
+        setIsAccessDenied(true);
+        setErrorMessage(
+          `Access denied: Your account status is currently ${statusLabel}. Contact your Administrator to reactivate access.`
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      await finalizeAuthenticatedSession(matched, cred.user.uid, 'password');
+    } catch (err: any) {
+      setIsProcessing(false);
+      const code = err?.code || '';
+      const msg = err?.message || String(err);
+
+      if (code === 'auth/operation-not-allowed' || msg.includes('operation-not-allowed')) {
+        setIsEmailProviderDisabled(true);
+        setErrorMessage('Firebase Email/Password sign-in provider is not yet enabled in Firebase Console.');
+        return;
+      }
+
+      const localUser = users.find((u) => u.email.trim().toLowerCase() === inputEmail);
+      const pendingSetup = localUser ? !localUser.password_configured : true;
+
+      if (code === 'auth/user-not-found' || (code === 'auth/invalid-credential' && pendingSetup)) {
+        setOfferActivationForEmail(inputEmail);
+        setErrorMessage(
+          code === 'auth/user-not-found'
+            ? `Account "${inputEmail}" has not been activated yet. Set your initial password using "Activate Account".`
+            : 'Invalid email/password. If this is your first login, switch to "Activate Account" to configure your password.'
+        );
+        return;
+      }
+
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        await logAudit('LOGIN_DENIED', inputEmail, localUser?.role, 'Invalid password attempt.');
+        setErrorMessage('Incorrect password. Please try again or use Forgot Password to send a reset link.');
+        return;
+      }
+
+      if (code === 'auth/too-many-requests') {
+        setErrorMessage('Too many unsuccessful login attempts. Please wait a few minutes or reset your password.');
+        return;
+      }
+
+      setErrorMessage(`Sign-in failed: ${msg}`);
     }
-
-    if (!matched.is_active) {
-      setErrorMessage(`This workspace account is currently deactivated by the admin. Please request reactivation.`);
-      return;
-    }
-
-    // Match password
-    const expectedPass = matched.password || 'admin';
-    if (password && password.trim() !== expectedPass.trim()) {
-      setErrorMessage('Incorrect passcode. Please check spelling or verify via your Google sign-in credentials.');
-      return;
-    }
-
-    setSuccessMessage(`Success! Signing in as ${matched.name}...`);
-    setTimeout(() => {
-      onLoginSuccess(matched);
-    }, 500);
   };
 
-  // Google quick identification matching
-  const handleGoogleAccountSelect = (profile: User) => {
-    setGError(null);
-    setGEmail(profile.email);
-    setGPass(profile.password || 'admin');
+  // First-Time Operator / Staff Account Activation (Sets Firebase Auth Password)
+  const handleActivateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetMessages();
+
+    const inputEmail = email.trim().toLowerCase();
+    if (!inputEmail) {
+      setErrorMessage('Enter the staff email assigned by your Administrator.');
+      return;
+    }
+    if (password.length < 8) {
+      setErrorMessage('Choose a strong password of at least 8 characters.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMessage('Passwords do not match. Please re-enter the same password in both fields.');
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const matched = await resolvePreApprovedUser(inputEmail);
+      if (!matched) {
+        await logAudit('LOGIN_DENIED', inputEmail, undefined, 'Activation denied: Email not pre-approved by Admin.');
+        setIsAccessDenied(true);
+        setErrorMessage(
+          `Activation blocked: "${inputEmail}" is not in the approved workshop directory. Public registration is disabled.`
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      if (!isUserActiveStatus(matched)) {
+        const statusLabel = (matched.status || (matched.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+        setIsAccessDenied(true);
+        setErrorMessage(`Activation blocked: Account "${inputEmail}" is currently ${statusLabel}.`);
+        setIsProcessing(false);
+        return;
+      }
+
+      const cred = await createUserWithEmailAndPassword(auth, inputEmail, password);
+      await finalizeAuthenticatedSession(matched, cred.user.uid, 'activation');
+    } catch (err: any) {
+      setIsProcessing(false);
+      const code = err?.code || '';
+      const msg = err?.message || String(err);
+
+      if (code === 'auth/operation-not-allowed' || msg.includes('operation-not-allowed')) {
+        setIsEmailProviderDisabled(true);
+        setErrorMessage('Firebase Email/Password sign-in provider is not yet enabled in Firebase Console.');
+        return;
+      }
+
+      if (code === 'auth/email-already-in-use') {
+        setErrorMessage(
+          `A password has already been configured for "${inputEmail}". Switch to Sign In or use Reset Password.`
+        );
+        return;
+      }
+
+      if (code === 'auth/weak-password') {
+        setErrorMessage('Password is too weak. Use at least 8 characters with letters and numbers.');
+        return;
+      }
+
+      setErrorMessage(`Account activation failed: ${msg}`);
+    }
   };
 
-  // Trigger simulated Google Sign-in verify
-  const submitGoogleAuth = (e: React.FormEvent) => {
+  // Password Reset via Firebase Auth
+  const handlePasswordReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    setGError(null);
+    resetMessages();
 
-    const found = users.find(
-      (u) => u.email.trim().toLowerCase() === gEmail.trim().toLowerCase()
-    );
-
-    if (!found) {
-      setGError('Email account not recognized in workshop mapping grid.');
+    const targetEmail = email.trim().toLowerCase();
+    if (!targetEmail) {
+      setErrorMessage('Please enter the email address associated with your account.');
       return;
     }
 
-    if (!found.is_active) {
-      setGError('Account deactivated by administrator. Link request denied.');
-      return;
-    }
+    setIsProcessing(true);
+    try {
+      const matched = await resolvePreApprovedUser(targetEmail);
+      if (!matched) {
+        setErrorMessage(`No approved account found matching "${targetEmail}".`);
+        setIsProcessing(false);
+        return;
+      }
 
-    const validPass = found.password || 'admin';
-    if (gPass.trim() !== validPass.trim()) {
-      setGError('Google account pass-code mismatch. Please specify your correct password.');
-      return;
+      await sendPasswordResetEmail(auth, targetEmail);
+      await logAudit('PASSWORD_RESET_REQUESTED', targetEmail, matched.role, 'Password reset link requested via Firebase Auth');
+      setSuccessMessage(`Password reset email sent to ${targetEmail}. Check your inbox and spam folder.`);
+      setIsProcessing(false);
+    } catch (err: any) {
+      setIsProcessing(false);
+      const code = err?.code || '';
+      if (code === 'auth/user-not-found') {
+        setOfferActivationForEmail(targetEmail);
+        setErrorMessage(
+          `Account "${targetEmail}" hasn't completed first-time password setup yet. Use "Activate Account" to create a password.`
+        );
+        return;
+      }
+      if (code === 'auth/operation-not-allowed') {
+        setIsEmailProviderDisabled(true);
+        setErrorMessage('Firebase Email/Password provider must be enabled in Firebase Console before sending password resets.');
+        return;
+      }
+      setErrorMessage(`Could not send password reset email: ${err?.message || String(err)}`);
     }
-
-    // Validated successfully
-    setShowGoogleModal(false);
-    setSuccessMessage(`Successfully authenticated via Google as ${found.name}! Redirecting...`);
-    setTimeout(() => {
-      onLoginSuccess(found);
-    }, 450);
   };
 
   return (
-    <div className="flex-1 min-h-screen bg-[#f7f5f0] flex flex-col justify-between font-sans">
+    <div id="login-screen-wrapper" className="flex-1 min-h-screen bg-[#f7f5f0] flex flex-col justify-between font-sans">
       <div className="flex-1 flex flex-col items-center justify-center px-4 py-8 md:py-14">
         <div className="max-w-md w-full">
-          
-          {/* Centered panel: Verification Sign-In Form & Authenticate with Google */}
+          {/* Main Security Card */}
           <motion.div
-            initial={{ opacity: 0, y: 30 }}
+            initial={{ opacity: 0, y: 25 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5, type: 'spring' }}
-            className="bg-white border border-stone-200 shadow-xl rounded-2xl p-6 md:p-8 flex flex-col justify-between"
+            transition={{ duration: 0.4, ease: 'easeOut' }}
+            className="bg-white border border-stone-200/90 shadow-xl rounded-2xl p-6 md:p-8 flex flex-col justify-between"
           >
-            <div className="space-y-6">
-              
-              {/* App logo framing */}
-              <div className="flex items-center gap-2 justify-center pb-4 border-b border-stone-100">
-                <img 
-                  src="/logo.png" 
-                  alt="Logo" 
-                  className="w-8 h-8 rounded-lg object-contain bg-[#593622] p-1 shadow border border-stone-800"
-                  onError={(e) => {
-                    // Show text fallback if logo.png is not loaded
-                    e.currentTarget.style.display = 'none';
-                    const fallback = document.getElementById('logo-fallback-login');
-                    if (fallback) fallback.classList.remove('hidden');
-                  }}
+            <div className="space-y-5">
+              {/* App logo & Header */}
+              <div className="flex flex-col items-center justify-center text-center">
+                <img
+                  src={logoImg}
+                  alt="Bhisez Workshop Logo"
+                  className="h-20 md:h-24 w-auto max-w-full object-contain"
                   referrerPolicy="no-referrer"
                 />
-                <div id="logo-fallback-login" className="hidden bg-[#593622] text-white px-2 py-1 rounded-lg font-black text-xs shadow border border-stone-800">
-                  Bh
-                </div>
-                <div className="text-left">
-                  <span className="font-sans font-black tracking-widest text-stone-900 text-[11px] uppercase block leading-none">Bhise'z</span>
-                  <span className="text-[8px] uppercase font-mono tracking-wider text-stone-400 block mt-1 font-extrabold">Workshop Terminal Login</span>
+                <div className="mt-3">
+                  <div className="inline-flex items-center gap-1.5 bg-stone-100 text-stone-700 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider mb-1.5 border border-stone-200">
+                    <Lock size={10} className="text-amber-700" /> Private Management Portal
+                  </div>
+                  <h1 className="text-xl font-black text-stone-900 tracking-tight leading-tight text-center">
+                    Bhisez Workshop
+                  </h1>
+                  <p className="text-stone-500 text-xs mt-1 text-center">
+                    Authorized personnel &amp; CNC operator access control
+                  </p>
                 </div>
               </div>
 
-              <div>
-                <h2 className="text-lg font-black text-stone-900 tracking-tight leading-none text-center">Workspace Sign In</h2>
-                <p className="text-stone-500 text-[11px] mt-1.5 text-center">Provide credentials, or authorize single sign-on using Google login credentials.</p>
+              {/* Mode Switcher Tabs: Sign In | Activate Account | Reset Password */}
+              <div className="grid grid-cols-3 gap-1 bg-stone-100 p-1 rounded-xl border border-stone-200/80 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signin');
+                    resetMessages();
+                  }}
+                  className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1 transition cursor-pointer ${
+                    authMode === 'signin' ? 'bg-white text-stone-900 shadow-2xs' : 'text-stone-500 hover:text-stone-800'
+                  }`}
+                >
+                  <LogIn size={12} />
+                  <span>Sign In</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('activate');
+                    resetMessages();
+                  }}
+                  className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1 transition cursor-pointer ${
+                    authMode === 'activate' ? 'bg-white text-[#115e59] shadow-2xs' : 'text-stone-500 hover:text-stone-800'
+                  }`}
+                >
+                  <UserPlus size={12} />
+                  <span>Activate</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('reset');
+                    resetMessages();
+                  }}
+                  className={`py-1.5 px-2 rounded-lg flex items-center justify-center gap-1 transition cursor-pointer ${
+                    authMode === 'reset' ? 'bg-white text-stone-900 shadow-2xs' : 'text-stone-500 hover:text-stone-800'
+                  }`}
+                >
+                  <KeyRound size={12} />
+                  <span>Reset</span>
+                </button>
               </div>
 
+              {/* Access Denied / Auth Alert Box */}
               {errorMessage && (
-                <div className="bg-rose-50 border-l-4 border-rose-600 p-3.5 rounded-r-lg flex flex-col gap-2.5 text-stone-800 text-[11px]">
-                  <div className="flex gap-2.5">
-                    <AlertCircle className="text-rose-600 shrink-0 mt-0.5" size={14} />
-                    <div className="text-left">
-                      <span className="font-bold text-rose-800">Authorization Denied</span>
-                      <p className="mt-0.5 leading-relaxed">{errorMessage}</p>
+                <div
+                  id="auth-error-banner"
+                  className={`p-4 rounded-xl border text-xs leading-relaxed flex flex-col gap-2 ${
+                    isAccessDenied
+                      ? 'bg-rose-50 border-rose-200 text-rose-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    {isAccessDenied ? (
+                      <ShieldAlert className="text-rose-600 shrink-0 mt-0.5" size={16} />
+                    ) : (
+                      <AlertCircle className="text-amber-600 shrink-0 mt-0.5" size={16} />
+                    )}
+                    <div>
+                      <strong className="font-bold block">
+                        {isAccessDenied ? 'Access Denied' : 'Authentication Notice'}
+                      </strong>
+                      <p className="mt-0.5 text-[11px] opacity-90">{errorMessage}</p>
                     </div>
                   </div>
+
+                  {offerActivationForEmail && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmail(offerActivationForEmail);
+                        setPassword('');
+                        setConfirmPassword('');
+                        setAuthMode('activate');
+                        resetMessages();
+                      }}
+                      className="mt-1 w-full py-2 px-3 bg-[#115e59] hover:bg-[#0f4c4a] text-white font-bold rounded-lg text-[11px] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                    >
+                      <UserPlus size={13} />
+                      <span>Activate "{offerActivationForEmail}" &amp; Set Password</span>
+                    </button>
+                  )}
+
                   {isPopupBlockedError && (
-                    <div className="mt-1 bg-white/80 border border-rose-100 p-3 rounded-lg text-stone-700 text-left space-y-2">
-                      <span className="font-extrabold text-[9px] text-rose-900 uppercase tracking-wider block">🔬 Dev / Preview Sandbox Troubleshooting:</span>
-                      <ol className="list-decimal list-inside space-y-1.5 text-[10px] text-stone-600 pl-0.5 font-medium leading-relaxed">
-                        <li>
-                          <strong className="text-stone-800">Launch in new tab:</strong> Click the <strong className="text-stone-800">"Open in a new tab"</strong> button at the top/right of the preview frame to bypass iframe constraints.
-                        </li>
-                        <li>
-                          <strong className="text-stone-800">Allow third-party cookies:</strong> Enable third-party cookies and popups for this page in your browser address bar.
-                        </li>
-                        {users.some(u => u.email.trim().toLowerCase() === 'luceecode@gmail.com') && (
-                          <li className="list-none pt-1">
-                            <span className="block mb-1 font-semibold text-stone-800">
-                              Direct Fallback Option:
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEmail('luceecode@gmail.com');
-                                setPassword('admin');
-                                setErrorMessage(null);
-                                setIsPopupBlockedError(false);
-                                const matched = users.find(u => u.email.trim().toLowerCase() === 'luceecode@gmail.com');
-                                if (matched) {
-                                  setSuccessMessage(`Success! Signing in as ${matched.name}...`);
-                                  setTimeout(() => {
-                                    onLoginSuccess(matched);
-                                  }, 500);
-                                }
-                              }}
-                              className="w-full justify-center px-2.5 py-1.5 bg-[#593622] hover:bg-[#402414] text-white rounded-lg text-[10px] font-bold tracking-wide uppercase transition shadow-sm mt-1 cursor-pointer flex items-center gap-1.5"
-                            >
-                              <ShieldCheck size={12} />
-                              Auto-Fill &amp; Sign In as luceecode@gmail.com
-                            </button>
-                          </li>
-                        )}
+                    <div className="mt-1 bg-white/90 p-3 rounded-lg border border-amber-200/70 text-[11px] text-stone-700 space-y-1">
+                      <span className="font-bold text-stone-900 block text-[10px] uppercase tracking-wider">
+                        Preview Environment Note:
+                      </span>
+                      <p>
+                        In embedded browser sandboxes, Google OAuth popups may be blocked. Allow popups or sign in with your authorized email and password below.
+                      </p>
+                    </div>
+                  )}
+
+                  {isEmailProviderDisabled && (
+                    <div className="mt-1.5 bg-white/95 p-3.5 rounded-xl border border-amber-300 text-[11px] text-stone-800 space-y-2 shadow-2xs">
+                      <div className="font-bold text-amber-950 text-xs">
+                        Enable Email/Password Provider in Firebase Console
+                      </div>
+                      <ol className="list-decimal list-inside space-y-1 text-[11px] text-stone-600">
+                        <li>Open Firebase Console → Authentication → Sign-in method.</li>
+                        <li>Click <strong>Add new provider</strong> and select <strong>Email/Password</strong>.</li>
+                        <li>Toggle <strong>Enable</strong> ON and click <strong>Save</strong>.</li>
+                        <li>Return here and retry Sign In or Activate Account.</li>
                       </ol>
+                      <a
+                        href="https://console.firebase.google.com/project/myworkshop-orderflow/authentication/providers"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#115e59] hover:bg-[#0f4c4a] text-white font-bold rounded-lg text-[11px] shadow-2xs transition"
+                      >
+                        <ExternalLink size={12} />
+                        <span>Open Firebase Sign-In Providers</span>
+                      </a>
+                    </div>
+                  )}
+
+                  {isUnauthorizedDomain && (
+                    <div className="mt-2 bg-white/95 p-3.5 rounded-xl border border-amber-300 text-[11px] text-stone-800 space-y-2.5 shadow-2xs">
+                      <div className="flex items-center gap-1.5 font-bold text-amber-950 text-xs">
+                        <Globe size={14} className="text-amber-700 shrink-0" />
+                        <span>Firebase Authorized Domain Required</span>
+                      </div>
+                      <p className="text-stone-600 leading-normal text-[11px]">
+                        Add this preview domain to Firebase Console → Authentication → Settings → Authorized domains:
+                      </p>
+                      <div className="flex items-center justify-between gap-2 bg-stone-100 px-3 py-2 rounded-lg border border-stone-200">
+                        <span className="font-mono font-semibold text-stone-800 text-[11px] truncate select-all">
+                          {currentHostname}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyDomain}
+                          className="shrink-0 flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-stone-50 border border-stone-300 rounded text-[10px] font-bold text-stone-700 shadow-2xs transition cursor-pointer"
+                        >
+                          {copiedDomain ? <CheckCircle2 size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                          <span>{copiedDomain ? 'Copied!' : 'Copy Domain'}</span>
+                        </button>
+                      </div>
+                      <a
+                        href="https://console.firebase.google.com/project/myworkshop-orderflow/authentication/settings"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#593622] hover:bg-[#402414] text-white font-bold rounded-lg text-[11px] shadow-2xs transition"
+                      >
+                        <ExternalLink size={12} />
+                        <span>Open Firebase Console Settings</span>
+                      </a>
                     </div>
                   )}
                 </div>
               )}
 
+              {/* Success Notification Box */}
               {successMessage && (
-                <div className="bg-emerald-50 border-l-4 border-emerald-600 p-3.5 rounded-r-lg flex gap-check block text-stone-800 text-[11px] text-left">
-                  <CheckCircle2 className="text-emerald-600 shrink-0 mt-0.5 inline-block mr-1.5" size={14} />
+                <div
+                  id="auth-success-banner"
+                  className="bg-emerald-50 border border-emerald-200 p-3.5 rounded-xl flex items-center gap-2.5 text-emerald-900 text-xs font-semibold"
+                >
+                  <CheckCircle2 className="text-emerald-600 shrink-0" size={16} />
                   <span>{successMessage}</span>
                 </div>
               )}
 
-              {/* Login form */}
-              <form onSubmit={handleClassicSubmit} className="space-y-4 text-left">
-                <div>
-                  <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
-                    Artisan Workshop Email Address
-                  </label>
-                  <div className="relative">
-                    <Mail className="absolute left-3 top-3 text-stone-400" size={14} />
-                    <input
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="amit@gmail.com or sagar@bhisesworkshop.com"
-                      className="w-full pl-9 pr-4 py-2 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#593622] focus:outline-none rounded-xl font-medium transition"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex justify-between items-center mb-1.5">
-                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest">
-                      Workspace Passcode
-                    </label>
-                    <span 
-                      onClick={() => {
-                        alert(`Production Credentials:\n- Email: admin@bhisesworkshop.com\n- Password: admin\n\nOr click "Continue with Google" to auto-register your profile as an Administrator!`);
-                      }}
-                      className="text-[10px] font-black text-[#593622] hover:underline cursor-pointer uppercase tracking-wider"
-                    >
-                      Bypass list?
-                    </span>
-                  </div>
-                  <div className="relative">
-                    <Lock className="absolute left-3 top-3 text-stone-400" size={14} />
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full pl-9 pr-10 py-2 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#593622] focus:outline-none rounded-xl font-semibold transition"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-2.5 text-stone-400 hover:text-stone-600"
-                    >
-                      {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between pt-0.5 select-none">
-                  <label className="flex items-center gap-2 cursor-pointer text-stone-600">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={() => setRememberMe(!rememberMe)}
-                      className="h-3.5 w-3.5 text-amber-600 rounded border-stone-300 focus:ring-amber-500 cursor-pointer"
-                    />
-                    <span className="text-[11px] font-medium text-stone-500">Remember on this terminal</span>
-                  </label>
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full bg-[#593622] hover:bg-[#402414] text-white py-2.1 p-2.5 rounded-xl font-bold transition text-xs flex justify-center items-center gap-2 shadow"
-                >
-                  Confirm Credentials
-                  <ArrowRight size={13} className="stroke-[3]" />
-                </button>
-              </form>
-
-              {/* SSO Divider */}
-              <div className="relative flex items-center justify-center my-4">
-                <div className="border-t border-stone-200 w-full" />
-                <span className="absolute bg-[#ffffff] px-3 font-mono text-[9px] text-stone-400 uppercase tracking-widest font-black">
-                  Or authenticate with Google
-                </span>
-              </div>
-
-              {/* STUNNING REAL GOOGLE SIGN IN BUTTON */}
-              <button
-                type="button"
-                onClick={handleRealGoogleLogin}
-                className="w-full bg-[#fcfbf7] border border-stone-250 hover:bg-stone-50 text-stone-700 py-3 rounded-xl font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2.5 transition active:scale-[0.985] shadow-2xs font-sans cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#593622]"
-              >
-                {/* Embedded vector Google visual icon */}
-                <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24">
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.04c1.78 0 3.3.61 4.56 1.8l3.42-3.42C17.9 1.19 15.11 0 12 0 7.31 0 3.28 2.69 1.34 6.61l4.04 3.13C6.31 6.83 8.93 5.04 12 5.04z"
-                  />
-                  <path
-                    fill="#4285F4"
-                    d="M23.49 12.27c0-.81-.07-1.59-.2-2.36H12v4.46h6.43c-.28 1.48-1.12 2.73-2.38 3.58l3.69 2.87c2.16-1.99 3.4-4.92 3.4-8.55z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.38 14.33a7.1 7.1 0 0 1 0-4.59L1.34 6.61A11.94 11.94 0 0 0 0 12c0 1.94.46 3.77 1.34 5.39l4.04-3.06z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.24 0 5.97-1.07 7.96-2.91l-3.69-2.87c-1.02.68-2.33 1.09-3.96 1.09-3.07 0-5.69-1.79-6.62-4.7l-4.04 3.13C3.28 21.31 7.31 24 12 24z"
-                  />
-                </svg>
-                <span>Continue with Google Account</span>
-              </button>
-
-
-
-            </div>
-
-            <div className="pt-6 border-t mt-6 text-center text-[10px] text-stone-400 tracking-wider font-semibold">
-              © 2026 Bhise'z Creative Woodworks. Terminals linked via Google Accounts SDK mappings.
-            </div>
-          </motion.div>
-
-        </div>
-      </div>
-
-      {/* SIMULATED GOOGLE OAUTH CHOOSE ACCOUNT INTERACTIVE POPUP */}
-      <AnimatePresence>
-        {showGoogleModal && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-2xs z-50 flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.94, y: 15 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.94, y: 10 }}
-              transition={{ duration: 0.2 }}
-              className="bg-[#f0f2f5] rounded-3xl max-w-sm w-full outline outline-1 outline-stone-250 shadow-3xl text-stone-800 flex flex-col font-sans overflow-hidden"
-            >
-              {/* Fake Google Accounts Title Header wrapper */}
-              <div className="bg-white p-5 border-b border-stone-200 space-y-4">
-                <div className="flex items-center justify-between">
-                  {/* Google SVG logo */}
-                  <svg className="h-5" viewBox="0 0 74 24">
-                    <path fill="#4285F4" d="M11.64 5.1C10.2 3.73 8.32 3 6.13 3 2.75 3 0 5.67 0 9.05c0 3.38 2.75 6.05 6.13 6.05 2.19 0 4.07-.73 5.51-2.1v-.05V9.45H6.13v2.81h2.95c-.32 1.57-1.84 2.81-2.95 2.81-1.78 0-3.32-1.25-3.32-3.24 0-1.99 1.54-3.24 3.32-3.24 1.15 0 2.11.49 2.76 1.14l2.12-2.12c-.01-.01-.01-.01-.01 0z" />
-                    <path fill="#EA4335" d="M21.75 3c-3.38 0-6.13 2.67-6.13 6.05s2.75 6.05 6.13 6.05S27.88 12.43 27.88 9.05 25.13 3 21.75 3zm0 9.29c-1.78 0-3.32-1.25-3.32-3.24 0-1.99 1.54-3.24 3.32-3.24S25.07 7.06 25.07 9.05c0 1.99-1.54 3.24-3.32 3.24z" />
-                    <path fill="#FBBC05" d="M38.25 3c-3.38 0-6.13 2.67-6.13 6.05s2.75 6.05 6.13 6.05S44.38 12.43 44.38 9.05 41.63 3 38.25 3zm0 9.29c-1.78 0-3.32-1.25-3.32-3.24 0-1.99 1.54-3.24 3.32-3.24S41.57 7.06 41.57 9.05c0 1.99-1.54 3.24-3.32 3.24z" />
-                    <path fill="#34A853" d="M54.75 3c-3.38 0-6.13 2.67-6.13 6.05s2.75 6.05 6.13 6.05c2.19 0 4.07-.73 5.51-2.1v1.51c0 1.99-1.54 3.24-3.32 3.24-1.15 0-2.11-.49-2.76-1.14l-2.12 2.12c1.44 1.37 3.32 2.1 5.51 2.1 3.38 0 6.13-2.67 6.13-6.05V3.45H54.75zm0 9.29c-1.78 0-3.32-1.25-3.32-3.24 0-1.99 1.54-3.24 3.32-3.24s3.32 1.25 3.32 3.24c0 1.99-1.54 3.24-3.32 3.32z" />
-                    <path fill="#4285F4" d="M64.62 1.05h3.04v21.9h-3.04z" />
-                  </svg>
-                  <button 
-                    type="button" 
-                    onClick={() => setShowGoogleModal(false)}
-                    className="text-stone-400 hover:text-stone-700 bg-stone-100 hover:bg-stone-200 p-1 rounded-full text-xs"
+              {/* Google OAuth Button (Available in Sign In Mode) */}
+              {authMode === 'signin' && (
+                <div className="space-y-3">
+                  <button
+                    id="google-signin-btn"
+                    type="button"
+                    onClick={handleRealGoogleLogin}
+                    disabled={isProcessing}
+                    className="w-full flex items-center justify-center gap-3 bg-white hover:bg-stone-50 text-stone-700 font-bold py-2.5 px-4 rounded-xl border border-stone-300 shadow-2xs hover:shadow transition text-xs cursor-pointer disabled:opacity-50"
                   >
-                    <X size={15} />
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                      <path
+                        fill="#4285F4"
+                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
+                      />
+                    </svg>
+                    <span>{isProcessing ? 'Verifying Authorization...' : 'Continue with Google Account'}</span>
                   </button>
+
+                  <div className="relative flex py-1 items-center">
+                    <div className="flex-grow border-t border-stone-200"></div>
+                    <span className="flex-shrink mx-3 text-[10px] text-stone-400 font-mono uppercase tracking-widest font-bold">
+                      or email &amp; password
+                    </span>
+                    <div className="flex-grow border-t border-stone-200"></div>
+                  </div>
                 </div>
+              )}
 
-                <div className="text-left space-y-1">
-                  <h3 className="font-semibold text-stone-900 text-sm tracking-tight">Choose an account</h3>
-                  <p className="text-[11px] text-stone-500 leading-normal">to sign in to <strong className="text-stone-700">BhisesWorkshop Terminal</strong></p>
-                </div>
-              </div>
-
-              {/* Scrollable list of authentic Google Accounts in the directory */}
-              <div className="p-4 space-y-3 max-h-[290px] overflow-y-auto">
-                
-                {/* Dynamically list any user with Google linked email */}
-                <div className="space-y-1.5 text-left">
-                  <span className="text-[9px] uppercase tracking-wider text-stone-400 font-bold block mb-1">
-                    Registered Google Identities
-                  </span>
-
-                  {users.filter(u => u.google_linked || u.email.endsWith('@gmail.com')).map((profile) => {
-                    const isSelected = gEmail.toLowerCase() === profile.email.toLowerCase();
-                    return (
-                      <div
-                        key={profile.id}
-                        onClick={() => handleGoogleAccountSelect(profile)}
-                        className={`p-3 bg-white hover:bg-white/90 border rounded-xl cursor-pointer transition flex items-center justify-between select-none ${
-                          isSelected ? 'ring-2 ring-blue-500 border-transparent bg-blue-50/10' : 'border-stone-200/80'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          {/* Google Color Initials avatar */}
-                          <div className="h-9 w-9 rounded-full bg-stone-100 border text-stone-800 font-bold flex items-center justify-center text-xs shrink-0 select-none uppercase font-mono">
-                            {profile.initials}
-                          </div>
-                          <div className="min-w-0">
-                            <span className="font-bold text-[12px] text-stone-900 block truncate leading-none">
-                              {profile.name}
-                            </span>
-                            <span className="text-[10px] text-stone-500 font-mono block mt-1 truncate">
-                              {profile.email}
-                            </span>
-                          </div>
-                        </div>
-
-                        {/* Mapped role indicator */}
-                        <div className="text-right shrink-0">
-                          <span className="px-1.5 py-0.5 rounded text-[8px] font-black uppercase bg-stone-100 text-stone-700 border border-stone-200 font-sans tracking-tight font-extrabold">
-                            {profile.role === 'admin' ? 'admin' : profile.role === 'carpenter' ? 'carpenter' : 'polish'}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Secure verify authorization block when selected */}
-                {gEmail && (
-                  <motion.form 
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    onSubmit={submitGoogleAuth}
-                    className="bg-white p-4 border rounded-2xl border-stone-250 text-left space-y-3 text-xs shadow-xs"
-                  >
-                    <div className="flex items-center gap-1 text-blue-600 font-bold text-[10px] uppercase tracking-wider">
-                      <ShieldCheck size={12} />
-                      <span>Google Security Check</span>
-                    </div>
-
-                    {gError && (
-                      <div className="text-[10px] bg-red-50 text-red-700 p-2 rounded font-bold border border-red-200 leading-normal">
-                        {gError}
-                      </div>
-                    )}
-
-                    <div className="space-y-1">
-                      <label className="block text-[9px] font-black uppercase text-stone-400">Selected Email</label>
-                      <input 
-                        type="text" 
-                        readOnly 
-                        value={gEmail} 
-                        className="w-full bg-stone-50 p-2 rounded border border-stone-200 font-mono text-[11px] text-stone-600 focus:outline-none"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between items-center">
-                        <label className="block text-[9px] font-black uppercase text-stone-400">Account Passcode</label>
-                        <span className="text-[9px] font-bold text-blue-600 font-mono tracking-tighter">
-                          Expected: {gPass}
-                        </span>
-                      </div>
-                      <input 
-                        type="password"
+              {/* MODE 1: EMAIL & PASSWORD SIGN IN */}
+              {authMode === 'signin' && (
+                <form onSubmit={handleEmailPasswordSignIn} className="space-y-3.5 text-left">
+                  <div>
+                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
+                      Authorized Staff Email Address
+                    </label>
+                    <div className="relative">
+                      <Mail className="absolute left-3 top-3 text-stone-400" size={14} />
+                      <input
+                        id="login-email-input"
+                        type="email"
                         required
-                        value={gPass}
-                        onChange={(e) => setGPass(e.target.value)}
-                        placeholder="Google workspace password"
-                        className="w-full p-2 rounded border border-stone-300 focus:border-blue-600 focus:outline-none font-semibold text-xs text-stone-900 bg-white"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="e.g. swapnil.demo@example.com"
+                        className="w-full pl-9 pr-4 py-2.5 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#593622] focus:outline-none rounded-xl font-medium transition"
                       />
                     </div>
+                  </div>
 
+                  <div>
+                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
+                      Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="absolute left-3 top-3 text-stone-400" size={14} />
+                      <input
+                        id="login-password-input"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className="w-full pl-9 pr-10 py-2.5 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#593622] focus:outline-none rounded-xl font-medium transition"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-3 top-2.5 text-stone-400 hover:text-stone-700 cursor-pointer"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    id="login-submit-btn"
+                    type="submit"
+                    disabled={isProcessing}
+                    className="w-full flex items-center justify-center gap-2 bg-[#593622] hover:bg-[#402414] text-white font-bold py-2.5 px-4 rounded-xl text-xs shadow transition cursor-pointer disabled:opacity-50"
+                  >
+                    <span>{isProcessing ? 'Signing In...' : 'Sign In & Enter Workshop'}</span>
+                    <ArrowRight size={14} />
+                  </button>
+                </form>
+              )}
+
+              {/* MODE 2: FIRST-TIME ACCOUNT ACTIVATION (SET PASSWORD) */}
+              {authMode === 'activate' && (
+                <form onSubmit={handleActivateAccount} className="space-y-3.5 text-left">
+                  <div className="bg-teal-50/70 p-3 rounded-xl border border-teal-200 text-[11px] text-teal-900 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold">
+                      <UserPlus size={13} className="text-[#115e59]" />
+                      <span>First-Time Operator &amp; Staff Activation</span>
+                    </div>
+                    <p className="text-teal-800/90">
+                      Enter your pre-approved workshop email and create your personal password to activate Firebase authentication.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
+                      Pre-Approved Staff Email
+                    </label>
+                    <div className="relative">
+                      <Mail className="absolute left-3 top-3 text-stone-400" size={14} />
+                      <input
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="e.g. swapnil.demo@example.com"
+                        className="w-full pl-9 pr-4 py-2.5 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#115e59] focus:outline-none rounded-xl font-medium transition"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
+                      Create Password (min. 8 characters)
+                    </label>
+                    <div className="relative">
+                      <Lock className="absolute left-3 top-3 text-stone-400" size={14} />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="At least 8 characters"
+                        className="w-full pl-9 pr-10 py-2.5 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#115e59] focus:outline-none rounded-xl font-medium transition"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-3 top-2.5 text-stone-400 hover:text-stone-700 cursor-pointer"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <ShieldCheck className="absolute left-3 top-3 text-stone-400" size={14} />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Re-enter your password"
+                        className="w-full pl-9 pr-4 py-2.5 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#115e59] focus:outline-none rounded-xl font-medium transition"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isProcessing}
+                    className="w-full flex items-center justify-center gap-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white font-bold py-2.5 px-4 rounded-xl text-xs shadow transition cursor-pointer disabled:opacity-50"
+                  >
+                    <span>{isProcessing ? 'Activating Account...' : 'Set Password & Enter CNC Portal'}</span>
+                    <ArrowRight size={14} />
+                  </button>
+                </form>
+              )}
+
+              {/* MODE 3: PASSWORD RESET */}
+              {authMode === 'reset' && (
+                <form onSubmit={handlePasswordReset} className="space-y-3.5 text-left">
+                  <div className="bg-stone-50 p-3 rounded-xl border border-stone-200 text-[11px] text-stone-600 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-stone-900">
+                      <KeyRound size={13} className="text-amber-700" />
+                      <span>Firebase Password Recovery</span>
+                    </div>
+                    <p>Enter your authorized workshop email to receive an official Firebase password reset link.</p>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-stone-600 uppercase tracking-widest mb-1.5">
+                      Account Email Address
+                    </label>
+                    <div className="relative">
+                      <Mail className="absolute left-3 top-3 text-stone-400" size={14} />
+                      <input
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="Enter your registered email"
+                        className="w-full pl-9 pr-4 py-2.5 text-xs bg-stone-50 focus:bg-white border border-stone-200 focus:border-[#593622] focus:outline-none rounded-xl font-medium transition"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
                     <button
                       type="submit"
-                      className="w-full bg-blue-600 hover:bg-blue-700 text-white font-heavy text-[11px] uppercase py-2 rounded-lg text-center tracking-widest block transition-colors shadow"
+                      disabled={isProcessing}
+                      className="flex-1 bg-[#593622] hover:bg-[#402414] text-white font-bold py-2.5 px-4 rounded-xl text-xs shadow transition cursor-pointer disabled:opacity-50"
                     >
-                      Verify &amp; Continue with Google
+                      {isProcessing ? 'Sending...' : 'Send Password Reset Link'}
                     </button>
-                  </motion.form>
-                )}
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('signin');
+                        resetMessages();
+                      }}
+                      className="px-3 py-2.5 border border-stone-300 hover:bg-stone-100 rounded-xl text-xs font-semibold text-stone-600 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
 
-              {/* Fake Google footer links */}
-              <div className="bg-stone-100 p-3 text-center border-t border-stone-200 flex justify-between text-[9px] text-stone-400 font-sans tracking-wide font-extrabold uppercase select-none">
-                <span>Language Check: English</span>
-                <span className="flex gap-2">
-                  <a href="#help" onClick={(e) => { e.preventDefault(); alert("Safe workspace sandbox: Choose a Google profile from the list above and press sign-in!"); }} className="hover:underline text-stone-500">Help</a>
-                  <a href="#privacy" onClick={(e) => e.preventDefault()} className="hover:underline">Privacy</a>
-                </span>
+              {/* Security policy notice footer */}
+              <div className="pt-3 border-t border-stone-100 text-center">
+                <p className="text-[10px] text-stone-400 leading-tight">
+                  Protected by Centralized RBAC and Firebase Authentication. All login attempts and access events are audited.
+                </p>
               </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+            </div>
+          </motion.div>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,15 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // CNC Workshop program files (.dxf and .nc) stored per job
+    // Only authenticated users (Admin, Manager, CNC Operator) are allowed to read and write
+    match /cnc-programs/{allPaths=**} {
+      allow read, write: if request.auth != null;
+    }
+
+    // Default deny for all other paths to preserve security
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
