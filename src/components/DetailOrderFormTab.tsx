@@ -906,7 +906,7 @@ export default function DetailOrderFormTab({
   const getWhatsAppUrl = () => {
     const cleanNumber = whatsappNo.replace(/\D/g, '');
     const isMr = language === 'mr';
-    const text = isMr ? `*मिसळ लाकूड काम (BHISE'Z WOOD WORKSHOP)*
+    const text = isMr ? `*मिसळ लाकूड काम (BHISEZ WOOD WORKSHOP)*
 _ऑर्डर कराराची अधिकृत पुष्टी_
 
 प्रिय *${customerName || 'ग्राहक'}*,
@@ -916,7 +916,7 @@ _ऑर्डर कराराची अधिकृत पुष्टी_
 *उर्वरित शिल्लक रक्कम:* ₹${balance.toLocaleString()}
 
 भिसेज् वुड वर्कशॉप निवडल्याबद्दल धन्यवाद!`
-    : `*BHISE'Z WOOD WORKSHOP*
+    : `*BHISEZ WOOD WORKSHOP*
 _Order Agreement Confirmation_
 
 Dear *${customerName || 'Customer'}*,
@@ -925,7 +925,7 @@ Please find attached the official *Agreement Form.pdf* for your order *#${orderN
 
 *Outstanding Balance:* ₹${balance.toLocaleString()}
 
-Thank you for choosing *Bhise'z Wood Workshop*!`;
+Thank you for choosing *Bhisez Wood Workshop*!`;
 
     const encodedText = encodeURIComponent(text);
     return `https://wa.me/${cleanNumber}?text=${encodedText}`;
@@ -1977,7 +1977,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                           <div className="flex items-center">
                             <img
                               src={logoImg}
-                              alt="Bhise'z Wood Workshop Logo"
+                              alt="Bhisez Wood Workshop Logo"
                               className="h-12 md:h-14 max-w-[240px] object-contain"
                               referrerPolicy="no-referrer"
                             />
@@ -1991,7 +1991,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                       ) : (
                         <div className="flex justify-between items-center border-b border-stone-200 pb-2.5 mb-4 text-[9px] font-sans text-stone-500 font-bold uppercase tracking-wider">
                           <span>
-                            {language === 'mr' ? 'भिसेज् वुड वर्कशॉप - सविस्तर ऑर्डर फॉर्म (चालू)' : "BHISE'Z WOOD WORKSHOP - DETAIL ORDER FORM (CONT.)"}
+                            {language === 'mr' ? 'भिसेज् वुड वर्कशॉप - सविस्तर ऑर्डर फॉर्म (चालू)' : "BHISEZ WOOD WORKSHOP - DETAIL ORDER FORM (CONT.)"}
                           </span>
                           <span className="font-mono text-[9px] text-stone-400">
                             {language === 'mr' ? `पान १.${pageIdx}` : `PAGE 1.${pageIdx}`}
@@ -2209,7 +2209,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                         <div className="space-y-8">
                           <div className="border-t border-stone-300 w-full"></div>
                           <span className="text-[10px] font-extrabold text-stone-900 uppercase block tracking-wider">
-                            {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "BHISE'Z WORKSHOP MANAGEMENT"}
+                            {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "BHISEZ WORKSHOP MANAGEMENT"}
                           </span>
                           <span className="text-[8px] font-extrabold text-stone-400 block tracking-widest uppercase">
                             {language === 'mr' ? 'व्यवस्थापकाची स्वाक्षरी' : 'MANAGER SIGN'}
@@ -2237,7 +2237,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                 <div className="flex justify-between items-center border-b border-stone-200 pb-2.5 mb-4 text-[9px] font-sans text-stone-500 font-bold uppercase tracking-wider">
                   <span>{language === 'mr' ? 'कराराचे पान २' : 'PAGE 2 OF AGREEMENT'}</span>
                   <span className="font-mono text-[9px] text-stone-400">{language === 'mr' ? 'नियम आणि अटी' : 'TERMS AND CONDITIONS'}</span>
-                  <span>{language === 'mr' ? 'भिसेज् वर्कशॉप' : "BHISE'Z WORKSHOP"}</span>
+                  <span>{language === 'mr' ? 'भिसेज् वर्कशॉप' : "BHISEZ WORKSHOP"}</span>
                 </div>
                 <ol className="list-decimal list-outside pl-4 space-y-2 text-justify text-stone-700 text-[9px] leading-relaxed">
                   <li>
@@ -2327,7 +2327,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                   <div className="space-y-8">
                     <div className="border-t border-stone-300 w-full"></div>
                     <span className="text-[10px] font-extrabold text-stone-900 uppercase block tracking-wider">
-                      {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "BHISE'Z WORKSHOP MANAGEMENT"}
+                      {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "BHISEZ WORKSHOP MANAGEMENT"}
                     </span>
                     <span className="text-[8px] font-extrabold text-stone-400 block tracking-widest uppercase">
                       {language === 'mr' ? 'व्यवस्थापकाची स्वाक्षरी' : 'MANAGER SIGN'}
@@ -2357,7 +2357,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                     <div className="flex justify-between items-center border-b border-stone-200 pb-2.5 mb-4 text-[9px] font-sans text-stone-500 font-bold uppercase tracking-wider">
                       <span>{language === 'mr' ? `पान ${3 + pageIdx}` : `PAGE ${3 + pageIdx}`}</span>
                       <span className="font-mono text-[9px] text-stone-400">{language === 'mr' ? 'संदर्भ रेखाचित्रे आणि ब्ल्यूप्रिंट्स' : 'REFERENCE DRAWINGS & BLUEPRINTS'}</span>
-                      <span>{language === 'mr' ? 'भिसेज् वर्कशॉप' : "BHISE'Z WORKSHOP"}</span>
+                      <span>{language === 'mr' ? 'भिसेज् वर्कशॉप' : "BHISEZ WORKSHOP"}</span>
                     </div>
                     
                     <div className="grid grid-cols-3 gap-3 my-2">
@@ -2396,7 +2396,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                     <div className="space-y-8">
                       <div className="border-t border-stone-300 w-full"></div>
                       <span className="text-[10px] font-extrabold text-stone-900 uppercase block tracking-wider">
-                        {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "BHISE'Z WORKSHOP MANAGEMENT"}
+                        {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "BHISEZ WORKSHOP MANAGEMENT"}
                       </span>
                       <span className="text-[8px] font-extrabold text-stone-400 block tracking-widest uppercase">
                         {language === 'mr' ? 'व्यवस्थापकाची स्वाक्षरी' : 'MANAGER SIGN'}
@@ -2442,7 +2442,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                     <div className="flex items-center">
                       <img
                         src={logoImg}
-                        alt="Bhise'z Wood Workshop Logo"
+                        alt="Bhisez Wood Workshop Logo"
                         className="h-12 max-w-[240px] object-contain"
                         referrerPolicy="no-referrer"
                       />
@@ -2456,7 +2456,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
                 ) : (
                   <div className="flex justify-between items-center border-b border-black pb-1 mb-4 text-[10px] font-mono">
                     <span className="font-bold">
-                      {language === 'mr' ? 'भिसेज् वुड वर्कशॉप - सविस्तर ऑर्डर फॉर्म (चालू)' : "BHISE'Z WOOD WORKSHOP - DETAIL ORDER FORM (CONT.)"}
+                      {language === 'mr' ? 'भिसेज् वुड वर्कशॉप - सविस्तर ऑर्डर फॉर्म (चालू)' : "BHISEZ WOOD WORKSHOP - DETAIL ORDER FORM (CONT.)"}
                     </span>
                     <span>
                       {language === 'mr' ? `पान १.${pageIdx}` : `Page 1.${pageIdx}`}
@@ -2637,7 +2637,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
               {isLastPage && (
                 <div className="grid grid-cols-2 gap-12 text-center text-xs font-mono border-t pt-4 mt-2">
                   <div className="space-y-8">
-                    <span className="text-stone-450 block font-light">{language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "Bhise'z Workshop Management"}</span>
+                    <span className="text-stone-450 block font-light">{language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "Bhisez Workshop Management"}</span>
                     <div>
                       <div className="h-0.5 w-40 bg-black mx-auto" />
                       <span className="font-bold uppercase tracking-wider block mt-1 text-[10px]">
@@ -2788,7 +2788,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
           <div className="grid grid-cols-2 gap-12 text-center text-xs font-mono border-t pt-8 mt-4">
             <div className="space-y-12">
               <span className="text-stone-450 block font-light">
-                {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "Bhise'z Workshop Management"}
+                {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "Bhisez Workshop Management"}
               </span>
               <div>
                 <div className="h-0.5 w-40 bg-black mx-auto" />
@@ -2862,7 +2862,7 @@ Thank you for choosing *Bhise'z Wood Workshop*!`;
             <div className="grid grid-cols-2 gap-12 text-center text-xs font-mono border-t pt-8">
               <div className="space-y-12">
                 <span className="text-stone-450 block font-light">
-                  {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "Bhise'z Workshop Management"}
+                  {language === 'mr' ? 'भिसेज् वर्कशॉप व्यवस्थापन' : "Bhisez Workshop Management"}
                 </span>
                 <div>
                   <div className="h-0.5 w-40 bg-black mx-auto" />

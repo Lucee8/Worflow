@@ -1266,7 +1266,7 @@ export default function WoodManagementTab({
         <div id="printable-wood-sheet" className="hidden">
           <div className="text-center border-b-2 border-stone-900 pb-4 mb-4">
             <h1 className="text-xl font-bold uppercase tracking-wider text-stone-900">
-              Bhise'z Wood Workshop - Wood Requirement Sheet
+              Bhisez Wood Workshop - Wood Requirement Sheet
             </h1>
             <p className="text-xs text-stone-600">
               Carpenter Timber Cut-List & Volume Breakdown (लाकूड मागणी पत्रक)

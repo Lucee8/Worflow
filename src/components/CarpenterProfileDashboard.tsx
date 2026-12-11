@@ -1066,7 +1066,7 @@ export default function CarpenterProfileDashboard({
 
       {/* FOOTER */}
       <div className="pt-8 text-center text-xs text-stone-400 font-medium border-t border-stone-200/80">
-        © 2026 Bhise'z Workshop • Industrial Grade Craftsmanship
+        © 2026 Bhisez Workshop • Industrial Grade Craftsmanship
       </div>
     </div>
   );

@@ -2181,7 +2181,7 @@ export default function OrderDetailsView({
             <div>
               <div className="pb-3 border-b border-dashed border-stone-200 flex justify-between items-center">
                 <div>
-                  <strong className="block text-stone-900 text-sm">Bhise'z Workshop Bill</strong>
+                  <strong className="block text-stone-900 text-sm">Bhisez Workshop Bill</strong>
                   <span className="text-[10px] text-stone-400 font-mono tracking-widest block font-bold uppercase mt-0.5">
                     Order Ref: {order.article_no}
                     {hasInvoicedQuotation && linkedInvoicedQuote ? ` • Invoice: ${linkedInvoicedQuote.id}` : ''}

@@ -73,7 +73,7 @@ export function OrderJobCardModal({ order, context, onClose }: JobCardModalProps
           <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-stone-900 pb-4">
             <div>
               <p className="text-[10px] font-mono font-bold uppercase tracking-widest text-stone-500">
-                Bhise&apos;z Furniture ERP Studio • Workshop Traveler
+                Bhisez Furniture ERP Studio • Workshop Traveler
               </p>
               <h2 className="text-2xl font-black font-display tracking-tight text-stone-950 mt-0.5">
                 JOB CARD #{order.article_no}
@@ -343,7 +343,7 @@ export function OrderShippingLabelModal({ order, context, onClose }: ShippingLab
                 <p className="text-[10px] font-mono font-black uppercase tracking-widest text-stone-600">
                   DISPATCH MANIFEST • FROM
                 </p>
-                <p className="text-sm font-black uppercase">Bhise&apos;z Furniture Workshop</p>
+                <p className="text-sm font-black uppercase">Bhisez Furniture Workshop</p>
                 <p className="text-[11px] text-stone-600">Bespoke Woodworks &amp; Finishing Studio</p>
               </div>
               <div className="text-right">
