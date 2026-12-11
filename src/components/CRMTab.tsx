@@ -7,7 +7,7 @@ import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import companyLogoImg from '../assets/images/logo.png';
 import signatureImg from '../assets/images/Authorized Signatory.png';
-import upiQrImg from '../assets/images/UPI.PNG';
+import upiQrImg from '../assets/images/UPI.png';
 import { buildUPIPaymentString, generateUPIQRCodeDataUrl, getUPIQRCodeUrl, launchGooglePay, UPI_CONFIG } from '../config';
 import { UPISettingsModal } from './UPISettingsModal';
 import { GooglePayModal } from './GooglePayModal';
