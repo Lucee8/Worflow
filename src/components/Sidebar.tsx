@@ -34,6 +34,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import React from 'react';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
   currentUser: User;
@@ -262,7 +263,9 @@ export default function Sidebar({
         )}
 
         {/* Dedicated Support & Actions block */}
-        <div className="p-4 border-t border-stone-900/30 space-y-1">
+        <div className="p-4 border-t border-stone-900/30 space-y-1.5">
+          <PWAInstallButton variant="sidebar" />
+
           <button
             onClick={() => {
               alert(

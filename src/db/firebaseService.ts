@@ -21,11 +21,16 @@ import {
   QueryConstraint
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { db, auth, functions, handleFirestoreError, OperationType } from './firebase';
+import { db, auth, functions, handleFirestoreError, OperationType, isFirebaseTransientError } from './firebase';
 import { AppState } from './store';
 import { User, Customer, Order, StatusLog, Material, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool, CNCProgramFile, TrashModule, TrashEntityType } from '../types';
 import { sha256Hex, isOperatorRole, sanitizeCNCJobForFirestore, buildOperatorCNCJobUpdatePatch } from '../components/cncHelpers';
 import { canMoveModuleRecordToTrash, canSoftDeleteCRMQuotation } from '../permissions';
+import {
+  FirestoreSyncScopeKey,
+  getRequiredSyncCollections,
+  diffSyncCollections,
+} from './moduleSyncHelpers';
 
 function assertAuthorizedTrashActor(
   actor: User | null | undefined,
@@ -428,6 +433,226 @@ export function syncFirestore(
   return () => {
     unsubscribers.forEach(unsub => unsub());
   };
+}
+
+function mapSnapshotDocsForCollection(name: string, snapshot: { docs: Array<{ id: string; data: () => any }> }): any[] {
+  return snapshot.docs
+    .map((docSnap) => {
+      const data = docSnap.data();
+      const docId = docSnap.id;
+      if (!data) return null;
+      if (name === 'orders') {
+        const norm = normalizeStage(
+          data.current_status || data.stage || data.status || data.production_stage || data.stage_name || 'Pending'
+        );
+        return {
+          ...data,
+          id: docId,
+          current_status: norm,
+          stage: norm,
+        };
+      }
+      return {
+        ...data,
+        id: docId,
+      };
+    })
+    .filter(Boolean);
+}
+
+export interface ScopedFirestoreSyncCallbacks {
+  onStateBatch: (partialState: Partial<AppState>, changedKeys: Array<keyof AppState>) => void;
+  onPendingChange?: (pendingCollections: FirestoreSyncScopeKey[]) => void;
+  onError?: (error: Error, collectionKey: FirestoreSyncScopeKey) => void;
+}
+
+/**
+ * Manages deduplicated, module-scoped Firestore realtime listeners.
+ * Only subscribes to collections required for the active user role & current module tab,
+ * cleans up unused listeners automatically on tab switches, and batches snapshot updates.
+ */
+export function createScopedFirestoreSyncManager(callbacks: ScopedFirestoreSyncCallbacks) {
+  const activeUnsubs = new Map<FirestoreSyncScopeKey, () => void>();
+  const pendingInitialKeys = new Set<FirestoreSyncScopeKey>();
+  let bufferedPatch: Partial<AppState> = {};
+  let bufferedStateKeys = new Set<keyof AppState>();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let boundUserKey: string | null = null;
+  let disposed = false;
+
+  const notifyPending = () => {
+    callbacks.onPendingChange?.(Array.from(pendingInitialKeys));
+  };
+
+  const flushBufferedUpdates = () => {
+    flushTimer = null;
+    if (disposed || bufferedStateKeys.size === 0) return;
+    const patch = bufferedPatch;
+    const keys = Array.from(bufferedStateKeys);
+    bufferedPatch = {};
+    bufferedStateKeys = new Set<keyof AppState>();
+    callbacks.onStateBatch(patch, keys);
+  };
+
+  const schedulePatch = (stateKey: keyof AppState, docs: any[]) => {
+    if (disposed) return;
+    (bufferedPatch as Record<string, unknown>)[stateKey] = docs;
+    bufferedStateKeys.add(stateKey);
+    if (!flushTimer) {
+      flushTimer = setTimeout(flushBufferedUpdates, 45);
+    }
+  };
+
+  const subscribeKey = (scopeKey: FirestoreSyncScopeKey, user: User) => {
+    if (activeUnsubs.has(scopeKey) || disposed) return;
+
+    let collectionName = scopeKey as string;
+    let stateKey: keyof AppState = scopeKey as keyof AppState;
+    let constraints: QueryConstraint[] | undefined;
+
+    if (scopeKey === 'users_operator') {
+      collectionName = 'users';
+      stateKey = 'users';
+      constraints = [where('id', '==', user.id)];
+    } else if (scopeKey === 'cncJobs_operator') {
+      collectionName = 'cncJobs';
+      stateKey = 'cncJobs';
+      constraints = [where('operator_id', '==', user.id)];
+    } else if (scopeKey === 'statusLogs') {
+      constraints = [orderBy('timestamp', 'desc'), limit(500)];
+    } else if (scopeKey === 'auditLogs') {
+      constraints = [orderBy('timestamp', 'desc'), limit(100)];
+    }
+
+    pendingInitialKeys.add(scopeKey);
+    notifyPending();
+
+    const colRef = collection(db, collectionName);
+    const targetQuery =
+      constraints && constraints.length > 0 ? query(colRef, ...constraints) : colRef;
+
+    const unsub = onSnapshot(
+      targetQuery,
+      (snapshot) => {
+        if (disposed) return;
+        const docs = mapSnapshotDocsForCollection(collectionName, snapshot);
+        if (pendingInitialKeys.delete(scopeKey)) {
+          notifyPending();
+        }
+        schedulePatch(stateKey, docs);
+      },
+      (error) => {
+        if (pendingInitialKeys.delete(scopeKey)) {
+          notifyPending();
+        }
+        handleFirestoreError(error, OperationType.GET, collectionName);
+        callbacks.onError?.(error instanceof Error ? error : new Error(String(error)), scopeKey);
+      }
+    );
+
+    activeUnsubs.set(scopeKey, unsub);
+  };
+
+  const unsubscribeKey = (scopeKey: FirestoreSyncScopeKey) => {
+    const unsub = activeUnsubs.get(scopeKey);
+    if (unsub) {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors
+      }
+      activeUnsubs.delete(scopeKey);
+    }
+    if (pendingInitialKeys.delete(scopeKey)) {
+      notifyPending();
+    }
+  };
+
+  const setScope = (user: User | null, activeTab: string) => {
+    if (disposed) return;
+
+    if (!user) {
+      disposeAllListeners();
+      boundUserKey = null;
+      return;
+    }
+
+    const userKey = `${user.id}:${user.role}`;
+    if (boundUserKey && boundUserKey !== userKey) {
+      // Clear operator-scoped or role-scoped listeners when user identity changes
+      disposeAllListeners();
+    }
+    boundUserKey = userKey;
+
+    const desiredKeys = getRequiredSyncCollections(user, activeTab);
+    const { toRemove, toAdd } = diffSyncCollections(activeUnsubs.keys(), desiredKeys);
+
+    for (const key of toRemove) {
+      unsubscribeKey(key);
+    }
+    for (const key of toAdd) {
+      subscribeKey(key, user);
+    }
+  };
+
+  const disposeAllListeners = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    bufferedPatch = {};
+    bufferedStateKeys.clear();
+    for (const unsub of activeUnsubs.values()) {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    activeUnsubs.clear();
+    if (pendingInitialKeys.size > 0) {
+      pendingInitialKeys.clear();
+      notifyPending();
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    disposeAllListeners();
+  };
+
+  return {
+    setScope,
+    dispose,
+    getActiveScopes: () => Array.from(activeUnsubs.keys()),
+  };
+}
+
+/**
+ * Lightweight targeted refresh for Worker/Carpenter profile dashboards (avoids opening all 16 collections).
+ */
+export async function refreshWorkerWorkspaceCollections(): Promise<Partial<AppState>> {
+  const [usersSnap, orders, customersSnap, statusLogs] = await Promise.all([
+    getDocs(collection(db, 'users')).catch(() => null),
+    fetchOrdersFromFirestore().catch(() => null),
+    getDocs(collection(db, 'customers')).catch(() => null),
+    fetchStatusLogsFromFirestore().catch(() => null),
+  ]);
+
+  const result: Partial<AppState> = {};
+  if (usersSnap) {
+    result.users = mapSnapshotDocsForCollection('users', usersSnap) as User[];
+  }
+  if (orders) {
+    result.orders = orders;
+  }
+  if (customersSnap) {
+    result.customers = mapSnapshotDocsForCollection('customers', customersSnap) as Customer[];
+  }
+  if (statusLogs) {
+    result.statusLogs = statusLogs;
+  }
+  return result;
 }
 
 // Helper to transitively strip out "undefined" fields which are unsupported by firestore
@@ -1769,15 +1994,21 @@ function normalizeUserDocFromFirestore(docId: string, rawData: any): User {
   };
 }
 
+export interface DetailedUserLookupResult {
+  user: User | null;
+  transientError: unknown | null;
+}
+
 /**
- * Resolves the authoritative staff user document from Firestore after Firebase Auth sign-in.
- * Supports existing users across fresh browsers even before localStorage or users collection listeners hydrate.
+ * Resolves the authoritative staff user document from Firestore after Firebase Auth sign-in,
+ * preserving whether any lookup failed due to transient/offline errors.
  */
-export async function resolveAuthenticatedUserFromFirebase(
+export async function resolveAuthenticatedUserFromFirebaseDetailed(
   authUid: string,
   authEmail?: string | null
-): Promise<User | null> {
+): Promise<DetailedUserLookupResult> {
   const emailLower = (authEmail || '').trim().toLowerCase();
+  let transientError: unknown | null = null;
 
   // 1. Check authoritative UID mapping first
   if (authUid) {
@@ -1785,25 +2016,46 @@ export async function resolveAuthenticatedUserFromFirebase(
       const mapSnap = await getDoc(doc(db, 'userAuthMap', authUid));
       if (mapSnap.exists()) {
         const mapData = mapSnap.data() as { userId?: string; email?: string; name?: string; role?: string; status?: string };
+        const mapStatus = String(mapData?.status || 'ACTIVE').toUpperCase();
         if (mapData?.userId) {
           try {
             const userSnap = await getDoc(doc(db, 'users', mapData.userId));
             if (userSnap.exists()) {
-              return normalizeUserDocFromFirestore(userSnap.id, userSnap.data());
+              const normalized = normalizeUserDocFromFirestore(userSnap.id, userSnap.data());
+              if (mapStatus !== 'ACTIVE' && normalized.status === 'ACTIVE') {
+                return {
+                  user: {
+                    ...normalized,
+                    status: mapStatus as User['status'],
+                    is_active: false,
+                  },
+                  transientError: null,
+                };
+              }
+              return { user: normalized, transientError: null };
             }
           } catch (userLookupErr) {
+            if (isFirebaseTransientError(userLookupErr)) {
+              transientError = userLookupErr;
+            }
             console.warn('Mapped user profile fetch notice:', userLookupErr);
           }
-          return normalizeUserDocFromFirestore(mapData.userId, {
-            email: mapData.email || emailLower,
-            name: mapData.name || emailLower.split('@')[0] || 'Staff User',
-            role: mapData.role || 'carpenter',
-            status: mapData.status || 'ACTIVE',
-            auth_uid: authUid,
-          });
+          return {
+            user: normalizeUserDocFromFirestore(mapData.userId, {
+              email: mapData.email || emailLower,
+              name: mapData.name || emailLower.split('@')[0] || 'Staff User',
+              role: mapData.role || 'carpenter',
+              status: mapStatus,
+              auth_uid: authUid,
+            }),
+            transientError: null,
+          };
         }
       }
     } catch (mapErr) {
+      if (isFirebaseTransientError(mapErr)) {
+        transientError = mapErr;
+      }
       console.warn('userAuthMap lookup notice:', mapErr);
     }
   }
@@ -1816,13 +2068,19 @@ export async function resolveAuthenticatedUserFromFirebase(
         try {
           const userSnap = await getDoc(doc(db, 'users', invite.userId));
           if (userSnap.exists()) {
-            return normalizeUserDocFromFirestore(userSnap.id, userSnap.data());
+            return { user: normalizeUserDocFromFirestore(userSnap.id, userSnap.data()), transientError: null };
           }
         } catch (inviteUserErr) {
+          if (isFirebaseTransientError(inviteUserErr)) {
+            transientError = inviteUserErr;
+          }
           console.warn('Invite user document lookup notice:', inviteUserErr);
         }
       }
     } catch (inviteErr) {
+      if (isFirebaseTransientError(inviteErr)) {
+        transientError = inviteErr;
+      }
       console.warn('Invite check notice:', inviteErr);
     }
   }
@@ -1833,9 +2091,12 @@ export async function resolveAuthenticatedUserFromFirebase(
       try {
         const directSnap = await getDoc(doc(db, 'users', candidateId));
         if (directSnap.exists()) {
-          return normalizeUserDocFromFirestore(directSnap.id, directSnap.data());
+          return { user: normalizeUserDocFromFirestore(directSnap.id, directSnap.data()), transientError: null };
         }
-      } catch {
+      } catch (err) {
+        if (isFirebaseTransientError(err)) {
+          transientError = err;
+        }
         // Ignore permission-denied on non-existent or unowned candidate IDs
       }
     }
@@ -1850,15 +2111,30 @@ export async function resolveAuthenticatedUserFromFirebase(
         const snap = await getDocs(q);
         if (!snap.empty) {
           const d = snap.docs[0];
-          return normalizeUserDocFromFirestore(d.id, d.data());
+          return { user: normalizeUserDocFromFirestore(d.id, d.data()), transientError: null };
         }
-      } catch {
+      } catch (err) {
+        if (isFirebaseTransientError(err)) {
+          transientError = err;
+        }
         // Non-admin unmapped sessions cannot list /users under security rules; expected fallback
       }
     }
   }
 
-  return null;
+  return { user: null, transientError };
+}
+
+/**
+ * Resolves the authoritative staff user document from Firestore after Firebase Auth sign-in.
+ * Supports existing users across fresh browsers even before localStorage or users collection listeners hydrate.
+ */
+export async function resolveAuthenticatedUserFromFirebase(
+  authUid: string,
+  authEmail?: string | null
+): Promise<User | null> {
+  const { user } = await resolveAuthenticatedUserFromFirebaseDetailed(authUid, authEmail);
+  return user;
 }
 
 /**

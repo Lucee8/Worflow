@@ -4,7 +4,12 @@
  */
 
 import { initializeApp, getApp, getApps } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import {
+  getAuth,
+  initializeAuth,
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+} from 'firebase/auth';
 import { 
   initializeFirestore, 
   getFirestore,
@@ -57,8 +62,68 @@ function getOrInitFirestore() {
 
 export const db = getOrInitFirestore();
 
-// Clean Auth initialization
-export const auth = getAuth(app);
+// Initialize Firebase Authentication with persistent local browser storage across refreshes & PWA restarts
+export const auth = (() => {
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeAuth(app, {
+        persistence: browserLocalPersistence,
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      return getAuth(app);
+    }
+  }
+  return getAuth(app);
+})();
+
+// Explicitly reinforce browserLocalPersistence (with safe fallback in storage-restricted or test contexts)
+export const authPersistenceReady: Promise<void> =
+  typeof window !== 'undefined'
+    ? import('firebase/auth')
+        .then((mod) => {
+          if (typeof mod.setPersistence === 'function') {
+            return mod.setPersistence(auth, browserLocalPersistence);
+          }
+          return undefined;
+        })
+        .catch((err) => {
+          console.warn('Firebase Auth browserLocalPersistence notice:', err);
+        })
+    : Promise.resolve();
+
+export function isFirebaseSessionInvalidError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    code === 'auth/user-disabled' ||
+    code === 'auth/user-token-expired' ||
+    code === 'auth/invalid-user-token' ||
+    code === 'auth/id-token-revoked' ||
+    code === 'auth/user-not-found' ||
+    msg.includes('user-disabled') ||
+    msg.includes('user-token-expired') ||
+    msg.includes('id-token-revoked')
+  );
+}
+
+export function isFirebaseTransientError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  return (
+    code === 'auth/network-request-failed' ||
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'failed-precondition' ||
+    msg.includes('network-request-failed') ||
+    msg.includes('client is offline') ||
+    msg.includes('unavailable') ||
+    msg.includes('failed to get document because the client is offline')
+  );
+}
 
 // Initialize Firebase Storage & Cloud Functions
 export const storage = getStorage(app);

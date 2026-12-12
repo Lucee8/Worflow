@@ -12,9 +12,11 @@ import {
   authenticateFirebase,
   isDatabasePopulated,
   seedFirestoreIfEmpty,
-  syncFirestore,
   pushAllLocalDataToFirestore,
   fetchFullFirestoreState,
+  createScopedFirestoreSyncManager,
+  refreshWorkerWorkspaceCollections,
+  resolveAuthenticatedUserFromFirebaseDetailed,
   saveOrderToFirebase,
   deleteOrderFromFirebase,
   fetchOrdersFromFirestore,
@@ -56,8 +58,22 @@ import {
   recordClientTelemetryActivity,
 } from './db/firebaseService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { auth } from './db/firebase';
-import { isAdminRole, isOperatorRole } from './components/cncHelpers';
+import {
+  auth,
+  authPersistenceReady,
+  isFirebaseSessionInvalidError,
+  isFirebaseTransientError,
+} from './db/firebase';
+import {
+  AuthLifecycleStatus,
+  clearVerifiedSessionHint,
+  readVerifiedSessionHint,
+  resolvePersistedStaffSession,
+  resolveTabFromLocation,
+  saveVerifiedSessionHint,
+} from './db/authSessionHelpers';
+import { isAdminRole, isOperatorRole, isUserActiveStatus } from './components/cncHelpers';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 // Startup shell & auth screen imports
 import LoginScreen from './components/LoginScreen';
@@ -120,12 +136,12 @@ export default function App() {
   latestDbRef.current = db;
   const [currentTab, setCurrentTab] = React.useState<string>(() => {
     if (typeof window !== 'undefined') {
-      const sp = new URLSearchParams(window.location.search);
-      const t = sp.get('tab');
-      if (t) return t;
+      return resolveTabFromLocation(window.location.pathname, window.location.search) || 'dashboard';
     }
     return 'dashboard';
   });
+  const currentTabRef = React.useRef<string>(currentTab);
+  currentTabRef.current = currentTab;
   const [selectedOrderId, setSelectedOrderId] = React.useState<string | null>(null);
   const [preselectedQuotationId, setPreselectedQuotationId] = React.useState<string | null>(null);
   const [crmAction, setCrmAction] = React.useState<
@@ -138,8 +154,12 @@ export default function App() {
   } | null>(null);
   const [workOrderDraft, setWorkOrderDraft] = React.useState<any>(null);
 
-  // Active simulated user session (start as null to show login page by default)
+  // Explicit authentication lifecycle state (prevents premature login redirects on refresh)
+  const [authStatus, setAuthStatus] = React.useState<AuthLifecycleStatus>('initializing');
   const [currentUser, setCurrentUser] = React.useState<User | null>(null);
+  const currentUserRef = React.useRef<User | null>(null);
+  currentUserRef.current = currentUser;
+  const [authNotice, setAuthNotice] = React.useState<{ message: string; isAccessDenied?: boolean } | null>(null);
 
   // Check if URL specifies public Customer Payment Portal (e.g. opened from downloaded PDF invoice)
   const [isPaymentPortal, setIsPaymentPortal] = React.useState<boolean>(() => {
@@ -151,6 +171,7 @@ export default function App() {
   // Firebase connection and sync states
   const [firebaseConnected, setFirebaseConnected] = React.useState<boolean>(false);
   const [firebaseSeeding, setFirebaseSeeding] = React.useState<boolean>(false);
+  const [isSyncingModule, setIsSyncingModule] = React.useState<boolean>(false);
   const [isCloudSyncOpen, setIsCloudSyncOpen] = React.useState<boolean>(false);
   const [isDeletingOrderId, setIsDeletingOrderId] = React.useState<string | null>(null);
 
@@ -198,32 +219,235 @@ export default function App() {
     [hardwareIsSuperAdmin, hardwarePermissions]
   );
 
-  // Sync with Firestore asynchronously on user authentication lifecycle & role scope
-  React.useEffect(() => {
-    let unsubscribeFirestore: (() => void) | null = null;
-    let isCancelled = false;
+  // Debounced localStorage cache persistence (prevents main-thread JSON.stringify bursts on multi-collection sync)
+  const saveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleSaveState = React.useCallback((nextState: AppState) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      saveState(latestDbRef.current);
+    }, 220);
+  }, []);
 
-    const detachFirestore = () => {
-      if (unsubscribeFirestore) {
-        unsubscribeFirestore();
-        unsubscribeFirestore = null;
+  React.useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveState(latestDbRef.current);
       }
     };
+  }, []);
 
-    const startSyncForAuthenticatedUser = async (firebaseUser: any) => {
-      detachFirestore();
-      if (!currentUser) {
-        setFirebaseConnected(Boolean(firebaseUser));
-        return;
+  // PHASE 1: Wait for Firebase Auth persistence & initial session restoration before rendering protected routes
+  React.useEffect(() => {
+    let isCancelled = false;
+    let authEpoch = 0;
+    let unsubAuth: (() => void) | null = null;
+
+    const initAuthSessionListener = async () => {
+      await authPersistenceReady;
+      if (typeof auth.authStateReady === 'function') {
+        await auth.authStateReady().catch(() => {});
       }
+      if (isCancelled) return;
+
+      unsubAuth = onAuthStateChanged(auth, async (firebaseUser) => {
+        const myEpoch = ++authEpoch;
+        if (isCancelled) return;
+
+        if (!firebaseUser) {
+          setFirebaseConnected(false);
+          setCurrentUser(null);
+          setAuthStatus('unauthenticated');
+          return;
+        }
+
+        // If user just completed interactive login for this exact UID, keep session active without flicker
+        const activeUser = currentUserRef.current;
+        if (
+          activeUser &&
+          activeUser.auth_uid === firebaseUser.uid &&
+          isUserActiveStatus(activeUser)
+        ) {
+          saveVerifiedSessionHint(firebaseUser.uid, activeUser);
+          setAuthNotice(null);
+          setAuthStatus('authenticated');
+          return;
+        }
+
+        // Restoring persisted session on page refresh / cold PWA launch
+        setAuthStatus((prev) => (prev === 'authenticated' ? prev : 'initializing'));
+
+        const outcome = await resolvePersistedStaffSession(firebaseUser, {
+          resolveFromRemote: async (uid, email) => {
+            const { user, transientError } = await resolveAuthenticatedUserFromFirebaseDetailed(
+              uid,
+              email
+            );
+            if (!user && transientError) {
+              throw transientError;
+            }
+            return user;
+          },
+          isInvalidSessionError: isFirebaseSessionInvalidError,
+          isTransientError: isFirebaseTransientError,
+          readCachedHint: readVerifiedSessionHint,
+          localUsers: latestDbRef.current.users || [],
+          isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+        });
+
+        if (isCancelled || myEpoch !== authEpoch) return;
+
+        if (outcome.status === 'authenticated' && outcome.user) {
+          const restoredUser = outcome.user;
+          saveVerifiedSessionHint(firebaseUser.uid, restoredUser);
+          setDb((prev) => {
+            const list = prev.users || [];
+            const idx = list.findIndex((u) => u.id === restoredUser.id);
+            if (idx === -1) {
+              return { ...prev, users: [...list, restoredUser] };
+            }
+            const existing = list[idx];
+            if (
+              existing.role === restoredUser.role &&
+              existing.status === restoredUser.status &&
+              existing.auth_uid === restoredUser.auth_uid &&
+              existing.name === restoredUser.name
+            ) {
+              return prev;
+            }
+            const nextUsers = [...list];
+            nextUsers[idx] = restoredUser;
+            return { ...prev, users: nextUsers };
+          });
+          setCurrentUser(restoredUser);
+          setAuthNotice(null);
+          setAuthStatus('authenticated');
+        } else {
+          clearVerifiedSessionHint();
+          if (outcome.shouldSignOut) {
+            await signOut(auth).catch(() => {});
+          }
+          setFirebaseConnected(false);
+          setCurrentUser(null);
+          setAuthNotice(
+            outcome.reason
+              ? { message: outcome.reason, isAccessDenied: true }
+              : null
+          );
+          setAuthStatus('unauthenticated');
+        }
+      });
+    };
+
+    void initAuthSessionListener();
+
+    return () => {
+      isCancelled = true;
+      authEpoch++;
+      unsubAuth?.();
+    };
+  }, []);
+
+  // PHASE 2: Module-scoped lazy Firestore listeners (loads only active module collections & cleans up on tab switch/logout)
+  const syncManagerRef = React.useRef<ReturnType<typeof createScopedFirestoreSyncManager> | null>(null);
+  const seededUserEpochRef = React.useRef<string | null>(null);
+  const activeSyncEpochRef = React.useRef<number>(0);
+
+  React.useEffect(() => {
+    if (authStatus !== 'authenticated' || !currentUser) {
+      activeSyncEpochRef.current += 1;
+      if (syncManagerRef.current) {
+        syncManagerRef.current.dispose();
+        syncManagerRef.current = null;
+      }
+      seededUserEpochRef.current = null;
+      setIsSyncingModule(false);
+      setFirebaseConnected(false);
+      return;
+    }
+
+    const sessionEpoch = ++activeSyncEpochRef.current;
+    const isSessionActive = () => activeSyncEpochRef.current === sessionEpoch;
+
+    syncManagerRef.current?.dispose();
+    const manager = createScopedFirestoreSyncManager({
+      onPendingChange: (pending) => {
+        if (!isSessionActive()) return;
+        setIsSyncingModule(pending.length > 0);
+      },
+      onStateBatch: (partialState, changedKeys) => {
+        if (!isSessionActive()) return;
+
+        // Enforce live session revocation if Admin suspends/deactivates the active user in Firestore
+        const active = currentUserRef.current;
+        if (active && changedKeys.includes('users') && Array.isArray(partialState.users)) {
+          const liveRecord = partialState.users.find((u) => u.id === active.id);
+          if (liveRecord && !isUserActiveStatus(liveRecord)) {
+            const statusLabel = (liveRecord.status || 'INACTIVE').toUpperCase();
+            clearVerifiedSessionHint();
+            signOut(auth).catch(() => {});
+            setCurrentUser(null);
+            setAuthNotice({
+              message: `Your account access was changed to ${statusLabel}. Please contact an Administrator.`,
+              isAccessDenied: true,
+            });
+            setAuthStatus('unauthenticated');
+            return;
+          }
+        }
+
+        setDb((currentDb) => {
+          const nextDb = { ...currentDb };
+          const currentDbRecord = currentDb as unknown as Record<string, unknown>;
+          const nextDbRecord = nextDb as unknown as Record<string, unknown>;
+          const preserveIfEmptyKeys = new Set(['users', 'cncTools']);
+          for (const [key, val] of Object.entries(partialState)) {
+            if (val === undefined) continue;
+            if (Array.isArray(val) && val.length === 0 && preserveIfEmptyKeys.has(key)) {
+              const currentArr = currentDbRecord[key];
+              if (!Array.isArray(currentArr) || currentArr.length === 0) {
+                nextDbRecord[key] = [];
+              }
+            } else {
+              nextDbRecord[key] = val;
+            }
+          }
+
+          const needsReconcile = changedKeys.some(
+            (k) =>
+              k === 'customers' ||
+              k === 'orders' ||
+              k === 'crmCustomers' ||
+              k === 'crmQuotations'
+          );
+          const resultDb = needsReconcile ? reconcileQuotationsAndCustomers(nextDb) : nextDb;
+          scheduleSaveState(resultDb);
+          return resultDb;
+        });
+      },
+      onError: (error, scopeKey) => {
+        console.warn(`Firestore scoped sync notice (${scopeKey}):`, error);
+      },
+    });
+    syncManagerRef.current = manager;
+
+    // Attach initial active tab listeners immediately without waiting on connection ping
+    manager.setScope(currentUser, currentTabRef.current);
+
+    const bootstrapConnectionAndSeed = async () => {
       const authenticated = await authenticateFirebase();
-      if (!authenticated || isCancelled || !firebaseUser) return;
+      if (!authenticated || !isSessionActive()) return;
       setFirebaseConnected(true);
 
-      if (isAdminRole(currentUser.role)) {
+      const userKey = `${currentUser.id}:${currentUser.role}`;
+      if (isAdminRole(currentUser.role) && seededUserEpochRef.current !== userKey) {
+        seededUserEpochRef.current = userKey;
         try {
           const hasRemoteData = await isDatabasePopulated();
-          if (!hasRemoteData && !isCancelled) {
+          if (!hasRemoteData && isSessionActive()) {
             const currentLocal = loadState();
             const hasLocalData =
               (currentLocal.orders && currentLocal.orders.length > 0) ||
@@ -234,115 +458,61 @@ export default function App() {
             if (hasLocalData) {
               setFirebaseSeeding(true);
               await pushAllLocalDataToFirestore(currentLocal);
-              setFirebaseSeeding(false);
+              if (isSessionActive()) {
+                setFirebaseSeeding(false);
+              }
             } else {
               await seedFirestoreIfEmpty(currentLocal);
             }
           }
         } catch (err) {
-          console.warn("Initial sync check notice:", err);
+          console.warn('Initial sync check notice:', err);
         }
       }
-
-      if (isCancelled) return;
-
-      unsubscribeFirestore = syncFirestore(
-        (updatedState) => {
-          setDb((currentDb) => {
-            const nextDb = { ...currentDb };
-            const preserveIfEmptyKeys = new Set(['users', 'cncTools']);
-            for (const [key, val] of Object.entries(updatedState)) {
-              if (val === undefined) continue;
-              if (Array.isArray(val) && val.length === 0 && preserveIfEmptyKeys.has(key)) {
-                const currentArr = (currentDb as any)[key];
-                if (!currentArr || currentArr.length === 0) {
-                  (nextDb as any)[key] = [];
-                }
-              } else {
-                (nextDb as any)[key] = val;
-              }
-            }
-
-            const reconciled = reconcileQuotationsAndCustomers(nextDb);
-            saveState(reconciled);
-            return reconciled;
-          });
-        },
-        (error) => {
-          console.warn("Firestore sync subscription warning:", error);
-        },
-        { currentUser }
-      );
     };
 
-    const unsubscribeAuth = onAuthStateChanged(auth, (firebaseUser) => {
-      if (firebaseUser) {
-        startSyncForAuthenticatedUser(firebaseUser);
-      } else {
-        setFirebaseConnected(false);
-        detachFirestore();
-      }
-    });
-
-    if (auth.currentUser && currentUser) {
-      startSyncForAuthenticatedUser(auth.currentUser);
-    }
+    void bootstrapConnectionAndSeed();
 
     return () => {
-      isCancelled = true;
-      unsubscribeAuth();
-      detachFirestore();
+      activeSyncEpochRef.current += 1;
+      manager.dispose();
+      if (syncManagerRef.current === manager) {
+        syncManagerRef.current = null;
+      }
     };
-  }, [currentUser?.id, currentUser?.role]);
+  }, [authStatus, currentUser?.id, currentUser?.role, scheduleSaveState]);
 
-  // Handle direct url access with centralized RBAC route protection
+  // Switch active Firestore collection listeners seamlessly whenever the user navigates between tabs
   React.useEffect(() => {
+    if (authStatus !== 'authenticated' || !currentUser || !syncManagerRef.current) return;
+    syncManagerRef.current.setScope(currentUser, currentTab);
+  }, [authStatus, currentUser?.id, currentUser?.role, currentTab]);
+
+  // Handle direct URL / browser back-forward navigation safely after auth initialization
+  React.useEffect(() => {
+    if (authStatus === 'initializing') return;
+
     const handlePathname = () => {
-      const rawPath = window.location.pathname.replace(/^\//, '').toLowerCase().replace(/[-_]/g, '');
-      if (!rawPath) return;
+      const targetTab = resolveTabFromLocation(window.location.pathname, window.location.search);
+      if (!targetTab) return;
 
-      const tabMap: Record<string, string> = {
-        carpenterreports: 'carpenter-reports',
-        carpenterreport: 'carpenter-reports',
-        orders: 'orders',
-        detailorderform: 'detail_order_form',
-        detailorder: 'detail_order_form',
-        woodmanagement: 'wood_management',
-        wood: 'wood_management',
-        mrp: 'mrp',
-        hardware: 'hardware',
-        hardwaremanagement: 'hardware',
-        users: 'users',
-        settings: 'settings',
-        crm: 'crm',
-        customers: 'customers',
-        createorder: 'create_order',
-        calendar: 'calendar',
-        dashboard: 'dashboard',
-        myorders: 'my_orders',
-        profile: 'profile',
-      };
-
-      const targetTab = tabMap[rawPath];
-      if (targetTab) {
-        if (currentUser) {
-          if (targetTab === 'hardware' && !hardwarePermissionsLoaded) {
-            setCurrentTab(targetTab);
-          } else if (canAccessTab(currentUser.role, targetTab)) {
-            setCurrentTab(targetTab);
-          } else {
-            console.warn(`Direct URL access to ${targetTab} blocked for role ${currentUser.role}`);
-            setCurrentTab(getDefaultTabForRole(currentUser.role));
-          }
-        } else {
+      if (currentUser) {
+        if (targetTab === 'hardware' && !hardwarePermissionsLoaded) {
           setCurrentTab(targetTab);
+        } else if (canAccessTab(currentUser.role, targetTab)) {
+          setCurrentTab(targetTab);
+        } else {
+          console.warn(`Direct URL access to ${targetTab} blocked for role ${currentUser.role}`);
+          setCurrentTab(getDefaultTabForRole(currentUser.role));
         }
+      } else {
+        setCurrentTab(targetTab);
       }
     };
     handlePathname();
     window.addEventListener('popstate', handlePathname);
     return () => window.removeEventListener('popstate', handlePathname);
-  }, [currentUser, hardwarePermissionsLoaded, canAccessTab]);
+  }, [authStatus, currentUser, hardwarePermissionsLoaded, canAccessTab]);
 
   const lastDeniedTabRef = React.useRef<string | null>(null);
   const logAccessDeniedTelemetry = React.useCallback(
@@ -362,9 +532,9 @@ export default function App() {
     [currentUser]
   );
 
-  // Enforce route-level and tab-level access control on any state change
+  // Enforce route-level and tab-level access control only after auth initialization settles
   React.useEffect(() => {
-    if (currentUser) {
+    if (authStatus === 'authenticated' && currentUser) {
       if (currentTab === 'hardware' && !hardwarePermissionsLoaded) {
         return;
       }
@@ -395,7 +565,7 @@ export default function App() {
         window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
       }
     }
-  }, [currentUser, currentTab, hardwarePermissionsLoaded, canAccessTab, logAccessDeniedTelemetry]);
+  }, [authStatus, currentUser, currentTab, hardwarePermissionsLoaded, canAccessTab, logAccessDeniedTelemetry]);
 
   // Save database shifts on mutations
   const updateDbState = (newDb: AppState) => {
@@ -407,6 +577,7 @@ export default function App() {
   // Wire automatic login bypasses when role-swapping in HUD
   const handleHUDUserSwitch = (user: User) => {
     setCurrentUser(user);
+    setAuthStatus('authenticated');
     const defaultTab = getDefaultTabForRole(user.role);
     setCurrentTab(defaultTab);
     setSelectedOrderId(null);
@@ -435,6 +606,7 @@ export default function App() {
       const fresh = loadState();
       setDb(fresh);
       setCurrentUser(fresh.users[0]);
+      setAuthStatus('authenticated');
       setCurrentTab('dashboard');
       setSelectedOrderId(null);
       alert('Local database re-seeded successfully.');
@@ -448,10 +620,16 @@ export default function App() {
   const handleLoginSuccess = (matched: User) => {
     const timeString = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
     const dateString = formatToDDMMYYYY(new Date());
+    const authUid = matched.auth_uid || auth.currentUser?.uid || '';
     const updatedUser: User = {
       ...matched,
+      ...(authUid ? { auth_uid: authUid } : {}),
       last_seen: `Today, ${timeString} (${dateString})`,
     };
+
+    if (authUid) {
+      saveVerifiedSessionHint(authUid, updatedUser);
+    }
 
     const currentUsers = latestDbRef.current.users || [];
     const existsInLocal = currentUsers.some((u) => u.id === updatedUser.id);
@@ -466,22 +644,30 @@ export default function App() {
       console.warn("Failed to update last_seen in Firestore:", err);
     });
 
+    setAuthNotice(null);
     setCurrentUser(updatedUser);
-    const urlTab =
+    setAuthStatus('authenticated');
+
+    const requestedTab =
       typeof window !== 'undefined'
-        ? new URLSearchParams(window.location.search).get('tab')
+        ? resolveTabFromLocation(window.location.pathname, window.location.search)
         : null;
     const defaultTab = getDefaultTabForRole(updatedUser.role);
     setCurrentTab(
-      urlTab === 'hardware' || (urlTab && hasPermission(updatedUser.role, urlTab))
-        ? urlTab
+      requestedTab === 'hardware' || (requestedTab && hasPermission(updatedUser.role, requestedTab))
+        ? requestedTab
         : defaultTab
     );
   };
 
   const handleLogout = () => {
+    clearVerifiedSessionHint();
+    syncManagerRef.current?.dispose();
+    syncManagerRef.current = null;
     signOut(auth).catch(() => {});
     setCurrentUser(null);
+    setAuthNotice(null);
+    setAuthStatus('unauthenticated');
     setCurrentTab('dashboard');
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
@@ -1447,10 +1633,29 @@ export default function App() {
     );
   }
 
-  // If logged out entirely, render promotional Login Screen
-  if (!currentUser) {
+  // While Firebase Auth restores persisted session on startup/refresh, avoid redirecting to LoginScreen
+  if (authStatus === 'initializing') {
     return (
-      <div className="min-h-screen bg-stone-100/50 relative">
+      <div className="min-h-screen bg-[#f7f5f0] flex flex-col">
+        <OfflineIndicator />
+        <div className="flex-1 flex flex-col items-center justify-center px-4">
+          <div className="bg-white border border-stone-200 rounded-2xl shadow-lg px-8 py-7 flex flex-col items-center gap-3 text-center max-w-xs w-full">
+            <Loader2 size={26} className="animate-spin text-[#593622]" />
+            <div>
+              <h2 className="text-sm font-black text-stone-900 tracking-tight">Bhisez Workshop</h2>
+              <p className="text-[11px] text-stone-500 mt-0.5">Restoring your authenticated session...</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // If unauthenticated after initialization, render Login Screen
+  if (authStatus === 'unauthenticated' || !currentUser) {
+    return (
+      <div className="min-h-screen bg-stone-100/50 relative flex flex-col">
+        <OfflineIndicator />
         {SHOW_DEBUG_HUD && (
           <React.Suspense fallback={null}>
             <SimulationHUD
@@ -1461,8 +1666,12 @@ export default function App() {
             />
           </React.Suspense>
         )}
-        <div className="mx-auto transition-all" style={{ maxWidth: simWidth }}>
-          <LoginScreen onLoginSuccess={handleLoginSuccess} users={db.users} />
+        <div className="mx-auto transition-all w-full flex-1 flex flex-col" style={{ maxWidth: simWidth }}>
+          <LoginScreen
+            users={db.users}
+            onLoginSuccess={handleLoginSuccess}
+            initialNotice={authNotice}
+          />
         </div>
       </div>
     );
@@ -1473,6 +1682,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-stone-100 flex flex-col relative transition-all duration-300">
+      <OfflineIndicator isSyncingModule={isSyncingModule} />
       
       {isRestarting && (
         <div className="fixed inset-0 bg-stone-900/80 backdrop-blur-md z-[9999] flex items-center justify-center p-4">
@@ -1987,17 +2197,11 @@ export default function App() {
                 customers={db.customers}
                 statusLogs={db.statusLogs}
                 onRefresh={() => {
-                  const unsub = syncFirestore(
-                    (remoteData) => {
+                  refreshWorkerWorkspaceCollections()
+                    .then((remoteData) => {
                       setDb((prev) => ({ ...prev, ...remoteData }));
-                      setTimeout(() => unsub(), 50);
-                    },
-                    (err) => {
-                      console.error(err);
-                      setTimeout(() => unsub(), 50);
-                    },
-                    { currentUser }
-                  );
+                    })
+                    .catch(console.error);
                 }}
               />
             </motion.div>
