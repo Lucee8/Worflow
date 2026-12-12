@@ -33,6 +33,30 @@ import {
   getCustomerCreatedAt,
   matchesCustomerDirectoryFilter,
 } from './crmCustomerDateFilter';
+import {
+  BUDGET_RANGE_OPTIONS,
+  classifyLeadStage,
+  clearSingleAdvancedFilter,
+  computeLeadStageDistribution,
+  CONTACT_METHOD_OPTIONS,
+  countActiveAdvancedFilters,
+  areAdvancedFiltersEqual,
+  CustomerAdvancedFilterValues,
+  CustomerFilterShortcut,
+  CUSTOMER_TYPE_OPTIONS,
+  DEFAULT_CUSTOMER_ADVANCED_FILTERS,
+  FOLLOWUP_STATUS_OPTIONS,
+  getActiveAdvancedFilterChips,
+  JOURNEY_STATUS_OPTIONS,
+  loadCustomerFilterShortcuts,
+  matchesAdvancedCustomerFilters,
+  ORDER_COUNT_OPTIONS,
+  PAYMENT_STATUS_OPTIONS,
+  REG_DATE_PRESET_OPTIONS,
+  saveCustomerFilterShortcuts,
+  VISIBLE_LEAD_STAGE_DEFS,
+  VisibleLeadStageKey,
+} from './crmLeadStageHelpers';
 import { recordClientTelemetryActivity } from '../db/firebaseService';
 import { auth } from '../db/firebase';
 import {
@@ -124,7 +148,9 @@ import {
   ExternalLink,
   Check,
   ChevronDown,
-  ChevronLeft
+  ChevronLeft,
+  Bookmark,
+  RotateCcw
 } from 'lucide-react';
 import {
   EnrichedQuotation,
@@ -810,9 +836,9 @@ export default function CRMTab({
   const [quoteSearch, setQuoteSearch] = React.useState(() => initialSearchParams.get('qSearch') || '');
   const [custViewMode, setCustViewMode] = React.useState<'grid' | 'table'>('table');
   const [custFilter, setCustFilter] = React.useState<CustomerDirectoryFilter>('all');
+  const [selectedLeadStage, setSelectedLeadStage] = React.useState<VisibleLeadStageKey | null>(null);
   const handleSelectStatCardFilter = (nextFilter: CustomerDirectoryFilter) => {
-    if (custFilter === nextFilter) return;
-    setCustFilter(nextFilter);
+    setCustFilter((prev) => (prev === nextFilter && nextFilter !== 'all' ? 'all' : nextFilter));
   };
   const [showFilterDrawer, setShowFilterDrawer] = React.useState(false);
   const [custSortBy, setCustSortBy] = React.useState<
@@ -841,19 +867,143 @@ export default function CRMTab({
   };
 
   // Advanced Filter Drawer States (11 operational criteria)
-  const [advStatus, setAdvStatus] = React.useState<string>('all');
-  const [advCustomerType, setAdvCustomerType] = React.useState<string>('all');
-  const [advPaymentStatus, setAdvPaymentStatus] = React.useState<string>('all');
-  const [advSource, setAdvSource] = React.useState<string>('all');
-  const [advCity, setAdvCity] = React.useState<string>('all');
-  const [advBudgetRange, setAdvBudgetRange] = React.useState<string>('all');
-  const [advRegDatePreset, setAdvRegDatePreset] = React.useState<string>('all');
-  const [advRegStartDate, setAdvRegStartDate] = React.useState<string>('');
-  const [advRegEndDate, setAdvRegEndDate] = React.useState<string>('');
-  const [advProductReq, setAdvProductReq] = React.useState<string>('');
-  const [advOrderCount, setAdvOrderCount] = React.useState<string>('all');
-  const [advContactMethod, setAdvContactMethod] = React.useState<string>('all');
-  const [advFollowUpStatus, setAdvFollowUpStatus] = React.useState<string>('all');
+  const [advFilters, setAdvFilters] = React.useState<CustomerAdvancedFilterValues>(
+    DEFAULT_CUSTOMER_ADVANCED_FILTERS
+  );
+
+  // Custom Filter Shortcuts (user-scoped localStorage persistence)
+  const [filterShortcuts, setFilterShortcuts] = React.useState<CustomerFilterShortcut[]>(() =>
+    loadCustomerFilterShortcuts(currentUser.id)
+  );
+  const [activeShortcutId, setActiveShortcutId] = React.useState<string | null>(null);
+  const [showShortcutModal, setShowShortcutModal] = React.useState(false);
+  const [editingShortcutId, setEditingShortcutId] = React.useState<string | null>(null);
+  const [shortcutNameInput, setShortcutNameInput] = React.useState('');
+  const [shortcutDraftFilters, setShortcutDraftFilters] =
+    React.useState<CustomerAdvancedFilterValues>(DEFAULT_CUSTOMER_ADVANCED_FILTERS);
+  const [shortcutFormError, setShortcutFormError] = React.useState('');
+
+  React.useEffect(() => {
+    setFilterShortcuts(loadCustomerFilterShortcuts(currentUser.id));
+    setActiveShortcutId(null);
+  }, [currentUser.id]);
+
+  const persistShortcuts = (next: CustomerFilterShortcut[]) => {
+    setFilterShortcuts(next);
+    saveCustomerFilterShortcuts(currentUser.id, next);
+  };
+
+  const updateAdvFilters = (
+    updater:
+      | CustomerAdvancedFilterValues
+      | ((prev: CustomerAdvancedFilterValues) => CustomerAdvancedFilterValues)
+  ) => {
+    const next = typeof updater === 'function' ? updater(advFilters) : updater;
+    setAdvFilters(next);
+    if (activeShortcutId) {
+      const matched = filterShortcuts.find((s) => s.id === activeShortcutId);
+      if (!matched || !areAdvancedFiltersEqual(next, matched.filters)) {
+        setActiveShortcutId(null);
+      }
+    }
+  };
+
+  const updateAdvField = <K extends keyof CustomerAdvancedFilterValues>(
+    field: K,
+    value: CustomerAdvancedFilterValues[K]
+  ) => {
+    updateAdvFilters((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const openCreateShortcutModal = () => {
+    setEditingShortcutId(null);
+    setShortcutNameInput('');
+    setShortcutDraftFilters(
+      countActiveAdvancedFilters(advFilters) > 0
+        ? { ...advFilters }
+        : { ...DEFAULT_CUSTOMER_ADVANCED_FILTERS }
+    );
+    setShortcutFormError('');
+    setShowShortcutModal(true);
+  };
+
+  const openEditShortcutModal = (shortcut: CustomerFilterShortcut) => {
+    setEditingShortcutId(shortcut.id);
+    setShortcutNameInput(shortcut.name);
+    setShortcutDraftFilters({ ...shortcut.filters });
+    setShortcutFormError('');
+    setShowShortcutModal(true);
+  };
+
+  const handleSaveShortcut = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = shortcutNameInput.trim();
+    if (!trimmedName) {
+      setShortcutFormError('Please enter a shortcut name.');
+      return;
+    }
+    if (countActiveAdvancedFilters(shortcutDraftFilters) === 0) {
+      setShortcutFormError('Select at least one filter condition for this shortcut.');
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    let savedId = editingShortcutId;
+    if (editingShortcutId) {
+      const next = filterShortcuts.map((s) =>
+        s.id === editingShortcutId
+          ? {
+              ...s,
+              name: trimmedName,
+              filters: { ...shortcutDraftFilters },
+              updatedAt: nowIso,
+            }
+          : s
+      );
+      persistShortcuts(next);
+    } else {
+      savedId = `shortcut_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const created: CustomerFilterShortcut = {
+        id: savedId,
+        name: trimmedName,
+        filters: { ...shortcutDraftFilters },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      persistShortcuts([created, ...filterShortcuts]);
+    }
+    if (savedId) {
+      setAdvFilters({ ...shortcutDraftFilters });
+      setActiveShortcutId(savedId);
+    }
+    setShowShortcutModal(false);
+    setShortcutFormError('');
+  };
+
+  const handleApplyShortcut = (shortcut: CustomerFilterShortcut) => {
+    if (activeShortcutId === shortcut.id) {
+      setAdvFilters({ ...DEFAULT_CUSTOMER_ADVANCED_FILTERS });
+      setActiveShortcutId(null);
+    } else {
+      setAdvFilters({ ...shortcut.filters });
+      setActiveShortcutId(shortcut.id);
+    }
+    setCustPage(1);
+  };
+
+  const handleResetShortcut = () => {
+    setAdvFilters({ ...DEFAULT_CUSTOMER_ADVANCED_FILTERS });
+    setActiveShortcutId(null);
+    setCustPage(1);
+  };
+
+  const handleDeleteShortcut = (shortcutId: string) => {
+    const next = filterShortcuts.filter((s) => s.id !== shortcutId);
+    persistShortcuts(next);
+    if (activeShortcutId === shortcutId) {
+      setActiveShortcutId(null);
+      setAdvFilters({ ...DEFAULT_CUSTOMER_ADVANCED_FILTERS });
+    }
+  };
 
   // CRM Dashboard Compact Date Range Filter State
   const [datePreset, setDatePreset] = React.useState<DateRangePreset>('currentmonth');
@@ -870,6 +1020,17 @@ export default function CRMTab({
     setTimeout(() => {
       setIsFilterLoading(false);
     }, 250);
+  };
+
+  const handleSelectStageFromDashboard = (stageKey: VisibleLeadStageKey) => {
+    setCustCustomStartDate(customStartDate);
+    setCustCustomEndDate(customEndDate);
+    setCustDatePreset(datePreset);
+    setCustFilter('all');
+    setSelectedLeadStage(stageKey);
+    setSelectedCustomerId(null);
+    setSubTab('customers');
+    setCustPage(1);
   };
 
   const isAdmin = isAdminRole(currentUser.role);
@@ -1258,11 +1419,32 @@ export default function CRMTab({
     );
   }, [db.crmCustomers]);
 
+  // Deduplicate CRM customers strictly by unique ID (shared across Dashboard & Customers tab)
+  const uniqueDirectoryCustomers = React.useMemo(() => {
+    const seenIds = new Set<string>();
+    const list: CRMCustomer[] = [];
+    for (const c of directoryCustomers) {
+      const cleanId = c.id.trim();
+      if (!seenIds.has(cleanId)) {
+        seenIds.add(cleanId);
+        list.push(c);
+      }
+    }
+    return list;
+  }, [directoryCustomers]);
+
   // 1. STATS CALCULATIONS WITH DATE RANGE FILTERING
   const { startMs, endMs } = getDateFilterBounds(datePreset, customStartDate, customEndDate);
 
-  const filteredCrmCustomers = directoryCustomers.filter(c =>
-    isDateInBounds(c.created_at, startMs, endMs)
+  const filteredCrmCustomers = React.useMemo(
+    () =>
+      filterCustomersByDateRange(
+        uniqueDirectoryCustomers,
+        datePreset,
+        customStartDate,
+        customEndDate
+      ),
+    [uniqueDirectoryCustomers, datePreset, customStartDate, customEndDate]
   );
 
   const filteredOrders = (db.orders || []).filter(o =>
@@ -1430,46 +1612,17 @@ export default function CRMTab({
 
   const maxSourceCount = Math.max(...sourcePerformanceData.map(d => d.count), 1);
 
-  // (d) Current Lead Stage Distribution
-  const leadStageDefs = [
-    { key: 'New Lead', label: 'New Lead', color: '#1A110A', aliases: ['New Inquiry', 'New Lead'] },
-    { key: 'Contacted', label: 'Contacted', color: '#6366F1', aliases: ['Quotation Pending', 'Contacted'] },
-    { key: 'Qualified', label: 'Qualified', color: '#A855F7', aliases: ['Follow-up', 'Qualified'] },
-    { key: 'Quote Sent', label: 'Quote Sent', color: '#EA7300', aliases: ['Quotation Sent', 'Quote Sent'] },
-    { key: 'Closed Won', label: 'Closed Won', color: '#D97706', aliases: ['Order Confirmed', 'Closed Won'] },
-    { key: 'In Production', label: 'In Production', color: '#6D4025', aliases: ['In Production'] },
-    { key: 'Delivered', label: 'Delivered', color: '#F2B233', aliases: ['Delivered'] },
-    { key: 'Disqualified', label: 'Disqualified', color: '#6B7280', aliases: ['Disqualified', 'Cancelled', 'Deal Lost'] },
-  ];
+  // (d) Current Lead Stage Distribution (6 visible stages; Contacted & Qualified excluded cleanly)
+  const leadStageDistribution = React.useMemo(
+    () => computeLeadStageDistribution(filteredCrmCustomers, getCustomerStatus),
+    [filteredCrmCustomers, db.orders, db.crmQuotations, db.crmFollowUps]
+  );
 
-  const stageCountsMap: Record<string, number> = {
-    'New Lead': 0,
-    'Contacted': 0,
-    'Qualified': 0,
-    'Quote Sent': 0,
-    'Closed Won': 0,
-    'In Production': 0,
-    'Delivered': 0,
-    'Disqualified': 0,
-  };
-
-  filteredCrmCustomers.forEach(cust => {
-    const status = getCustomerStatus(cust);
-    let matchedKey = 'New Lead';
-    for (const def of leadStageDefs) {
-      if (def.aliases.includes(status)) {
-        matchedKey = def.key;
-        break;
-      }
-    }
-    stageCountsMap[matchedKey] = (stageCountsMap[matchedKey] || 0) + 1;
-  });
-
-  const currentLeadStageData = leadStageDefs.map(def => ({
-    name: def.label,
-    value: stageCountsMap[def.key] || 0,
-    color: def.color,
-  }));
+  const currentLeadStageData = leadStageDistribution.items;
+  const nonZeroLeadStageData = React.useMemo(
+    () => currentLeadStageData.filter((d) => d.value > 0),
+    [currentLeadStageData]
+  );
 
   // 3. ACTION HANDLERS
   const handleAddEditCustomer = (e: React.FormEvent<HTMLFormElement>) => {
@@ -1855,19 +2008,7 @@ export default function CRMTab({
     return { dateLabel, timeLabel };
   };
 
-  // Deduplicate CRM customers strictly by unique ID
-  const uniqueDirectoryCustomers = React.useMemo(() => {
-    const seenIds = new Set<string>();
-    const list: CRMCustomer[] = [];
-    for (const c of directoryCustomers) {
-      const cleanId = c.id.trim();
-      if (!seenIds.has(cleanId)) {
-        seenIds.add(cleanId);
-        list.push(c);
-      }
-    }
-    return list;
-  }, [directoryCustomers]);
+  // Enriched metadata map keyed by uniqueDirectoryCustomers (defined above)
 
   interface EnrichedCustomerMeta {
     journeyStatus: string;
@@ -2086,202 +2227,119 @@ export default function CRMTab({
     [uniqueDirectoryCustomers, dateScopedCustomers, customerMetaMap]
   );
 
-  const activeAdvancedFilterCount = React.useMemo(() => {
-    let count = 0;
-    if (advStatus !== 'all') count++;
-    if (advCustomerType !== 'all') count++;
-    if (advPaymentStatus !== 'all') count++;
-    if (advSource !== 'all') count++;
-    if (advCity !== 'all') count++;
-    if (advBudgetRange !== 'all') count++;
-    if (advRegDatePreset !== 'all') count++;
-    if (advProductReq.trim() !== '') count++;
-    if (advOrderCount !== 'all') count++;
-    if (advContactMethod !== 'all') count++;
-    if (advFollowUpStatus !== 'all') count++;
-    return count;
-  }, [
-    advStatus,
-    advCustomerType,
-    advPaymentStatus,
-    advSource,
-    advCity,
-    advBudgetRange,
-    advRegDatePreset,
-    advProductReq,
-    advOrderCount,
-    advContactMethod,
-    advFollowUpStatus,
-  ]);
+  const activeAdvancedFilterCount = React.useMemo(
+    () => countActiveAdvancedFilters(advFilters),
+    [advFilters]
+  );
+
+  const activeAdvancedChips = React.useMemo(
+    () => getActiveAdvancedFilterChips(advFilters),
+    [advFilters]
+  );
+
+  const activeShortcutObj = React.useMemo(
+    () => filterShortcuts.find((s) => s.id === activeShortcutId) || null,
+    [filterShortcuts, activeShortcutId]
+  );
 
   const clearAllDirectoryFilters = () => {
     setCustSearch('');
     setCustFilter('all');
-    setAdvStatus('all');
-    setAdvCustomerType('all');
-    setAdvPaymentStatus('all');
-    setAdvSource('all');
-    setAdvCity('all');
-    setAdvBudgetRange('all');
-    setAdvRegDatePreset('all');
-    setAdvRegStartDate('');
-    setAdvRegEndDate('');
-    setAdvProductReq('');
-    setAdvOrderCount('all');
-    setAdvContactMethod('all');
-    setAdvFollowUpStatus('all');
+    setSelectedLeadStage(null);
+    setActiveShortcutId(null);
+    setAdvFilters({ ...DEFAULT_CUSTOMER_ADVANCED_FILTERS });
     setCustPage(1);
   };
 
-  // Combined search + segmentation tab + 11 advanced filters + sorting
-  const filteredCustomersList = React.useMemo(() => {
+  // Customers filtered by Date Range + Search + Stat Card + 11 Advanced Drawer/Shortcut Filters (pre-Stage)
+  const customersBeforeStageFilter = React.useMemo(() => {
     const searchLower = custSearch.trim().toLowerCase();
-    const reqFilterLower = advProductReq.trim().toLowerCase();
-    const regBounds =
-      advRegDatePreset !== 'all'
-        ? getDateFilterBounds(advRegDatePreset as DateRangePreset, advRegStartDate, advRegEndDate)
-        : { startMs: null, endMs: null };
 
-    return dateScopedCustomers
-      .filter(c => {
-        const meta = customerMetaMap.get(c.id);
-        if (!meta) return false;
+    return dateScopedCustomers.filter((c) => {
+      const meta = customerMetaMap.get(c.id);
+      if (!meta) return false;
 
-        // 1. Search bar match
-        if (searchLower) {
-          const matchesSearch =
-            (c.name || '').toLowerCase().includes(searchLower) ||
-            (c.id || '').toLowerCase().includes(searchLower) ||
-            (c.phone || '').toLowerCase().includes(searchLower) ||
-            (c.whatsappNumber || '').toLowerCase().includes(searchLower) ||
-            (c.productRequirement || '').toLowerCase().includes(searchLower) ||
-            (c.city || '').toLowerCase().includes(searchLower) ||
-            (c.state || '').toLowerCase().includes(searchLower) ||
-            (c.address || '').toLowerCase().includes(searchLower) ||
-            (c.companyName || '').toLowerCase().includes(searchLower);
-          if (!matchesSearch) return false;
+      if (searchLower) {
+        const matchesSearch =
+          (c.name || '').toLowerCase().includes(searchLower) ||
+          (c.id || '').toLowerCase().includes(searchLower) ||
+          (c.phone || '').toLowerCase().includes(searchLower) ||
+          (c.whatsappNumber || '').toLowerCase().includes(searchLower) ||
+          (c.productRequirement || '').toLowerCase().includes(searchLower) ||
+          (c.city || '').toLowerCase().includes(searchLower) ||
+          (c.state || '').toLowerCase().includes(searchLower) ||
+          (c.address || '').toLowerCase().includes(searchLower) ||
+          (c.companyName || '').toLowerCase().includes(searchLower);
+        if (!matchesSearch) return false;
+      }
+
+      if (!matchesCustomerDirectoryFilter(c, meta, custFilter)) return false;
+      if (!matchesAdvancedCustomerFilters(c, meta, advFilters)) return false;
+
+      return true;
+    });
+  }, [dateScopedCustomers, customerMetaMap, custSearch, custFilter, advFilters]);
+
+  // Dynamic Lead Stage counts under current Date + Search + Stat Card + Drawer/Shortcut context
+  const customerStageDistribution = React.useMemo(
+    () =>
+      computeLeadStageDistribution(
+        customersBeforeStageFilter,
+        (c) => customerMetaMap.get(c.id)?.journeyStatus || getCustomerStatus(c)
+      ),
+    [customersBeforeStageFilter, customerMetaMap]
+  );
+
+  // Final filtered & sorted customer list (AND logic across all active criteria)
+  const filteredCustomersList = React.useMemo(() => {
+    const stageMatched = selectedLeadStage
+      ? customersBeforeStageFilter.filter((c) => {
+          const status = customerMetaMap.get(c.id)?.journeyStatus || getCustomerStatus(c);
+          return classifyLeadStage(status) === selectedLeadStage;
+        })
+      : customersBeforeStageFilter;
+
+    return [...stageMatched].sort((a, b) => {
+      const metaA = customerMetaMap.get(a.id);
+      const metaB = customerMetaMap.get(b.id);
+      switch (custSortBy) {
+        case 'recent_activity': {
+          const diff = (metaB?.lastActivityMs || 0) - (metaA?.lastActivityMs || 0);
+          if (diff !== 0) return diff;
+          return compareCRMCustomersDesc(a, b);
         }
-
-        // 2. Shared statistics card & category tab filter
-        if (!matchesCustomerDirectoryFilter(c, meta, custFilter)) return false;
-
-        // 3. Advanced Filter: Journey Status
-        if (advStatus !== 'all' && meta.journeyStatus !== advStatus) return false;
-
-        // 4. Advanced Filter: Customer Type & VIP
-        if (advCustomerType === 'vip' && !meta.isVip) return false;
-        if (advCustomerType === 'repeat' && !meta.isRepeat) return false;
-        if (advCustomerType === 'single_order' && meta.orderCount !== 1) return false;
-        if (advCustomerType === 'lead_only' && meta.orderCount !== 0) return false;
-
-        // 5. Advanced Filter: Payment Status
-        if (advPaymentStatus === 'pending_payment' && !meta.hasPendingPayment) return false;
-        if (advPaymentStatus === 'fully_paid' && (!meta.hasAnyPayment || meta.hasPendingPayment)) return false;
-        if (advPaymentStatus === 'no_payments' && meta.hasAnyPayment) return false;
-
-        // 6. Advanced Filter: Source
-        if (advSource !== 'all') {
-          const custSource = (c.source || 'Walkin').trim().toLowerCase();
-          if (custSource !== advSource.toLowerCase()) return false;
+        case 'newest_registered': {
+          const bMs = parseDateTimestampMs(getCustomerCreatedAt(b)) || 0;
+          const aMs = parseDateTimestampMs(getCustomerCreatedAt(a)) || 0;
+          const diff = bMs - aMs;
+          if (diff !== 0) return diff;
+          return compareCRMCustomersDesc(a, b);
         }
+        case 'name_asc':
+          return (a.name || '').localeCompare(b.name || '');
+        case 'budget_desc':
+          return (Number(b.budget) || 0) - (Number(a.budget) || 0);
+        case 'orders_desc':
+          return (metaB?.orderCount || 0) - (metaA?.orderCount || 0);
+        case 'revenue_desc':
+          return (metaB?.totalRevenue || 0) - (metaA?.totalRevenue || 0);
+        case 'id_desc':
+        default:
+          return compareCRMCustomersDesc(a, b);
+      }
+    });
+  }, [customersBeforeStageFilter, selectedLeadStage, customerMetaMap, custSortBy]);
 
-        // 7. Advanced Filter: City
-        if (advCity !== 'all') {
-          const custCity = (c.city || '').trim().toLowerCase();
-          if (custCity !== advCity.toLowerCase()) return false;
-        }
+  const shortcutDraftMatchCount = React.useMemo(() => {
+    if (!showShortcutModal) return 0;
+    return dateScopedCustomers.filter((c) => {
+      const meta = customerMetaMap.get(c.id);
+      if (!meta) return false;
+      return matchesAdvancedCustomerFilters(c, meta, shortcutDraftFilters);
+    }).length;
+  }, [showShortcutModal, dateScopedCustomers, customerMetaMap, shortcutDraftFilters]);
 
-        // 8. Advanced Filter: Budget Range
-        if (advBudgetRange !== 'all') {
-          const b = Number(c.budget) || 0;
-          if (advBudgetRange === 'not_set' && c.budget !== undefined && c.budget !== null && b > 0) return false;
-          if (advBudgetRange === 'under_50k' && (b <= 0 || b >= 50000)) return false;
-          if (advBudgetRange === '50k_150k' && (b < 50000 || b > 150000)) return false;
-          if (advBudgetRange === '150k_300k' && (b <= 150000 || b > 300000)) return false;
-          if (advBudgetRange === 'above_300k' && b <= 300000) return false;
-        }
-
-        // 9. Advanced Filter: Registration Date
-        if (advRegDatePreset !== 'all') {
-          if (!isDateInBounds(getCustomerCreatedAt(c), regBounds.startMs, regBounds.endMs)) return false;
-        }
-
-        // 10. Advanced Filter: Product Requirement
-        if (reqFilterLower) {
-          if (!(c.productRequirement || '').toLowerCase().includes(reqFilterLower)) return false;
-        }
-
-        // 11. Advanced Filter: Order Count
-        if (advOrderCount === '0' && meta.orderCount !== 0) return false;
-        if (advOrderCount === '1' && meta.orderCount !== 1) return false;
-        if (advOrderCount === '2_plus' && meta.orderCount < 2) return false;
-        if (advOrderCount === '3_plus' && meta.orderCount < 3) return false;
-
-        // 12. Advanced Filter: Preferred Contact Method
-        if (advContactMethod !== 'all') {
-          const pref = (c.preferredContactMethod || 'WhatsApp').toLowerCase();
-          if (pref !== advContactMethod.toLowerCase()) return false;
-        }
-
-        // 13. Advanced Filter: Follow-up Status
-        if (advFollowUpStatus === 'pending' && !meta.hasPendingFollowUp) return false;
-        if (advFollowUpStatus === 'overdue_today' && !meta.hasOverdueOrTodayFollowUp) return false;
-        if (advFollowUpStatus === 'completed' && (meta.hasPendingFollowUp || !meta.hasCompletedFollowUp)) return false;
-        if (advFollowUpStatus === 'none' && meta.followUpCount > 0) return false;
-
-        return true;
-      })
-      .sort((a, b) => {
-        const metaA = customerMetaMap.get(a.id);
-        const metaB = customerMetaMap.get(b.id);
-        switch (custSortBy) {
-          case 'recent_activity': {
-            const diff = (metaB?.lastActivityMs || 0) - (metaA?.lastActivityMs || 0);
-            if (diff !== 0) return diff;
-            return compareCRMCustomersDesc(a, b);
-          }
-          case 'newest_registered': {
-            const bMs = parseDateTimestampMs(getCustomerCreatedAt(b)) || 0;
-            const aMs = parseDateTimestampMs(getCustomerCreatedAt(a)) || 0;
-            const diff = bMs - aMs;
-            if (diff !== 0) return diff;
-            return compareCRMCustomersDesc(a, b);
-          }
-          case 'name_asc':
-            return (a.name || '').localeCompare(b.name || '');
-          case 'budget_desc':
-            return (Number(b.budget) || 0) - (Number(a.budget) || 0);
-          case 'orders_desc':
-            return (metaB?.orderCount || 0) - (metaA?.orderCount || 0);
-          case 'revenue_desc':
-            return (metaB?.totalRevenue || 0) - (metaA?.totalRevenue || 0);
-          case 'id_desc':
-          default:
-            return compareCRMCustomersDesc(a, b);
-        }
-      });
-  }, [
-    dateScopedCustomers,
-    customerMetaMap,
-    custSearch,
-    custFilter,
-    advStatus,
-    advCustomerType,
-    advPaymentStatus,
-    advSource,
-    advCity,
-    advBudgetRange,
-    advRegDatePreset,
-    advRegStartDate,
-    advRegEndDate,
-    advProductReq,
-    advOrderCount,
-    advContactMethod,
-    advFollowUpStatus,
-    custSortBy,
-  ]);
-
-  // Reset pagination to page 1 when date range, search, filters, or sort changes
+  // Reset pagination to page 1 when date range, search, filters, stage, or sort changes
   React.useEffect(() => {
     setCustPage(1);
   }, [
@@ -2290,19 +2348,8 @@ export default function CRMTab({
     custCustomEndDate,
     custSearch,
     custFilter,
-    advStatus,
-    advCustomerType,
-    advPaymentStatus,
-    advSource,
-    advCity,
-    advBudgetRange,
-    advRegDatePreset,
-    advRegStartDate,
-    advRegEndDate,
-    advProductReq,
-    advOrderCount,
-    advContactMethod,
-    advFollowUpStatus,
+    selectedLeadStage,
+    advFilters,
     custSortBy,
     custPageSize,
   ]);
@@ -3256,45 +3303,113 @@ export default function CRMTab({
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Current Lead Stage Distribution */}
             <div className="bg-white border border-stone-200/80 p-5 rounded-2xl shadow-xs flex flex-col justify-between">
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-xs font-black uppercase text-stone-700 tracking-wider font-display">Current Lead Stage Distribution</span>
-                <Activity className="text-stone-400" size={16} />
+              <div className="flex justify-between items-center gap-2 mb-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-black uppercase text-stone-700 tracking-wider font-display truncate">
+                    Current Lead Stage Distribution
+                  </span>
+                  {selectedLeadStage && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedLeadStage(null)}
+                      title="Clear selected stage filter"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#f4ece6] text-[#4a2c1b] text-[10px] font-bold hover:bg-[#eadcd2] transition cursor-pointer shrink-0"
+                    >
+                      <span>{selectedLeadStage}</span>
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+                <Activity className="text-stone-400 shrink-0" size={16} />
               </div>
 
               <div className="min-h-[220px] flex items-center justify-between gap-2">
-                {totalLeadsCount > 0 ? (
+                {leadStageDistribution.totalLeads > 0 ? (
                   <>
                     <div className="w-5/12 h-48">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={currentLeadStageData.filter(d => d.value > 0)}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={46}
-                            outerRadius={68}
-                            paddingAngle={3}
-                            dataKey="value"
-                          >
-                            {currentLeadStageData.filter(d => d.value > 0).map((entry, index) => (
-                              <Cell key={`cell-${index}`} fill={entry.color} />
-                            ))}
-                          </Pie>
-                          <Tooltip formatter={(val: number) => [`${val} lead(s)`, 'Count']} />
-                        </PieChart>
-                      </ResponsiveContainer>
+                      {nonZeroLeadStageData.length > 0 ? (
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                            <Pie
+                              data={nonZeroLeadStageData}
+                              cx="50%"
+                              cy="50%"
+                              innerRadius={46}
+                              outerRadius={68}
+                              paddingAngle={3}
+                              dataKey="value"
+                              className="cursor-pointer outline-none"
+                              onClick={(_entry, index) => {
+                                const clicked = nonZeroLeadStageData[index];
+                                if (clicked) {
+                                  handleSelectStageFromDashboard(clicked.key);
+                                }
+                              }}
+                            >
+                              {nonZeroLeadStageData.map((entry) => {
+                                const isSelected = selectedLeadStage === entry.key;
+                                return (
+                                  <Cell
+                                    key={`cell-${entry.key}`}
+                                    fill={entry.color}
+                                    stroke={isSelected ? '#4a2c1b' : '#ffffff'}
+                                    strokeWidth={isSelected ? 3 : 1}
+                                    style={{ cursor: 'pointer', outline: 'none' }}
+                                  />
+                                );
+                              })}
+                            </Pie>
+                            <Tooltip
+                              formatter={(val: number, name: string) => [
+                                `${val} lead(s) — click to filter`,
+                                name,
+                              ]}
+                            />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      ) : (
+                        <div className="h-full flex items-center justify-center text-center px-3 text-[11px] text-stone-400 font-medium">
+                          No leads in these 6 stages ({leadStageDistribution.excludedTotal} in excluded stages)
+                        </div>
+                      )}
                     </div>
 
-                    <div className="w-7/12 space-y-1.5 pr-1 max-h-52 overflow-y-auto">
-                      {currentLeadStageData.map((item) => (
-                        <div key={item.name} className="flex items-center justify-between text-xs py-0.5">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="w-3 h-3 rounded-md shrink-0" style={{ backgroundColor: item.color }} />
-                            <span className="text-stone-700 font-semibold truncate">{item.name}</span>
-                          </div>
-                          <span className="text-stone-900 font-mono font-black text-xs ml-2">{item.value}</span>
-                        </div>
-                      ))}
+                    <div className="w-7/12 space-y-1 pr-1 max-h-52 overflow-y-auto">
+                      {currentLeadStageData.map((item) => {
+                        const isSelected = selectedLeadStage === item.key;
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => handleSelectStageFromDashboard(item.key)}
+                            aria-pressed={isSelected}
+                            className={`w-full flex items-center justify-between text-xs px-2 py-1 rounded-lg transition cursor-pointer border ${
+                              isSelected
+                                ? 'bg-[#fdfbf8] border-[#4a2c1b] ring-1 ring-[#4a2c1b]/20'
+                                : 'border-transparent hover:bg-stone-50 hover:border-stone-200/80'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-3 h-3 rounded-md shrink-0"
+                                style={{ backgroundColor: item.color }}
+                              />
+                              <span
+                                className={`truncate ${
+                                  isSelected
+                                    ? 'text-[#4a2c1b] font-bold'
+                                    : 'text-stone-700 font-semibold'
+                                }`}
+                              >
+                                {item.name}
+                              </span>
+                            </div>
+                            <span className="text-stone-900 font-mono font-black text-xs ml-2 tabular-nums">
+                              {item.value}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </>
                 ) : (
@@ -3304,8 +3419,14 @@ export default function CRMTab({
                 )}
               </div>
 
-              <div className="border-t border-stone-200/80 pt-3 mt-2 flex justify-between items-center text-xs font-bold text-stone-500 font-mono">
-                <span>Total leads: {totalLeadsCount}</span>
+              <div className="border-t border-stone-200/80 pt-3 mt-2 flex flex-wrap justify-between items-center gap-2 text-[11px] font-bold text-stone-500 font-mono">
+                <span>
+                  Shown (6 stages): {leadStageDistribution.visibleTotal}
+                  {leadStageDistribution.excludedTotal > 0
+                    ? ` · Excluded (Contacted/Qualified): ${leadStageDistribution.excludedTotal}`
+                    : ''}
+                </span>
+                <span>Total leads: {leadStageDistribution.totalLeads}</span>
               </div>
             </div>
 
@@ -3701,61 +3822,132 @@ export default function CRMTab({
                   </button>
                 </div>
 
-                {/* 2. Customer Segmentation Tabs Row */}
-                <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-                  {([
-                    {
-                      id: 'all',
-                      label: 'All Customers',
-                      count: directoryMetrics.totalCustomers,
-                      badgeClass: 'bg-white/15 text-white',
-                      inactiveBadgeClass: 'bg-stone-100 text-stone-600',
-                    },
-                    {
-                      id: 'active_leads',
-                      label: 'Active Leads',
-                      count: directoryMetrics.activeLeads,
-                      badgeClass: 'bg-white/20 text-white',
-                      inactiveBadgeClass: 'bg-stone-100 text-stone-600',
-                    },
-                    {
-                      id: 'closed_won',
-                      label: 'Closed Won',
-                      count: directoryMetrics.closedWonCustomers,
-                      badgeClass: 'bg-emerald-500 text-white',
-                      inactiveBadgeClass: 'bg-emerald-50 text-emerald-700 border border-emerald-200/70',
-                    },
-                    {
-                      id: 'closed_lost',
-                      label: 'Closed Lost',
-                      count: directoryMetrics.closedLostCustomers,
-                      badgeClass: 'bg-rose-500 text-white',
-                      inactiveBadgeClass: 'bg-rose-50 text-rose-700 border border-rose-200/70',
-                    },
-                  ] as const).map((seg) => {
-                    const isActiveSeg = custFilter === seg.id;
-                    return (
-                      <button
-                        key={seg.id}
-                        type="button"
-                        onClick={() => setCustFilter(seg.id)}
-                        className={`whitespace-nowrap shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition cursor-pointer border ${
-                          isActiveSeg
-                            ? 'bg-[#4a2c1b] border-[#4a2c1b] text-white shadow-xs'
-                            : 'bg-white border-stone-200/90 text-stone-700 hover:border-stone-300 hover:bg-stone-50'
-                        }`}
-                      >
-                        <span>{seg.label}</span>
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold tabular-nums ${
-                            isActiveSeg ? seg.badgeClass : seg.inactiveBadgeClass
+                {/* 2. Lead Stage Filter Buttons + Add Shortcut */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                    {VISIBLE_LEAD_STAGE_DEFS.map((stage) => {
+                      const isActiveStage = selectedLeadStage === stage.key;
+                      const stageCount = customerStageDistribution.counts[stage.key] || 0;
+                      return (
+                        <button
+                          key={stage.key}
+                          type="button"
+                          aria-pressed={isActiveStage}
+                          onClick={() =>
+                            setSelectedLeadStage((prev) => (prev === stage.key ? null : stage.key))
+                          }
+                          className={`whitespace-nowrap shrink-0 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition cursor-pointer border ${
+                            isActiveStage
+                              ? 'bg-[#4a2c1b] border-[#4a2c1b] text-white shadow-xs'
+                              : 'bg-white border-stone-200/90 text-stone-700 hover:border-stone-300 hover:bg-stone-50'
                           }`}
                         >
-                          {seg.count}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isActiveStage ? 'bg-white' : stage.dotClass
+                            }`}
+                          />
+                          <span>{stage.label}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold tabular-nums ${
+                              isActiveStage ? stage.badgeClass : stage.inactiveBadgeClass
+                            }`}
+                          >
+                            {stageCount}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      onClick={openCreateShortcutModal}
+                      className="whitespace-nowrap shrink-0 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border border-dashed border-[#4a2c1b]/50 bg-[#faf8f5] text-[#4a2c1b] hover:bg-[#f4ece6] hover:border-[#4a2c1b] transition cursor-pointer"
+                    >
+                      <Plus size={14} />
+                      <span>Add Shortcut</span>
+                    </button>
+                  </div>
+
+                  {/* Saved Custom Filter Shortcuts Strip */}
+                  {filterShortcuts.length > 0 && (
+                    <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar flex-wrap">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400 flex items-center gap-1 shrink-0">
+                        <Bookmark size={11} />
+                        Shortcuts:
+                      </span>
+                      {filterShortcuts.map((shortcut) => {
+                        const isShortcutActive = activeShortcutId === shortcut.id;
+                        const criteriaCount = countActiveAdvancedFilters(shortcut.filters);
+                        return (
+                          <div
+                            key={shortcut.id}
+                            className={`inline-flex items-center rounded-xl border text-xs transition shrink-0 ${
+                              isShortcutActive
+                                ? 'bg-[#4a2c1b] border-[#4a2c1b] text-white shadow-xs'
+                                : 'bg-white border-stone-200/90 text-stone-700 hover:border-stone-300'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={isShortcutActive}
+                              onClick={() => handleApplyShortcut(shortcut)}
+                              className="px-2.5 py-1.5 font-bold flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Bookmark
+                                size={12}
+                                className={isShortcutActive ? 'text-amber-300' : 'text-[#EA7300]'}
+                              />
+                              <span className="max-w-[160px] truncate">{shortcut.name}</span>
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[10px] font-bold tabular-nums ${
+                                  isShortcutActive
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-stone-100 text-stone-500'
+                                }`}
+                              >
+                                {criteriaCount}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditShortcutModal(shortcut)}
+                              title={`Edit shortcut "${shortcut.name}"`}
+                              className={`p-1.5 border-l cursor-pointer transition ${
+                                isShortcutActive
+                                  ? 'border-white/20 text-white/80 hover:text-white'
+                                  : 'border-stone-100 text-stone-400 hover:text-stone-700'
+                              }`}
+                            >
+                              <Edit size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteShortcut(shortcut.id)}
+                              title={`Delete shortcut "${shortcut.name}"`}
+                              className={`p-1.5 border-l cursor-pointer transition rounded-r-xl ${
+                                isShortcutActive
+                                  ? 'border-white/20 text-white/80 hover:text-rose-200'
+                                  : 'border-stone-100 text-stone-400 hover:text-rose-600'
+                              }`}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {activeShortcutId && (
+                        <button
+                          type="button"
+                          onClick={handleResetShortcut}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-stone-600 bg-stone-100 hover:bg-stone-200 transition cursor-pointer shrink-0"
+                        >
+                          <RotateCcw size={11} />
+                          <span>Reset Shortcut</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* 3. Search & Controls Toolbar */}
@@ -3859,78 +4051,97 @@ export default function CRMTab({
                     </div>
                   </div>
 
-                  {/* Active Filters Summary Bar (only shown when filters active) */}
-                  {(activeAdvancedFilterCount > 0 || custFilter !== 'all' || custSearch.trim() !== '') && (
+                  {/* Active Filters Summary Bar (individually removable pills + Clear All) */}
+                  {(selectedLeadStage !== null ||
+                    activeShortcutObj !== null ||
+                    activeAdvancedFilterCount > 0 ||
+                    custFilter !== 'all' ||
+                    custSearch.trim() !== '') && (
                     <div className="flex items-center justify-between gap-2 pt-2 border-t border-stone-100 text-[11px] flex-wrap">
                       <div className="flex items-center gap-1.5 flex-wrap text-stone-600">
-                        <span className="font-bold text-stone-500 uppercase text-[10px]">Active Filters:</span>
+                        <span className="font-bold text-stone-500 uppercase text-[10px]">
+                          Active Filters:
+                        </span>
+                        {selectedLeadStage && (
+                          <span className="inline-flex items-center gap-1 bg-[#4a2c1b] text-white px-2 py-0.5 rounded-md font-semibold">
+                            <span>Stage: {selectedLeadStage}</span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedLeadStage(null)}
+                              aria-label="Remove stage filter"
+                              className="hover:text-amber-200 cursor-pointer"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        )}
+                        {activeShortcutObj && (
+                          <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-900 border border-amber-200 px-2 py-0.5 rounded-md font-semibold">
+                            <Bookmark size={10} />
+                            <span>Shortcut: {activeShortcutObj.name}</span>
+                            <button
+                              type="button"
+                              onClick={handleResetShortcut}
+                              aria-label="Remove shortcut filter"
+                              className="hover:text-rose-700 cursor-pointer"
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        )}
                         {custFilter !== 'all' && (
-                          <span className="bg-[#f4ece6] text-[#4a2c1b] px-2 py-0.5 rounded-md font-semibold">
-                            Filter: {CUSTOMER_DIRECTORY_FILTER_LABELS[custFilter]}
+                          <span className="inline-flex items-center gap-1 bg-[#f4ece6] text-[#4a2c1b] px-2 py-0.5 rounded-md font-semibold">
+                            <span>Card: {CUSTOMER_DIRECTORY_FILTER_LABELS[custFilter]}</span>
+                            <button
+                              type="button"
+                              onClick={() => setCustFilter('all')}
+                              aria-label="Remove stat card filter"
+                              className="hover:text-rose-700 cursor-pointer"
+                            >
+                              <X size={11} />
+                            </button>
                           </span>
                         )}
-                        {advStatus !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Status: {advStatus}
+                        {custSearch.trim() !== '' && (
+                          <span className="inline-flex items-center gap-1 bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
+                            <span>Search: "{custSearch.trim()}"</span>
+                            <button
+                              type="button"
+                              onClick={() => setCustSearch('')}
+                              aria-label="Remove search filter"
+                              className="hover:text-rose-700 cursor-pointer"
+                            >
+                              <X size={11} />
+                            </button>
                           </span>
                         )}
-                        {advCustomerType !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Type: {advCustomerType.replace('_', ' ')}
+                        {activeAdvancedChips.map((chip) => (
+                          <span
+                            key={chip.field}
+                            className="inline-flex items-center gap-1 bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold"
+                          >
+                            <span>{chip.label}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateAdvFilters((prev) =>
+                                  clearSingleAdvancedFilter(prev, chip.field)
+                                )
+                              }
+                              aria-label={`Remove ${chip.label}`}
+                              className="hover:text-rose-700 cursor-pointer"
+                            >
+                              <X size={11} />
+                            </button>
                           </span>
-                        )}
-                        {advPaymentStatus !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Payment: {advPaymentStatus.replace('_', ' ')}
-                          </span>
-                        )}
-                        {advSource !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Source: {advSource}
-                          </span>
-                        )}
-                        {advCity !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            City: {advCity}
-                          </span>
-                        )}
-                        {advBudgetRange !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Budget: {advBudgetRange.replace('_', ' ')}
-                          </span>
-                        )}
-                        {advRegDatePreset !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Reg Date: {advRegDatePreset}
-                          </span>
-                        )}
-                        {advProductReq.trim() && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Req: "{advProductReq}"
-                          </span>
-                        )}
-                        {advOrderCount !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Orders: {advOrderCount.replace('_', '+')}
-                          </span>
-                        )}
-                        {advContactMethod !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Reach: {advContactMethod}
-                          </span>
-                        )}
-                        {advFollowUpStatus !== 'all' && (
-                          <span className="bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md font-semibold">
-                            Follow-up: {advFollowUpStatus.replace('_', ' ')}
-                          </span>
-                        )}
+                        ))}
                       </div>
                       <button
                         type="button"
                         onClick={clearAllDirectoryFilters}
                         className="text-[#e05e00] hover:underline font-bold cursor-pointer shrink-0"
                       >
-                        Reset All Filters
+                        Clear All
                       </button>
                     </div>
                   )}
@@ -4272,7 +4483,11 @@ export default function CRMTab({
                           Show All Time
                         </button>
                       )}
-                      {(activeAdvancedFilterCount > 0 || custFilter !== 'all' || custSearch.trim() !== '') && (
+                      {(selectedLeadStage !== null ||
+                        activeShortcutId !== null ||
+                        activeAdvancedFilterCount > 0 ||
+                        custFilter !== 'all' ||
+                        custSearch.trim() !== '') && (
                         <button
                           type="button"
                           onClick={clearAllDirectoryFilters}
@@ -4329,19 +4544,13 @@ export default function CRMTab({
                         <div className="space-y-1.5">
                           <label className="font-bold text-stone-700 block">1. Journey Status</label>
                           <select
-                            value={advStatus}
-                            onChange={(e) => setAdvStatus(e.target.value)}
+                            value={advFilters.journeyStatus}
+                            onChange={(e) => updateAdvField('journeyStatus', e.target.value)}
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           >
-                            <option value="all">All Journey Statuses</option>
-                            <option value="New Inquiry">New Inquiry</option>
-                            <option value="Quotation Pending">Quotation Pending</option>
-                            <option value="Quotation Sent">Quotation Sent</option>
-                            <option value="Follow-up">Follow-up</option>
-                            <option value="Order Confirmed">Order Confirmed</option>
-                            <option value="In Production">In Production</option>
-                            <option value="Delivered">Delivered</option>
-                            <option value="Disqualified">Disqualified / Lost</option>
+                            {JOURNEY_STATUS_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                           </select>
                         </div>
 
@@ -4349,15 +4558,13 @@ export default function CRMTab({
                         <div className="space-y-1.5">
                           <label className="font-bold text-stone-700 block">2. Customer Type & VIP Classification</label>
                           <select
-                            value={advCustomerType}
-                            onChange={(e) => setAdvCustomerType(e.target.value)}
+                            value={advFilters.customerType}
+                            onChange={(e) => updateAdvField('customerType', e.target.value)}
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           >
-                            <option value="all">All Customer Types</option>
-                            <option value="vip">VIP Clients (2+ Orders or Revenue &gt; ₹2L)</option>
-                            <option value="repeat">Repeat Customers (&gt; 1 Order)</option>
-                            <option value="single_order">Single Order Clients (1 Order)</option>
-                            <option value="lead_only">Prospect / Lead Only (0 Orders)</option>
+                            {CUSTOMER_TYPE_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                           </select>
                         </div>
 
@@ -4365,14 +4572,13 @@ export default function CRMTab({
                         <div className="space-y-1.5">
                           <label className="font-bold text-stone-700 block">3. Payment Status</label>
                           <select
-                            value={advPaymentStatus}
-                            onChange={(e) => setAdvPaymentStatus(e.target.value)}
+                            value={advFilters.paymentStatus}
+                            onChange={(e) => updateAdvField('paymentStatus', e.target.value)}
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           >
-                            <option value="all">All Payment Statuses</option>
-                            <option value="pending_payment">Pending Payment (Balance Due &gt; ₹0)</option>
-                            <option value="fully_paid">Fully Paid</option>
-                            <option value="no_payments">No Payments Recorded</option>
+                            {PAYMENT_STATUS_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                           </select>
                         </div>
 
@@ -4381,8 +4587,8 @@ export default function CRMTab({
                           <div className="space-y-1.5">
                             <label className="font-bold text-stone-700 block">4. Source</label>
                             <select
-                              value={advSource}
-                              onChange={(e) => setAdvSource(e.target.value)}
+                              value={advFilters.source}
+                              onChange={(e) => updateAdvField('source', e.target.value)}
                               className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                             >
                               <option value="all">All Sources</option>
@@ -4395,8 +4601,8 @@ export default function CRMTab({
                           <div className="space-y-1.5">
                             <label className="font-bold text-stone-700 block">5. City</label>
                             <select
-                              value={advCity}
-                              onChange={(e) => setAdvCity(e.target.value)}
+                              value={advFilters.city}
+                              onChange={(e) => updateAdvField('city', e.target.value)}
                               className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                             >
                               <option value="all">All Cities</option>
@@ -4411,16 +4617,13 @@ export default function CRMTab({
                         <div className="space-y-1.5">
                           <label className="font-bold text-stone-700 block">6. Budget Range</label>
                           <select
-                            value={advBudgetRange}
-                            onChange={(e) => setAdvBudgetRange(e.target.value)}
+                            value={advFilters.budgetRange}
+                            onChange={(e) => updateAdvField('budgetRange', e.target.value)}
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           >
-                            <option value="all">Any Budget</option>
-                            <option value="under_50k">Under ₹50,000</option>
-                            <option value="50k_150k">₹50,000 – ₹1,50,000</option>
-                            <option value="150k_300k">₹1,50,001 – ₹3,00,000</option>
-                            <option value="above_300k">Above ₹3,00,000</option>
-                            <option value="not_set">Budget Not Specified</option>
+                            {BUDGET_RANGE_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                           </select>
                         </div>
 
@@ -4428,29 +4631,26 @@ export default function CRMTab({
                         <div className="space-y-1.5">
                           <label className="font-bold text-stone-700 block">7. Registration Date</label>
                           <select
-                            value={advRegDatePreset}
-                            onChange={(e) => setAdvRegDatePreset(e.target.value)}
+                            value={advFilters.regDatePreset}
+                            onChange={(e) => updateAdvField('regDatePreset', e.target.value)}
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           >
-                            <option value="all">All Time</option>
-                            <option value="today">Today</option>
-                            <option value="7days">Last 7 Days</option>
-                            <option value="30days">Last 30 Days</option>
-                            <option value="currentmonth">Current Month</option>
-                            <option value="custom">Custom Date Range</option>
+                            {REG_DATE_PRESET_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                           </select>
-                          {advRegDatePreset === 'custom' && (
+                          {advFilters.regDatePreset === 'custom' && (
                             <div className="grid grid-cols-2 gap-2 pt-1.5">
                               <input
                                 type="date"
-                                value={advRegStartDate}
-                                onChange={(e) => setAdvRegStartDate(e.target.value)}
+                                value={advFilters.regStartDate}
+                                onChange={(e) => updateAdvField('regStartDate', e.target.value)}
                                 className="bg-white border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs"
                               />
                               <input
                                 type="date"
-                                value={advRegEndDate}
-                                onChange={(e) => setAdvRegEndDate(e.target.value)}
+                                value={advFilters.regEndDate}
+                                onChange={(e) => updateAdvField('regEndDate', e.target.value)}
                                 className="bg-white border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs"
                               />
                             </div>
@@ -4462,8 +4662,8 @@ export default function CRMTab({
                           <label className="font-bold text-stone-700 block">8. Product Requirement</label>
                           <input
                             type="text"
-                            value={advProductReq}
-                            onChange={(e) => setAdvProductReq(e.target.value)}
+                            value={advFilters.productReq}
+                            onChange={(e) => updateAdvField('productReq', e.target.value)}
                             placeholder="Filter by product (e.g. Sofa, Mandir, Bed, Wardrobe)..."
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-medium text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           />
@@ -4474,29 +4674,26 @@ export default function CRMTab({
                           <div className="space-y-1.5">
                             <label className="font-bold text-stone-700 block">9. Order Count</label>
                             <select
-                              value={advOrderCount}
-                              onChange={(e) => setAdvOrderCount(e.target.value)}
+                              value={advFilters.orderCount}
+                              onChange={(e) => updateAdvField('orderCount', e.target.value)}
                               className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                             >
-                              <option value="all">Any Count</option>
-                              <option value="0">0 Orders</option>
-                              <option value="1">1 Order</option>
-                              <option value="2_plus">2+ Orders</option>
-                              <option value="3_plus">3+ Orders</option>
+                              {ORDER_COUNT_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
                             </select>
                           </div>
 
                           <div className="space-y-1.5">
                             <label className="font-bold text-stone-700 block">10. Preferred Reach</label>
                             <select
-                              value={advContactMethod}
-                              onChange={(e) => setAdvContactMethod(e.target.value)}
+                              value={advFilters.contactMethod}
+                              onChange={(e) => updateAdvField('contactMethod', e.target.value)}
                               className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                             >
-                              <option value="all">All Methods</option>
-                              <option value="WhatsApp">WhatsApp</option>
-                              <option value="Phone">Phone</option>
-                              <option value="Email">Email</option>
+                              {CONTACT_METHOD_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
                             </select>
                           </div>
                         </div>
@@ -4505,15 +4702,13 @@ export default function CRMTab({
                         <div className="space-y-1.5">
                           <label className="font-bold text-stone-700 block">11. Follow-up Status</label>
                           <select
-                            value={advFollowUpStatus}
-                            onChange={(e) => setAdvFollowUpStatus(e.target.value)}
+                            value={advFilters.followUpStatus}
+                            onChange={(e) => updateAdvField('followUpStatus', e.target.value)}
                             className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
                           >
-                            <option value="all">All Follow-up Statuses</option>
-                            <option value="pending">Has Pending Follow-up</option>
-                            <option value="overdue_today">Due Today / Overdue</option>
-                            <option value="completed">Completed Only</option>
-                            <option value="none">No Follow-ups Logged</option>
+                            {FOLLOWUP_STATUS_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
                           </select>
                         </div>
                       </div>
@@ -4535,6 +4730,277 @@ export default function CRMTab({
                         </button>
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {/* Create / Edit Custom Filter Shortcut Modal */}
+                {showShortcutModal && (
+                  <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 backdrop-blur-[1px] p-4">
+                    <form
+                      onSubmit={handleSaveShortcut}
+                      className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-stone-200 flex flex-col max-h-[90vh] overflow-hidden"
+                    >
+                      <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between bg-[#faf8f5]">
+                        <div className="flex items-center gap-2.5">
+                          <span className="w-8 h-8 rounded-xl bg-[#4a2c1b] text-white flex items-center justify-center">
+                            <Bookmark size={15} />
+                          </span>
+                          <div>
+                            <h3 className="text-sm font-black text-stone-900">
+                              {editingShortcutId ? 'Edit Filter Shortcut' : 'Create Filter Shortcut'}
+                            </h3>
+                            <p className="text-[11px] text-stone-500">
+                              Matches {shortcutDraftMatchCount} of {dateScopedCustomers.length} customer{dateScopedCustomers.length === 1 ? '' : 's'} in current date view
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowShortcutModal(false)}
+                          className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-100 cursor-pointer"
+                        >
+                          <X size={18} />
+                        </button>
+                      </div>
+
+                      <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="font-bold text-stone-700">Shortcut Name *</label>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShortcutDraftFilters({ ...DEFAULT_CUSTOMER_ADVANCED_FILTERS });
+                                setShortcutFormError('');
+                              }}
+                              className="text-[11px] font-bold text-[#e05e00] hover:underline cursor-pointer"
+                            >
+                              Reset Conditions
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            value={shortcutNameInput}
+                            onChange={(e) => {
+                              setShortcutNameInput(e.target.value);
+                              if (shortcutFormError) setShortcutFormError('');
+                            }}
+                            placeholder="e.g. High-Budget Pending Follow-ups"
+                            maxLength={48}
+                            className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                          />
+                        </div>
+
+                        {shortcutFormError && (
+                          <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl px-3 py-2 font-semibold">
+                            {shortcutFormError}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">1. Journey Status</label>
+                            <select
+                              value={shortcutDraftFilters.journeyStatus}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, journeyStatus: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {JOURNEY_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">2. Customer Type & VIP</label>
+                            <select
+                              value={shortcutDraftFilters.customerType}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, customerType: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {CUSTOMER_TYPE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">3. Payment Status</label>
+                            <select
+                              value={shortcutDraftFilters.paymentStatus}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, paymentStatus: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {PAYMENT_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">4. Source</label>
+                            <select
+                              value={shortcutDraftFilters.source}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, source: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              <option value="all">All Sources</option>
+                              {availableSources.map((src) => (
+                                <option key={src} value={src}>{src}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">5. City</label>
+                            <select
+                              value={shortcutDraftFilters.city}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, city: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              <option value="all">All Cities</option>
+                              {availableCities.map((city) => (
+                                <option key={city} value={city}>{city}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">6. Budget Range</label>
+                            <select
+                              value={shortcutDraftFilters.budgetRange}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, budgetRange: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {BUDGET_RANGE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5 sm:col-span-2">
+                            <label className="font-bold text-stone-700 block">7. Registration Date</label>
+                            <select
+                              value={shortcutDraftFilters.regDatePreset}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, regDatePreset: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {REG_DATE_PRESET_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                            {shortcutDraftFilters.regDatePreset === 'custom' && (
+                              <div className="grid grid-cols-2 gap-2 pt-1.5">
+                                <input
+                                  type="date"
+                                  value={shortcutDraftFilters.regStartDate}
+                                  onChange={(e) =>
+                                    setShortcutDraftFilters((p) => ({ ...p, regStartDate: e.target.value }))
+                                  }
+                                  className="bg-white border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs"
+                                />
+                                <input
+                                  type="date"
+                                  value={shortcutDraftFilters.regEndDate}
+                                  onChange={(e) =>
+                                    setShortcutDraftFilters((p) => ({ ...p, regEndDate: e.target.value }))
+                                  }
+                                  className="bg-white border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs"
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5 sm:col-span-2">
+                            <label className="font-bold text-stone-700 block">8. Product Requirement</label>
+                            <input
+                              type="text"
+                              value={shortcutDraftFilters.productReq}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, productReq: e.target.value }))
+                              }
+                              placeholder="e.g. Sofa, Mandir, Bed, Wardrobe..."
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-medium text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">9. Order Count</label>
+                            <select
+                              value={shortcutDraftFilters.orderCount}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, orderCount: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {ORDER_COUNT_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-bold text-stone-700 block">10. Preferred Reach</label>
+                            <select
+                              value={shortcutDraftFilters.contactMethod}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, contactMethod: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {CONTACT_METHOD_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5 sm:col-span-2">
+                            <label className="font-bold text-stone-700 block">11. Follow-up Status</label>
+                            <select
+                              value={shortcutDraftFilters.followUpStatus}
+                              onChange={(e) =>
+                                setShortcutDraftFilters((p) => ({ ...p, followUpStatus: e.target.value }))
+                              }
+                              className="w-full bg-[#faf8f5] border border-stone-200 rounded-xl px-3 py-2 font-semibold text-stone-800 focus:outline-none focus:border-[#4a2c1b]"
+                            >
+                              {FOLLOWUP_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="px-5 py-4 border-t border-stone-200 bg-[#faf8f5] flex items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowShortcutModal(false)}
+                          className="px-4 py-2 rounded-xl border border-stone-300 bg-white text-stone-700 text-xs font-bold hover:bg-stone-50 cursor-pointer transition"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="flex-1 bg-[#4a2c1b] hover:bg-[#382114] text-white px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition shadow-xs"
+                        >
+                          {editingShortcutId ? 'Update & Apply Shortcut' : 'Save & Apply Shortcut'}
+                        </button>
+                      </div>
+                    </form>
                   </div>
                 )}
               </motion.div>
