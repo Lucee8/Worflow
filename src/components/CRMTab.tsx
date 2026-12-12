@@ -57,6 +57,7 @@ import {
   VISIBLE_LEAD_STAGE_DEFS,
   VisibleLeadStageKey,
 } from './crmLeadStageHelpers';
+import { shareInvoicePdfViaWhatsApp } from './invoicePdfShareHelpers';
 import { recordClientTelemetryActivity } from '../db/firebaseService';
 import { auth } from '../db/firebase';
 import {
@@ -330,6 +331,18 @@ export default function CRMTab({
   const [editingQuotation, setEditingQuotation] = React.useState<CRMQuotation | null>(null);
   const [showAddFollowupModal, setShowAddFollowupModal] = React.useState(false);
   const [viewingEstimateQuote, setViewingEstimateQuote] = React.useState<CRMQuotation | null>(null);
+  const [isSharingWhatsApp, setIsSharingWhatsApp] = React.useState(false);
+  const isSharingWhatsAppRef = React.useRef(false);
+  const [shareFeedback, setShareFeedback] = React.useState<{
+    type: 'info' | 'error';
+    text: string;
+    whatsappUrl?: string;
+  } | null>(null);
+  React.useEffect(() => {
+    setShareFeedback(null);
+    setIsSharingWhatsApp(false);
+    isSharingWhatsAppRef.current = false;
+  }, [viewingEstimateQuote?.id]);
   const [isUploadingItemIdx, setIsUploadingItemIdx] = React.useState<number | null>(null);
   const [previewImageModalUrl, setPreviewImageModalUrl] = React.useState<string | null>(null);
 
@@ -8177,11 +8190,41 @@ export default function CRMTab({
         const onlinePaymentUrl = `${appOrigin}/?pay=gpay&am=${balanceAmt.toFixed(2)}&ref=${encodeURIComponent(quoteDisplayId)}&pa=${encodeURIComponent(currentEffectiveUPIId)}&pn=${encodeURIComponent(currentEffectivePayee)}`;
         const qrCodeUrl = customQR || generatedQRDataUrl || upiQrImg || getUPIQRCodeUrl(upiPaymentString, 280);
 
-        const shareText = `Hello ${customer.name},\n\nPlease find the custom price ${docTitle} from *Bhisez Furniture*:\n\n*${docTitle} No:* ${quoteDisplayId}\n*Date:* ${formatToDDMMYYYY(activeQuote.created_at)}\n*Item:* ${firstItem?.furnitureItem || 'Bespoke Item'}\n*Specs:* ${firstItem?.dimensions || '-'}\n*Material:* ${firstItem?.material || '-'}\n*Quantity:* ${firstItem?.quantity || 1}\n*Grand Total:* ₹${activeQuote.totalAmount.toLocaleString('en-IN')}${receivedAmt > 0 ? `\n*Received Amount:* ₹${receivedAmt.toLocaleString('en-IN')}\n*Balance Amount:* ₹${balanceAmt.toLocaleString('en-IN')}` : ''}\n\nThank you for choosing Bhisez Furniture!`;
-        const phoneForWa = customer.phone ? customer.phone.replace(/\D/g, '') : '';
-        const whatsappUrl = phoneForWa
-          ? `https://api.whatsapp.com/send?phone=${phoneForWa}&text=${encodeURIComponent(shareText)}`
-          : `https://api.whatsapp.com/send?text=${encodeURIComponent(shareText)}`;
+        const handleShareViaWhatsApp = async () => {
+          if (isSharingWhatsAppRef.current) return;
+          isSharingWhatsAppRef.current = true;
+          setIsSharingWhatsApp(true);
+          setShareFeedback(null);
+
+          try {
+            const outcome = await shareInvoicePdfViaWhatsApp({
+              elementId: 'estimate-print-sheet',
+              docTitle,
+              invoiceRef: quoteDisplayId,
+              customerName: customer.name,
+              customerPhone: customer.phone,
+            });
+            if (outcome.status === 'fallback_downloaded') {
+              setShareFeedback({
+                type: 'info',
+                text: `PDF downloaded (${outcome.fileName}). Direct PDF attachment is not supported in this browser — please attach the downloaded file manually in WhatsApp.`,
+                whatsappUrl: outcome.whatsappUrl,
+              });
+            }
+          } catch (err) {
+            const message =
+              err instanceof Error && err.message
+                ? err.message
+                : 'Unable to generate or share the invoice PDF. Please try again.';
+            setShareFeedback({
+              type: 'error',
+              text: message,
+            });
+          } finally {
+            isSharingWhatsAppRef.current = false;
+            setIsSharingWhatsApp(false);
+          }
+        };
 
         const handlePrintEstimate = () => {
           const printContent = document.getElementById('estimate-print-sheet');
@@ -8220,64 +8263,114 @@ export default function CRMTab({
               className="bg-stone-100 rounded-3xl shadow-2xl p-4 sm:p-6 w-full max-w-4xl my-8 space-y-4 max-h-[95vh] overflow-y-auto"
             >
               {/* Control Panel (Not Printed) */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-stone-200">
-                <div>
-                  <h3 className="text-sm font-black text-stone-900 flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                    {docTitle} Document Engine ({isInvoice ? 'Invoice Active' : 'Estimate Active'})
-                  </h3>
-                  <p className="text-[11px] text-stone-500 mt-0.5 font-medium">Generate, share on WhatsApp, or download standard high-fidelity A4 {docTitle} PDFs.</p>
-                </div>
+              <div className="bg-white p-4 rounded-2xl border border-stone-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-black text-stone-900 flex items-center gap-2">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                      {docTitle} Document Engine ({isInvoice ? 'Invoice Active' : 'Estimate Active'})
+                    </h3>
+                    <p className="text-[11px] text-stone-500 mt-0.5 font-medium">Generate, share on WhatsApp, or download standard high-fidelity A4 {docTitle} PDFs.</p>
+                  </div>
 
-                <div className="flex items-center gap-2 self-end sm:self-auto flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => setShowUPISettingsModal(true)}
-                    className="bg-white hover:bg-stone-50 border border-stone-300 text-stone-700 px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
-                    title="Configure UPI QR code, payment VPA, or upload merchant standee"
-                  >
-                    <QrCode size={13} className="text-emerald-600" />
-                    UPI QR Settings
-                  </button>
-
-                  <a
-                    href={whatsappUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="bg-[#25D366] hover:bg-[#20ba59] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
-                  >
-                    <Share2 size={13} />
-                    Share via WhatsApp
-                  </a>
-
-                  {hasWriteAccess && activeQuote.status !== 'INVOICED' && activeQuote.status !== 'Invoiced' && activeQuote.status !== 'Approved' && (
+                  <div className="flex items-center gap-2 self-end sm:self-auto flex-wrap">
                     <button
-                      onClick={() => {
-                        handleGenerateInvoiceForQuotation(activeQuote);
-                      }}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
-                      title="Generate official Invoice and set status to INVOICED"
+                      type="button"
+                      onClick={() => setShowUPISettingsModal(true)}
+                      className="bg-white hover:bg-stone-50 border border-stone-300 text-stone-700 px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                      title="Configure UPI QR code, payment VPA, or upload merchant standee"
                     >
-                      <Receipt size={13} />
-                      Generate Invoice
+                      <QrCode size={13} className="text-emerald-600" />
+                      UPI QR Settings
                     </button>
-                  )}
 
-                  <button
-                    onClick={handlePrintEstimate}
-                    className="bg-[#593622] hover:bg-[#4d2f1e] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
-                  >
-                    <Printer size={13} />
-                    Print / Download PDF
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleShareViaWhatsApp}
+                      disabled={isSharingWhatsApp}
+                      className="bg-[#25D366] hover:bg-[#20ba59] disabled:opacity-65 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
+                    >
+                      {isSharingWhatsApp ? (
+                        <>
+                          <Loader2 size={13} className="animate-spin" />
+                          Generating PDF...
+                        </>
+                      ) : (
+                        <>
+                          <Share2 size={13} />
+                          Share via WhatsApp
+                        </>
+                      )}
+                    </button>
 
-                  <button
-                    onClick={() => setViewingEstimateQuote(null)}
-                    className="bg-stone-100 hover:bg-stone-200 text-stone-750 p-1.5 rounded-xl transition"
-                  >
-                    <X size={16} />
-                  </button>
+                    {hasWriteAccess && activeQuote.status !== 'INVOICED' && activeQuote.status !== 'Invoiced' && activeQuote.status !== 'Approved' && (
+                      <button
+                        onClick={() => {
+                          handleGenerateInvoiceForQuotation(activeQuote);
+                        }}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
+                        title="Generate official Invoice and set status to INVOICED"
+                      >
+                        <Receipt size={13} />
+                        Generate Invoice
+                      </button>
+                    )}
+
+                    <button
+                      onClick={handlePrintEstimate}
+                      className="bg-[#593622] hover:bg-[#4d2f1e] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
+                    >
+                      <Printer size={13} />
+                      Print / Download PDF
+                    </button>
+
+                    <button
+                      onClick={() => setViewingEstimateQuote(null)}
+                      className="bg-stone-100 hover:bg-stone-200 text-stone-750 p-1.5 rounded-xl transition"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
                 </div>
+
+                {shareFeedback && (
+                  <div
+                    role="status"
+                    className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border text-xs font-medium ${
+                      shareFeedback.type === 'error'
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      {shareFeedback.type === 'error' ? (
+                        <AlertTriangle size={14} className="text-rose-600 shrink-0" />
+                      ) : (
+                        <CheckCircle size={14} className="text-emerald-600 shrink-0" />
+                      )}
+                      <span>{shareFeedback.text}</span>
+                      {shareFeedback.whatsappUrl && (
+                        <a
+                          href={shareFeedback.whatsappUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-bold underline text-emerald-800 hover:text-emerald-950 shrink-0"
+                        >
+                          Open WhatsApp
+                          <ExternalLink size={11} />
+                        </a>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShareFeedback(null)}
+                      aria-label="Dismiss message"
+                      className="p-1 rounded hover:bg-black/5 cursor-pointer shrink-0"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
               </div>
 
 
