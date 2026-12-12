@@ -1,0 +1,20 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "presence": {
+      ".read": "auth != null && auth.provider != 'anonymous'",
+      "$uid": {
+        "sessions": {
+          "$sessionId": {
+            ".write": "auth != null && auth.provider != 'anonymous' && auth.uid == $uid",
+            ".validate": "newData.hasChildren(['sessionId', 'authUid', 'state', 'connectedAt', 'lastHeartbeat']) && newData.child('sessionId').isString() && newData.child('sessionId').val() == $sessionId && newData.child('sessionId').val().length <= 128 && newData.child('authUid').isString() && newData.child('authUid').val() == auth.uid && newData.child('state').isString() && newData.child('state').val() == 'online' && newData.child('connectedAt').isNumber() && newData.child('lastHeartbeat').isNumber() && (!newData.child('staffId').exists() || (newData.child('staffId').isString() && newData.child('staffId').val().length <= 128)) && (!newData.child('deviceLabel').exists() || (newData.child('deviceLabel').isString() && newData.child('deviceLabel').val().length <= 80))",
+            "$other": {
+              ".validate": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

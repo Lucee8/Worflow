@@ -73,7 +73,9 @@ import {
   saveVerifiedSessionHint,
 } from './db/authSessionHelpers';
 import { isAdminRole, isOperatorRole, isUserActiveStatus } from './components/cncHelpers';
-import { OfflineIndicator } from './components/OfflineIndicator';
+import { GlobalConnectionIndicator } from './components/GlobalConnectionIndicator';
+import { useConnectionMonitor } from './hooks/useConnectionMonitor';
+import { startLivePresenceForUser, stopActiveLivePresence } from './db/presenceService';
 
 // Startup shell & auth screen imports
 import LoginScreen from './components/LoginScreen';
@@ -112,7 +114,8 @@ const CarpenterReportsTab = React.lazy(() => import('./components/CarpenterRepor
 const WoodManagementTab = React.lazy(() => import('./components/WoodManagementTab'));
 const CarpenterProfileDashboard = React.lazy(() => import('./components/CarpenterProfileDashboard'));
 
-import { formatToDDMMYYYY, reconcileQuotationsAndCustomers, resolveQuotationCustomer, detectCategoryFromFurnitureItem } from './utils';
+import { reconcileQuotationsAndCustomers, resolveQuotationCustomer, detectCategoryFromFurnitureItem } from './utils';
+import { createCanonicalLastSeenTimestamp, parseLastSeenTimestamp } from './utils/lastSeen';
 
 // Utility icons
 import { HardHat, SlidersHorizontal, Settings as SettingsIcon, ShieldCheck, RefreshCw, Check, Loader2, ShieldAlert } from 'lucide-react';
@@ -174,6 +177,23 @@ export default function App() {
   const [isSyncingModule, setIsSyncingModule] = React.useState<boolean>(false);
   const [isCloudSyncOpen, setIsCloudSyncOpen] = React.useState<boolean>(false);
   const [isDeletingOrderId, setIsDeletingOrderId] = React.useState<string | null>(null);
+  const connectionSnapshot = useConnectionMonitor();
+
+  // Live Staff Presence in Firebase Realtime Database (authenticated sessions only; never updates Last Seen)
+  React.useEffect(() => {
+    if (authStatus !== 'authenticated' || !currentUser?.auth_uid) {
+      void stopActiveLivePresence();
+      return;
+    }
+
+    const cleanupPresence = startLivePresenceForUser(currentUser, (err) => {
+      console.warn('Staff live presence notice:', err);
+    });
+
+    return () => {
+      void cleanupPresence();
+    };
+  }, [authStatus, currentUser?.id, currentUser?.auth_uid]);
 
   // Stage 4: Independent Hardware Permissions subscription (always fail-closed default deny)
   const [hardwarePermissions, setHardwarePermissions] = React.useState<HardwarePermissionsMap>(() =>
@@ -314,7 +334,8 @@ export default function App() {
               existing.role === restoredUser.role &&
               existing.status === restoredUser.status &&
               existing.auth_uid === restoredUser.auth_uid &&
-              existing.name === restoredUser.name
+              existing.name === restoredUser.name &&
+              existing.last_seen === restoredUser.last_seen
             ) {
               return prev;
             }
@@ -617,14 +638,20 @@ export default function App() {
   const [simWidth] = React.useState<string>('100%');
 
   // Trigger login from screen
-  const handleLoginSuccess = (matched: User) => {
-    const timeString = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-    const dateString = formatToDDMMYYYY(new Date());
+  const handleLoginSuccess = (
+    matched: User,
+    options?: { lastSeenPersisted?: boolean }
+  ) => {
     const authUid = matched.auth_uid || auth.currentUser?.uid || '';
+    const hasFreshCanonicalTimestamp =
+      Boolean(options?.lastSeenPersisted) && Boolean(parseLastSeenTimestamp(matched.last_seen));
+    const canonicalLastSeen = hasFreshCanonicalTimestamp
+      ? String(matched.last_seen)
+      : createCanonicalLastSeenTimestamp();
     const updatedUser: User = {
       ...matched,
       ...(authUid ? { auth_uid: authUid } : {}),
-      last_seen: `Today, ${timeString} (${dateString})`,
+      last_seen: canonicalLastSeen,
     };
 
     if (authUid) {
@@ -638,11 +665,13 @@ export default function App() {
       : [...currentUsers, updatedUser];
     updateDbState({ ...latestDbRef.current, users: nextUsers });
 
-    updateUserLoginMetadataInFirebase(updatedUser.id, {
-      last_seen: updatedUser.last_seen,
-    }).catch((err) => {
-      console.warn("Failed to update last_seen in Firestore:", err);
-    });
+    if (!options?.lastSeenPersisted) {
+      updateUserLoginMetadataInFirebase(updatedUser.id, {
+        last_seen: canonicalLastSeen,
+      }).catch((err) => {
+        console.warn("Failed to update last_seen in Firestore:", err);
+      });
+    }
 
     setAuthNotice(null);
     setCurrentUser(updatedUser);
@@ -664,7 +693,12 @@ export default function App() {
     clearVerifiedSessionHint();
     syncManagerRef.current?.dispose();
     syncManagerRef.current = null;
-    signOut(auth).catch(() => {});
+    void Promise.race([
+      stopActiveLivePresence(),
+      new Promise<void>((resolve) => setTimeout(resolve, 350)),
+    ]).finally(() => {
+      signOut(auth).catch(() => {});
+    });
     setCurrentUser(null);
     setAuthNotice(null);
     setAuthStatus('unauthenticated');
@@ -1637,7 +1671,9 @@ export default function App() {
   if (authStatus === 'initializing') {
     return (
       <div className="min-h-screen bg-[#f7f5f0] flex flex-col">
-        <OfflineIndicator />
+        <div className="w-full flex justify-end px-4 sm:px-6 pt-3">
+          <GlobalConnectionIndicator snapshot={connectionSnapshot} />
+        </div>
         <div className="flex-1 flex flex-col items-center justify-center px-4">
           <div className="bg-white border border-stone-200 rounded-2xl shadow-lg px-8 py-7 flex flex-col items-center gap-3 text-center max-w-xs w-full">
             <Loader2 size={26} className="animate-spin text-[#593622]" />
@@ -1655,7 +1691,11 @@ export default function App() {
   if (authStatus === 'unauthenticated' || !currentUser) {
     return (
       <div className="min-h-screen bg-stone-100/50 relative flex flex-col">
-        <OfflineIndicator />
+        <div className="w-full flex justify-end px-4 sm:px-6 pt-3 absolute top-0 right-0 z-30 pointer-events-none">
+          <div className="pointer-events-auto">
+            <GlobalConnectionIndicator snapshot={connectionSnapshot} />
+          </div>
+        </div>
         {SHOW_DEBUG_HUD && (
           <React.Suspense fallback={null}>
             <SimulationHUD
@@ -1682,7 +1722,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-stone-100 flex flex-col relative transition-all duration-300">
-      <OfflineIndicator isSyncingModule={isSyncingModule} />
+      
       
       {isRestarting && (
         <div className="fixed inset-0 bg-stone-900/80 backdrop-blur-md z-[9999] flex items-center justify-center p-4">
@@ -1794,10 +1834,15 @@ export default function App() {
           notificationsCount={db.orders.filter(o => normalizeStage(o.current_status || (o as any).stage) === 'Pending').length}
           hardwarePermissions={hardwarePermissions}
           hardwareIsSuperAdmin={hardwareIsSuperAdmin}
+          connectionSnapshot={connectionSnapshot}
         />
 
         {/* Dynamic Inner Application Page Canvas */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto pb-6 sm:pb-8">
+        <div className="flex-1 flex flex-col min-w-0">
+          <header className="hidden lg:flex items-center justify-end px-8 h-12 border-b border-stone-200/80 bg-white/85 backdrop-blur-xs sticky top-0 z-30 shrink-0">
+            <GlobalConnectionIndicator snapshot={connectionSnapshot} />
+          </header>
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto pb-6 sm:pb-8">
           <React.Suspense fallback={<TabLoadingFallback />}>
 
           {/* TAB: DASHBOARD VIEW (Admin Only) */}
@@ -2284,6 +2329,7 @@ export default function App() {
           )}
 
         </main>
+        </div>
       </div>
     </div>
   );

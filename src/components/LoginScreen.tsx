@@ -45,10 +45,11 @@ import {
   createUserWithEmailAndPassword,
 } from 'firebase/auth';
 import { isAdminRole, isUserActiveStatus } from './cncHelpers';
+import { buildLoginSessionUser } from '../utils/lastSeen';
 
 interface LoginScreenProps {
   users: User[];
-  onLoginSuccess: (user: User) => void;
+  onLoginSuccess: (user: User, options?: { lastSeenPersisted?: boolean }) => void;
   initialNotice?: { message: string; isAccessDenied?: boolean } | null;
 }
 
@@ -157,19 +158,15 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
   ) => {
     const emailLower = matched.email.trim().toLowerCase();
     const isBootstrapAdmin = emailLower === 'admin@bhisesworkshop.com';
-    const updatedUser: User = {
-      ...matched,
-      email: emailLower,
-      auth_uid: firebaseUid,
-      google_linked: authMethod === 'google' ? true : matched.google_linked,
-      password_configured: authMethod === 'password' || authMethod === 'activation' ? true : matched.password_configured,
-      activation_status: 'ACTIVE',
-    };
+    const { updatedUser, metadataPayload } = buildLoginSessionUser(matched, firebaseUid, authMethod);
+
+    let lastSeenPersisted = false;
 
     try {
       // Bootstrap admin on a fresh DB may need their /users doc created before /userAuthMap
       if (isBootstrapAdmin) {
         await saveUserToFirebase(updatedUser);
+        lastSeenPersisted = true;
       }
       await syncUserAuthMapToFirebase(firebaseUid, updatedUser);
     } catch (mapErr: any) {
@@ -205,12 +202,8 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
 
     try {
       if (!isBootstrapAdmin) {
-        await updateUserLoginMetadataInFirebase(updatedUser.id, {
-          auth_uid: firebaseUid,
-          google_linked: updatedUser.google_linked,
-          password_configured: updatedUser.password_configured,
-          activation_status: 'ACTIVE',
-        });
+        await updateUserLoginMetadataInFirebase(updatedUser.id, metadataPayload);
+        lastSeenPersisted = true;
       }
       if (authMethod === 'password' || authMethod === 'activation') {
         if (isAdminRole(updatedUser.role)) {
@@ -245,7 +238,7 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
     );
 
     setTimeout(() => {
-      onLoginSuccess(updatedUser);
+      onLoginSuccess(updatedUser, { lastSeenPersisted });
     }, 120);
   };
 

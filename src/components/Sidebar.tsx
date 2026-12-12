@@ -35,6 +35,8 @@ import {
 } from 'lucide-react';
 import React from 'react';
 import { PWAInstallButton } from './PWAInstallButton';
+import { GlobalConnectionIndicator } from './GlobalConnectionIndicator';
+import type { ConnectionMonitorSnapshot } from '../db/connectionMonitor';
 
 interface SidebarProps {
   currentUser: User;
@@ -44,6 +46,7 @@ interface SidebarProps {
   notificationsCount?: number;
   hardwarePermissions?: HardwarePermissionsMap;
   hardwareIsSuperAdmin?: boolean;
+  connectionSnapshot?: ConnectionMonitorSnapshot;
 }
 
 export const ALL_NAV_ITEMS = [
@@ -103,6 +106,7 @@ export default function Sidebar({
   notificationsCount = 3,
   hardwarePermissions,
   hardwareIsSuperAdmin = false,
+  connectionSnapshot,
 }: SidebarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const [confirmLogout, setConfirmLogout] = React.useState(false);
@@ -133,7 +137,11 @@ export default function Sidebar({
       {/* Top Header Bar for Mobile viewports */}
       <header className="lg:hidden h-16 bg-[#120803] border-b border-stone-900/60 px-4 flex items-center justify-end sticky top-0 z-40">
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3">
+          {connectionSnapshot && (
+            <GlobalConnectionIndicator snapshot={connectionSnapshot} variant="dark" />
+          )}
+
           {/* Mobile Notification Badge */}
           <button className="relative p-1 text-stone-300 hover:text-white" onClick={() => alert("Notification center: 3 new staging updates require QA check.")}>
             <Bell size={18} />

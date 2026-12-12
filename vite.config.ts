@@ -68,7 +68,7 @@ export default defineConfig(() => {
               handler: 'NetworkOnly',
             },
             {
-              urlPattern: /^https:\/\/.*\.(firebaseio\.com|cloudfunctions\.net)\/.*/i,
+              urlPattern: /^https:\/\/.*\.(firebaseio\.com|firebasedatabase\.app|cloudfunctions\.net)\/.*/i,
               handler: 'NetworkOnly',
             },
             {
@@ -104,6 +104,7 @@ export default defineConfig(() => {
         '@firebase/app-types',
         '@firebase/auth',
         '@firebase/component',
+        '@firebase/database',
         '@firebase/firestore',
         '@firebase/storage',
         '@firebase/util',
@@ -113,6 +114,7 @@ export default defineConfig(() => {
       include: [
         'firebase/app',
         'firebase/auth',
+        'firebase/database',
         'firebase/firestore',
         'firebase/storage',
       ],

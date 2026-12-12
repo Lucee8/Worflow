@@ -18,10 +18,37 @@ import {
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import { getFunctions } from 'firebase/functions';
+import { getDatabase, type Database } from 'firebase/database';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Initialize Firebase (Singleton pattern to prevent re-initialization errors)
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+
+export function getConfiguredRealtimeDatabaseUrl(): string | null {
+  const fromConfig = (firebaseConfig as { databaseURL?: string }).databaseURL;
+  const fromEnv =
+    typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env
+      ? (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_FIREBASE_DATABASE_URL
+      : undefined;
+  const candidate = String(fromConfig || fromEnv || '').trim();
+  if (!candidate) return null;
+  return /^https:\/\/[a-z0-9.-]+/i.test(candidate) ? candidate : null;
+}
+
+export const rtdb: Database | null = (() => {
+  const databaseUrl = getConfiguredRealtimeDatabaseUrl();
+  if (!databaseUrl) return null;
+  try {
+    return getDatabase(app, databaseUrl);
+  } catch (err) {
+    console.warn('Firebase Realtime Database initialization notice:', err);
+    return null;
+  }
+})();
+
+export function isRealtimeDatabaseConfigured(): boolean {
+  return rtdb !== null;
+}
 
 // Resolve Firestore database ID properly (respects named databases including ai-studio-* instances)
 const rawDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;

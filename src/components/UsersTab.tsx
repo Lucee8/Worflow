@@ -6,6 +6,12 @@
 import React from 'react';
 import { User, UserRole, UserStatus, AuditLog } from '../types';
 import { generateUUID } from '../db/store';
+import { formatLastSeenIST, parseLastSeenTimestamp } from '../utils/lastSeen';
+import {
+  subscribeAllStaffPresence,
+  resolveStaffPresenceFromMap,
+  type PresenceMapByUid,
+} from '../db/presenceService';
 import { 
   Users, 
   Filter, 
@@ -52,6 +58,31 @@ export default function UsersTab({
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = React.useState<'users' | 'audit_logs'>('users');
   const [resetFeedback, setResetFeedback] = React.useState<{ email: string; status: 'success' | 'error'; message: string } | null>(null);
+  const [presenceMap, setPresenceMap] = React.useState<PresenceMapByUid>({});
+  const [presenceNowMs, setPresenceNowMs] = React.useState<number>(() => Date.now());
+  const [presenceError, setPresenceError] = React.useState<string | null>(null);
+
+  // Subscribe to RTDB live staff presence only while Staff Directory is mounted
+  React.useEffect(() => {
+    const unsubPresence = subscribeAllStaffPresence(
+      (nextMap) => {
+        setPresenceMap(nextMap);
+        setPresenceError(null);
+      },
+      (err) => {
+        setPresenceError(err.message);
+      }
+    );
+
+    const staleRefreshTimer = setInterval(() => {
+      setPresenceNowMs(Date.now());
+    }, 15_000);
+
+    return () => {
+      unsubPresence();
+      clearInterval(staleRefreshTimer);
+    };
+  }, []);
 
   // Auto-reset user deletion confirmation after 4 seconds
   React.useEffect(() => {
@@ -79,6 +110,7 @@ export default function UsersTab({
   const activeUsersCount = users.filter((u) => (u.status || (u.is_active ? 'ACTIVE' : 'INACTIVE')) === 'ACTIVE').length;
   const inactiveUsersCount = totalUsers - activeUsersCount;
   const rolesCount = new Set(users.map((u) => u.role)).size;
+  const onlineStaffCount = users.filter((u) => resolveStaffPresenceFromMap(u, presenceMap, presenceNowMs).isOnline).length;
 
   // Filter users list
   const filteredUsers = users.filter((user) => {
@@ -307,8 +339,13 @@ export default function UsersTab({
 
             <div className="bg-white p-4 rounded-xl border border-stone-200/80 shadow-xs flex items-center justify-between">
               <div>
-                <span className="text-[10px] text-stone-400 font-bold block uppercase font-mono tracking-wider">Active</span>
-                <strong className="text-xl font-bold font-display text-stone-800 tracking-tight mt-0.5 block text-green-700">{activeUsersCount}</strong>
+                <span className="text-[10px] text-stone-400 font-bold block uppercase font-mono tracking-wider">Active / Online Now</span>
+                <div className="flex items-baseline gap-2 mt-0.5">
+                  <strong className="text-xl font-bold font-display text-green-700 tracking-tight">{activeUsersCount}</strong>
+                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full">
+                    {onlineStaffCount} Online
+                  </span>
+                </div>
               </div>
               <div className="bg-green-50 text-green-700 p-2.5 rounded-lg border border-green-150">
                 <Check size={17} />
@@ -401,18 +438,49 @@ export default function UsersTab({
                   {filteredUsers.map((user) => {
                     const status = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
                     const isSelf = currentUser.id === user.id;
+                    const presence = resolveStaffPresenceFromMap(user, presenceMap, presenceNowMs);
+                    const presenceTitle = presence.isOnline
+                      ? `Online (${presence.activeSessionsCount} active session${presence.activeSessionsCount > 1 ? 's' : ''}${presence.lastHeartbeatMs ? `, heartbeat ${formatLastSeenIST(presence.lastHeartbeatMs)}` : ''})`
+                      : presenceError
+                        ? `Offline (${presenceError})`
+                        : 'Offline';
 
                     return (
                       <tr key={user.id} className="hover:bg-stone-50/50 transition">
                         <td className="py-3.5 px-4 font-bold text-stone-900">
                           <div className="flex items-center gap-2.5">
-                            <div className="h-7 w-7 rounded-full bg-[#fcf8f2] text-amber-900 font-black flex items-center justify-center text-[10px] uppercase tracking-wide shrink-0 border border-amber-200">
-                              {user.initials}
+                            <div className="relative h-7 w-7 shrink-0">
+                              <div className="h-7 w-7 rounded-full bg-[#fcf8f2] text-amber-900 font-black flex items-center justify-center text-[10px] uppercase tracking-wide border border-amber-200">
+                                {user.initials}
+                              </div>
+                              <span
+                                title={presenceTitle}
+                                className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-white ${
+                                  presence.isOnline ? 'bg-emerald-500' : 'bg-stone-300'
+                                }`}
+                              />
                             </div>
                             <div>
-                              <span className="block font-bold">
-                                {user.name} {isSelf ? '(You)' : ''}
-                              </span>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold">
+                                  {user.name} {isSelf ? '(You)' : ''}
+                                </span>
+                                <span
+                                  title={presenceTitle}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold border ${
+                                    presence.isOnline
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-stone-100 text-stone-500 border-stone-200'
+                                  }`}
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      presence.isOnline ? 'bg-emerald-500' : 'bg-stone-400'
+                                    }`}
+                                  />
+                                  {presence.isOnline ? 'Online' : 'Offline'}
+                                </span>
+                              </div>
                               {user.google_linked && (
                                 <span className="text-[10px] text-stone-400 font-normal flex items-center gap-1">
                                   <ShieldCheck size={10} className="text-blue-500" /> Google SSO Linked
@@ -470,7 +538,16 @@ export default function UsersTab({
                             </span>
                           )}
                         </td>
-                        <td className="py-3.5 px-4 font-mono text-stone-400 text-[10px]">{user.last_seen || 'Never active yet'}</td>
+                        <td
+                          className="py-3.5 px-4 font-mono text-stone-400 text-[10px]"
+                          title={
+                            parseLastSeenTimestamp(user.last_seen)
+                              ? `${formatLastSeenIST(user.last_seen)} (IST)`
+                              : 'Never active yet'
+                          }
+                        >
+                          {formatLastSeenIST(user.last_seen)}
+                        </td>
                         <td className="py-3.5 px-4 text-right shrink-0">
                           <div className="flex items-center justify-end gap-1.5">
                             {/* Password Reset Trigger */}
