@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canViewStaffPresence,
   createPresenceController,
   evaluatePresenceForUidBucket,
+  isOwnSessionExpiredForCleanup,
   isPresenceSessionActive,
   PRESENCE_STALE_TIMEOUT_MS,
   resolveStaffPresenceFromMap,
+  startLivePresenceForUser,
+  subscribeAllStaffPresence,
   type PresenceAdapter,
   type PresenceMapByUid,
   type PresenceSessionsMap,
@@ -17,7 +21,12 @@ import {
   type ConnectionMonitorSnapshot,
 } from './src/db/connectionMonitor';
 import { resolvePersistedStaffSession } from './src/db/authSessionHelpers';
-import { isFirebaseSessionInvalidError, isFirebaseTransientError } from './src/db/firebase';
+import {
+  isFirebaseSessionInvalidError,
+  isFirebaseTransientError,
+  isValidRealtimeDatabaseUrl,
+  resolveRealtimeDatabaseUrl,
+} from './src/db/firebase';
 import { formatLastSeenIST } from './src/utils/lastSeen';
 import type { User } from './src/types';
 
@@ -504,3 +513,269 @@ test('10. Listener cleanup and duplicate connection prevention', async () => {
   assert.equal(ctrl.isStarted(), false);
   assert.equal(resolveStaffPresenceFromMap(STAFF_YOGESH, env.presence, env.getNow()).isOnline, false);
 });
+
+test('11. Staff-only authorization gating for Staff Directory presence reads & inactive user writes', async () => {
+  const activeAdmin: User = {
+    ...STAFF_YOGESH,
+    id: 'user_admin_1',
+    role: 'admin',
+    status: 'ACTIVE',
+    is_active: true,
+  };
+  const activeSuperAdmin: User = {
+    ...STAFF_YOGESH,
+    id: 'user_sadmin_1',
+    role: 'super_admin',
+    status: 'ACTIVE',
+    is_active: true,
+  };
+  const suspendedAdmin: User = {
+    ...activeAdmin,
+    status: 'SUSPENDED',
+    is_active: false,
+  };
+  const activeManager: User = {
+    ...STAFF_YOGESH,
+    role: 'manager',
+  };
+  const activeCarpenter: User = {
+    ...STAFF_YOGESH,
+    role: 'carpenter',
+  };
+
+  assert.equal(canViewStaffPresence(activeAdmin), true);
+  assert.equal(canViewStaffPresence(activeSuperAdmin), true);
+  assert.equal(canViewStaffPresence(suspendedAdmin), false);
+  assert.equal(canViewStaffPresence(activeManager), false);
+  assert.equal(canViewStaffPresence(activeCarpenter), false);
+  assert.equal(canViewStaffPresence(null), false);
+
+  let receivedMap: PresenceMapByUid | null = null;
+  let receivedError: Error | null = null;
+  const unsubDenied = subscribeAllStaffPresence(
+    (m) => {
+      receivedMap = m;
+    },
+    (err) => {
+      receivedError = err;
+    },
+    activeManager
+  );
+  assert.deepEqual(receivedMap, {});
+  assert.match(receivedError?.message || '', /Unauthorized/i);
+  unsubDenied();
+
+  // Suspended user must not start a live presence session
+  const stopSuspended = startLivePresenceForUser(suspendedAdmin);
+  await stopSuspended();
+});
+
+test('12. Stale sessions belonging to other users never leak Online status or get deleted by another user', async () => {
+  const env = createInMemoryRtdbEnv();
+
+  // Staff A (Yogesh) had an old session whose heartbeat expired 10s past timeout
+  env.presence['uid_yogesh'] = {
+    sessions: {
+      sess_yogesh_stale: {
+        sessionId: 'sess_yogesh_stale',
+        authUid: 'uid_yogesh',
+        staffId: STAFF_YOGESH.id,
+        state: 'online',
+        connectedAt: env.getNow() - PRESENCE_STALE_TIMEOUT_MS - 30_000,
+        lastHeartbeat: env.getNow() - PRESENCE_STALE_TIMEOUT_MS - 10_000,
+      },
+    },
+  };
+
+  // Staff B (Swapnil) connects and writes his own session
+  const swapnilCtrl = createPresenceController({
+    authUid: 'uid_swapnil',
+    staffId: STAFF_SWAPNIL.id,
+    sessionId: 'sess_swapnil_active',
+    adapter: env.makeAdapterForClient('swapnil_isolated'),
+  });
+  swapnilCtrl.start();
+  await env.emitClientConnected('swapnil_isolated', true);
+  await flushAsync();
+
+  assert.equal(resolveStaffPresenceFromMap(STAFF_YOGESH, env.presence, env.getNow()).isOnline, false);
+  assert.equal(resolveStaffPresenceFromMap(STAFF_SWAPNIL, env.presence, env.getNow()).isOnline, true);
+  // Staff B's controller must NEVER touch or remove Staff A's bucket
+  assert.ok(env.presence['uid_yogesh']?.sessions?.sess_yogesh_stale);
+
+  await swapnilCtrl.stop();
+});
+
+test('13. Clock-skew protection prevents slow client clock from deleting healthy device sessions', async () => {
+  const serverNowMs = 1_765_560_000_000;
+  const skewedFutureHeartbeat = serverNowMs + 90_000; // 90s ahead of a slow local device clock
+
+  // Even when a local clock is slow by 90s, isOwnSessionExpiredForCleanup using serverNowMs must NOT prune a live session
+  assert.equal(
+    isOwnSessionExpiredForCleanup(
+      {
+        sessionId: 'sess_other_device',
+        authUid: 'uid_yogesh',
+        staffId: STAFF_YOGESH.id,
+        state: 'online',
+        connectedAt: skewedFutureHeartbeat,
+        lastHeartbeat: skewedFutureHeartbeat,
+      },
+      'uid_yogesh',
+      serverNowMs
+    ),
+    false
+  );
+
+  // Verify createPresenceController honors subscribeServerTimeOffset so own stale cleanup uses server time, not skewed local clock
+  const env = createInMemoryRtdbEnv(serverNowMs);
+  let emitOffset: (offset: number) => void = () => {};
+  const baseAdapter = env.makeAdapterForClient('skew_client');
+  const skewedAdapter: PresenceAdapter = {
+    ...baseAdapter,
+    // Local PC clock is 3 minutes behind server time
+    now: () => serverNowMs - 180_000,
+    subscribeServerTimeOffset: (cb) => {
+      emitOffset = cb;
+      cb(180_000);
+      return () => {};
+    },
+  };
+
+  // Pre-seed another healthy session on another device at serverNowMs - 10s, plus a genuinely expired session at serverNowMs - 90s
+  env.presence['uid_yogesh'] = {
+    sessions: {
+      sess_healthy_other: {
+        sessionId: 'sess_healthy_other',
+        authUid: 'uid_yogesh',
+        staffId: STAFF_YOGESH.id,
+        state: 'online',
+        connectedAt: serverNowMs - 20_000,
+        lastHeartbeat: serverNowMs - 10_000,
+      },
+      sess_truly_stale: {
+        sessionId: 'sess_truly_stale',
+        authUid: 'uid_yogesh',
+        staffId: STAFF_YOGESH.id,
+        state: 'online',
+        connectedAt: serverNowMs - 120_000,
+        lastHeartbeat: serverNowMs - PRESENCE_STALE_TIMEOUT_MS - 15_000,
+      },
+    },
+  };
+
+  const ctrl = createPresenceController({
+    authUid: 'uid_yogesh',
+    staffId: STAFF_YOGESH.id,
+    sessionId: 'sess_skewed_tab',
+    adapter: skewedAdapter,
+  });
+
+  ctrl.start();
+  emitOffset(180_000);
+  await env.emitClientConnected('skew_client', true);
+  await flushAsync();
+
+  assert.ok(env.presence['uid_yogesh']?.sessions?.sess_healthy_other);
+  assert.equal(env.presence['uid_yogesh']?.sessions?.sess_truly_stale, undefined);
+
+  await ctrl.stop();
+});
+
+test('14. Rapid unmount during async writeSession removes the written session and leaves no zombie', async () => {
+  const env = createInMemoryRtdbEnv();
+  const baseAdapter = env.makeAdapterForClient('fast_unmount');
+  let resolveWrite: () => void = () => {};
+
+  const slowWriteAdapter: PresenceAdapter = {
+    ...baseAdapter,
+    writeSession: async (uid, sid, payload) => {
+      await new Promise<void>((resolve) => {
+        resolveWrite = resolve;
+      });
+      await baseAdapter.writeSession(uid, sid, payload);
+    },
+  };
+
+  const ctrl = createPresenceController({
+    authUid: 'uid_yogesh',
+    staffId: STAFF_YOGESH.id,
+    sessionId: 'sess_fast_unmount',
+    adapter: slowWriteAdapter,
+  });
+
+  ctrl.start();
+  const connectPromise = env.emitClientConnected('fast_unmount', true);
+  await flushAsync();
+
+  // User logs out / unmounts before writeSession finishes
+  const stopPromise = ctrl.stop();
+  resolveWrite();
+  await connectPromise;
+  await stopPromise;
+
+  assert.equal(env.presence['uid_yogesh']?.sessions?.sess_fast_unmount, undefined);
+  assert.equal(resolveStaffPresenceFromMap(STAFF_YOGESH, env.presence, env.getNow()).isOnline, false);
+});
+
+test('15. Firebase RTDB URL validation and conflict detection prevents silent URL mismatch', () => {
+  assert.equal(isValidRealtimeDatabaseUrl('https://myworkshop-orderflow-default-rtdb.firebaseio.com'), true);
+  assert.equal(isValidRealtimeDatabaseUrl('https://myworkshop-orderflow-default-rtdb.asia-southeast1.firebasedatabase.app/'), true);
+  assert.equal(isValidRealtimeDatabaseUrl('http://insecure.firebaseio.com'), false);
+  assert.equal(isValidRealtimeDatabaseUrl('https://example.com'), false);
+
+  const emptyResult = resolveRealtimeDatabaseUrl(undefined, undefined);
+  assert.equal(emptyResult.url, null);
+  assert.equal(emptyResult.conflictError, null);
+
+  const matchingResult = resolveRealtimeDatabaseUrl(
+    'https://myworkshop-orderflow-default-rtdb.firebaseio.com/',
+    'https://myworkshop-orderflow-default-rtdb.firebaseio.com'
+  );
+  assert.equal(matchingResult.url, 'https://myworkshop-orderflow-default-rtdb.firebaseio.com');
+  assert.equal(matchingResult.conflictError, null);
+
+  const conflictResult = resolveRealtimeDatabaseUrl(
+    'https://proj-a-default-rtdb.firebaseio.com',
+    'https://proj-b-default-rtdb.firebaseio.com'
+  );
+  assert.equal(conflictResult.url, null);
+  assert.match(conflictResult.conflictError || '', /Conflicting/i);
+
+  const badFormatResult = resolveRealtimeDatabaseUrl('https://not-rtdb.example.com', undefined);
+  assert.equal(badFormatResult.url, null);
+  assert.match(badFormatResult.conflictError || '', /Invalid/i);
+});
+
+test('16. Connection monitor does not flicker back to connecting on repeated RTDB false events after outage timeout', async () => {
+  let onRtdbConn: (c: boolean) => void = () => {};
+  const adapter: ConnectionMonitorAdapter = {
+    rtdbConfigured: true,
+    connectingGraceTimeoutMs: 25,
+    isNavigatorOnline: () => true,
+    subscribeNavigatorEvents: () => () => {},
+    subscribeRtdbConnected: (connCb) => {
+      onRtdbConn = connCb;
+      return () => {};
+    },
+  };
+
+  const monitor = createConnectionMonitor(adapter);
+  const states: string[] = [];
+  const unsub = monitor.subscribe((s) => states.push(s.state));
+
+  assert.equal(monitor.getSnapshot().state, 'connecting');
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(monitor.getSnapshot().state, 'offline');
+
+  // Repeated false snapshots while still offline must keep state at 'offline' without flickering
+  const countBefore = states.length;
+  onRtdbConn(false);
+  onRtdbConn(false);
+  assert.equal(monitor.getSnapshot().state, 'offline');
+  assert.equal(states.length, countBefore);
+
+  unsub();
+  monitor.dispose();
+});
+

@@ -8,7 +8,9 @@ import { User, UserRole, UserStatus, AuditLog } from '../types';
 import { generateUUID } from '../db/store';
 import { formatLastSeenIST, parseLastSeenTimestamp } from '../utils/lastSeen';
 import {
+  canViewStaffPresence,
   subscribeAllStaffPresence,
+  subscribeRealtimeServerTimeOffset,
   resolveStaffPresenceFromMap,
   type PresenceMapByUid,
 } from '../db/presenceService';
@@ -60,10 +62,21 @@ export default function UsersTab({
   const [resetFeedback, setResetFeedback] = React.useState<{ email: string; status: 'success' | 'error'; message: string } | null>(null);
   const [presenceMap, setPresenceMap] = React.useState<PresenceMapByUid>({});
   const [presenceNowMs, setPresenceNowMs] = React.useState<number>(() => Date.now());
+  const [serverTimeOffsetMs, setServerTimeOffsetMs] = React.useState<number>(0);
   const [presenceError, setPresenceError] = React.useState<string | null>(null);
 
-  // Subscribe to RTDB live staff presence only while Staff Directory is mounted
+  // Subscribe to RTDB live staff presence only while Staff Directory is mounted for authorized Admin users
   React.useEffect(() => {
+    if (!canViewStaffPresence(currentUser)) {
+      setPresenceMap({});
+      setPresenceError('Access denied: Staff presence visibility requires an active Admin account.');
+      return;
+    }
+
+    const unsubOffset = subscribeRealtimeServerTimeOffset((offsetMs) => {
+      setServerTimeOffsetMs(offsetMs);
+    });
+
     const unsubPresence = subscribeAllStaffPresence(
       (nextMap) => {
         setPresenceMap(nextMap);
@@ -71,7 +84,8 @@ export default function UsersTab({
       },
       (err) => {
         setPresenceError(err.message);
-      }
+      },
+      currentUser
     );
 
     const staleRefreshTimer = setInterval(() => {
@@ -79,10 +93,11 @@ export default function UsersTab({
     }, 15_000);
 
     return () => {
+      unsubOffset();
       unsubPresence();
       clearInterval(staleRefreshTimer);
     };
-  }, []);
+  }, [currentUser?.id, currentUser?.role, currentUser?.status, currentUser?.is_active]);
 
   // Auto-reset user deletion confirmation after 4 seconds
   React.useEffect(() => {
@@ -110,7 +125,10 @@ export default function UsersTab({
   const activeUsersCount = users.filter((u) => (u.status || (u.is_active ? 'ACTIVE' : 'INACTIVE')) === 'ACTIVE').length;
   const inactiveUsersCount = totalUsers - activeUsersCount;
   const rolesCount = new Set(users.map((u) => u.role)).size;
-  const onlineStaffCount = users.filter((u) => resolveStaffPresenceFromMap(u, presenceMap, presenceNowMs).isOnline).length;
+  const effectiveServerNowMs = presenceNowMs + serverTimeOffsetMs;
+  const onlineStaffCount = users.filter((u) =>
+    resolveStaffPresenceFromMap(u, presenceMap, effectiveServerNowMs).isOnline
+  ).length;
 
   // Filter users list
   const filteredUsers = users.filter((user) => {
@@ -438,7 +456,7 @@ export default function UsersTab({
                   {filteredUsers.map((user) => {
                     const status = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
                     const isSelf = currentUser.id === user.id;
-                    const presence = resolveStaffPresenceFromMap(user, presenceMap, presenceNowMs);
+                    const presence = resolveStaffPresenceFromMap(user, presenceMap, effectiveServerNowMs);
                     const presenceTitle = presence.isOnline
                       ? `Online (${presence.activeSessionsCount} active session${presence.activeSessionsCount > 1 ? 's' : ''}${presence.lastHeartbeatMs ? `, heartbeat ${formatLastSeenIST(presence.lastHeartbeatMs)}` : ''})`
                       : presenceError

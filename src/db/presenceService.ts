@@ -14,11 +14,17 @@ import {
   type Database,
 } from 'firebase/database';
 import type { User } from '../types';
-import { rtdb } from './firebase';
+import { auth, rtdb } from './firebase';
+import { hasPermission, isActiveUserRecord } from '../permissions';
 
 export const PRESENCE_HEARTBEAT_INTERVAL_MS = 25_000;
 export const PRESENCE_STALE_TIMEOUT_MS = 75_000;
 export const PRESENCE_FUTURE_SKEW_TOLERANCE_MS = 60_000;
+
+export function canViewStaffPresence(user: User | null | undefined): boolean {
+  if (!user) return false;
+  return isActiveUserRecord(user) && hasPermission(user.role, 'users');
+}
 
 export interface PresenceSessionRecord {
   sessionId: string;
@@ -102,6 +108,27 @@ export function isPresenceSessionActive(
 }
 
 /**
+ * Determines whether a user's own session is genuinely expired/corrupted and safe to prune.
+ * Never deletes a session solely because its timestamp is slightly ahead of local clock skew.
+ */
+export function isOwnSessionExpiredForCleanup(
+  session: unknown,
+  expectedAuthUid: string,
+  serverNowMs: number,
+  staleTimeoutMs: number = PRESENCE_STALE_TIMEOUT_MS
+): boolean {
+  if (!session || typeof session !== 'object') return true;
+  const rec = session as Partial<PresenceSessionRecord>;
+  if (rec.state !== 'online') return true;
+  if (typeof rec.authUid !== 'string' || rec.authUid !== expectedAuthUid) return true;
+  if (typeof rec.sessionId !== 'string' || !rec.sessionId) return true;
+  if (typeof rec.lastHeartbeat !== 'number' || !Number.isFinite(rec.lastHeartbeat) || rec.lastHeartbeat <= 0) {
+    return true;
+  }
+  return serverNowMs - rec.lastHeartbeat > staleTimeoutMs;
+}
+
+/**
  * Evaluates all sessions inside a single user's `/presence/{authUid}` bucket.
  */
 export function evaluatePresenceForUidBucket(
@@ -177,6 +204,7 @@ export interface PresenceAdapter {
   updateHeartbeat: (authUid: string, sessionId: string) => Promise<void>;
   removeSession: (authUid: string, sessionId: string) => Promise<void>;
   readOwnSessions?: (authUid: string, cb: (sessions: PresenceSessionsMap | null) => void) => () => void;
+  subscribeServerTimeOffset?: (cb: (offsetMs: number) => void) => () => void;
   now?: () => number;
   serverTimestampValue?: () => unknown;
 }
@@ -223,12 +251,15 @@ export function createPresenceController(options: CreatePresenceControllerOption
   let started = false;
   let stopped = false;
   let connected = false;
+  let serverTimeOffsetMs = 0;
   let unsubConnected: (() => void) | null = null;
   let unsubOwnSessions: (() => void) | null = null;
+  let unsubServerOffset: (() => void) | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let lastHeartbeatSentMs = 0;
 
   const getNow = () => (adapter.now ? adapter.now() : Date.now());
+  const getServerNow = () => getNow() + serverTimeOffsetMs;
   const getServerTs = () => (adapter.serverTimestampValue ? adapter.serverTimestampValue() : getNow());
 
   const clearHeartbeatTimer = () => {
@@ -249,11 +280,11 @@ export function createPresenceController(options: CreatePresenceControllerOption
   };
 
   const cleanupStaleOwnSessions = (sessions: PresenceSessionsMap | null) => {
-    if (stopped || !sessions || typeof sessions !== 'object') return;
-    const nowMs = getNow();
+    if (stopped || !connected || !sessions || typeof sessions !== 'object') return;
+    const serverNowMs = getServerNow();
     for (const [sid, rec] of Object.entries(sessions)) {
       if (sid === sessionId) continue;
-      if (!isPresenceSessionActive(rec, authUid, nowMs, staleTimeoutMs)) {
+      if (isOwnSessionExpiredForCleanup(rec, authUid, serverNowMs, staleTimeoutMs)) {
         adapter.removeSession(authUid, sid).catch(() => {});
       }
     }
@@ -301,6 +332,10 @@ export function createPresenceController(options: CreatePresenceControllerOption
           lastHeartbeat: ts,
           deviceLabel,
         });
+        if (stopped) {
+          await adapter.removeSession(authUid, sessionId).catch(() => {});
+          return;
+        }
         lastHeartbeatSentMs = getNow();
 
         clearHeartbeatTimer();
@@ -311,6 +346,14 @@ export function createPresenceController(options: CreatePresenceControllerOption
         onError?.(err);
       }
     });
+
+    if (adapter.subscribeServerTimeOffset) {
+      unsubServerOffset = adapter.subscribeServerTimeOffset((offsetMs) => {
+        if (Number.isFinite(offsetMs)) {
+          serverTimeOffsetMs = offsetMs;
+        }
+      });
+    }
 
     if (adapter.readOwnSessions) {
       unsubOwnSessions = adapter.readOwnSessions(authUid, cleanupStaleOwnSessions);
@@ -338,6 +381,10 @@ export function createPresenceController(options: CreatePresenceControllerOption
     if (unsubOwnSessions) {
       unsubOwnSessions();
       unsubOwnSessions = null;
+    }
+    if (unsubServerOffset) {
+      unsubServerOffset();
+      unsubServerOffset = null;
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -409,6 +456,19 @@ export function createFirebaseRtdbPresenceAdapter(database: Database): PresenceA
         }
       );
     },
+    subscribeServerTimeOffset: (cb) => {
+      const offsetRef = ref(database, '.info/serverTimeOffset');
+      return onValue(
+        offsetRef,
+        (snap) => {
+          const val = snap.val();
+          cb(typeof val === 'number' && Number.isFinite(val) ? val : 0);
+        },
+        () => {
+          cb(0);
+        }
+      );
+    },
     serverTimestampValue: () => serverTimestamp(),
   };
 }
@@ -416,19 +476,22 @@ export function createFirebaseRtdbPresenceAdapter(database: Database): PresenceA
 let activeGlobalPresenceController: PresenceController | null = null;
 
 /**
- * Starts (or preserves) a single live presence session for the authenticated user on this browser tab.
+ * Starts (or preserves) a single live presence session for the authenticated active staff user on this browser tab.
  * Prevents duplicate presence sessions when React effects re-run for the same authUid.
  */
 export function startLivePresenceForUser(
-  user: Pick<User, 'id' | 'auth_uid'> | null | undefined,
+  user: User | null | undefined,
   onError?: (err: unknown) => void
 ): () => Promise<void> {
-  if (!rtdb || !user?.auth_uid) {
+  if (!rtdb || !user?.auth_uid || !isActiveUserRecord(user)) {
     return async () => {};
   }
 
   const authUid = user.auth_uid.trim();
   if (!authUid) return async () => {};
+  if (auth.currentUser && auth.currentUser.uid !== authUid) {
+    return async () => {};
+  }
 
   if (
     activeGlobalPresenceController &&
@@ -475,14 +538,41 @@ export async function stopActiveLivePresence(): Promise<void> {
   await controller.stop();
 }
 
+export function subscribeRealtimeServerTimeOffset(
+  onOffsetMs: (offsetMs: number) => void
+): () => void {
+  if (!rtdb) {
+    onOffsetMs(0);
+    return () => {};
+  }
+  const offsetRef = ref(rtdb, '.info/serverTimeOffset');
+  return onValue(
+    offsetRef,
+    (snap) => {
+      const val = snap.val();
+      onOffsetMs(typeof val === 'number' && Number.isFinite(val) ? val : 0);
+    },
+    () => {
+      onOffsetMs(0);
+    }
+  );
+}
+
 /**
  * Subscribes to `/presence` in Firebase Realtime Database for live Staff Directory updates.
- * Should only be mounted when viewing Staff Directory and cleaned up on unmount.
+ * Enforces Staff Directory authorization before opening a listener and cleans up on unmount.
  */
 export function subscribeAllStaffPresence(
   onUpdate: (presenceMap: PresenceMapByUid) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  authorizedUser?: User | null
 ): () => void {
+  if (authorizedUser !== undefined && !canViewStaffPresence(authorizedUser)) {
+    onUpdate({});
+    onError?.(new Error('Unauthorized: Only active authorized Admin staff can read Staff Directory presence.'));
+    return () => {};
+  }
+
   if (!rtdb) {
     onUpdate({});
     return () => {};

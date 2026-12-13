@@ -211,6 +211,7 @@ export function createConnectionMonitor(adapter: ConnectionMonitorAdapter): Conn
     armGraceTimer();
     unsubRtdb = adapter.subscribeRtdbConnected(
       (isConnected) => {
+        const wasConnected = rtdbConnected === true;
         rtdbConnected = isConnected;
         if (isConnected) {
           clearGraceTimer();
@@ -218,7 +219,12 @@ export function createConnectionMonitor(adapter: ConnectionMonitorAdapter): Conn
           lastError = null;
           lastConnectedAt = nowIso();
         } else if (navigatorOnline) {
-          armGraceTimer();
+          // Only enter/re-arm 'connecting' grace window on live disconnect or if not already timed out offline
+          if (wasConnected || !connectingTimedOut) {
+            if (graceTimer === null) {
+              armGraceTimer();
+            }
+          }
         }
         emitIfChanged();
       },

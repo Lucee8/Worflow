@@ -24,15 +24,54 @@ import firebaseConfig from '../firebase-applet-config.json';
 // Initialize Firebase (Singleton pattern to prevent re-initialization errors)
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
+export function isValidRealtimeDatabaseUrl(url: string): boolean {
+  return /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:firebaseio\.com|firebasedatabase\.app)\/?$/i.test(
+    url.trim()
+  );
+}
+
+export function resolveRealtimeDatabaseUrl(
+  configDatabaseUrl?: string | null,
+  envDatabaseUrl?: string | null
+): { url: string | null; conflictError: string | null } {
+  const fromConfig = String(configDatabaseUrl || '').trim();
+  const fromEnv = String(envDatabaseUrl || '').trim();
+
+  if (fromConfig && fromEnv && fromConfig.replace(/\/+$/, '') !== fromEnv.replace(/\/+$/, '')) {
+    return {
+      url: null,
+      conflictError:
+        'Conflicting Firebase Realtime Database URLs configured between firebase-applet-config.json and VITE_FIREBASE_DATABASE_URL.',
+    };
+  }
+
+  const candidate = fromConfig || fromEnv;
+  if (!candidate) {
+    return { url: null, conflictError: null };
+  }
+
+  if (!isValidRealtimeDatabaseUrl(candidate)) {
+    return {
+      url: null,
+      conflictError: `Invalid Firebase Realtime Database URL format: "${candidate}".`,
+    };
+  }
+
+  return { url: candidate.replace(/\/+$/, ''), conflictError: null };
+}
+
 export function getConfiguredRealtimeDatabaseUrl(): string | null {
   const fromConfig = (firebaseConfig as { databaseURL?: string }).databaseURL;
   const fromEnv =
     typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env
       ? (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_FIREBASE_DATABASE_URL
       : undefined;
-  const candidate = String(fromConfig || fromEnv || '').trim();
-  if (!candidate) return null;
-  return /^https:\/\/[a-z0-9.-]+/i.test(candidate) ? candidate : null;
+  const { url, conflictError } = resolveRealtimeDatabaseUrl(fromConfig, fromEnv);
+  if (conflictError) {
+    console.error(conflictError);
+    return null;
+  }
+  return url;
 }
 
 export const rtdb: Database | null = (() => {
