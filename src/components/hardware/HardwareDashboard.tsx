@@ -398,7 +398,7 @@ export default function HardwareDashboard({
                   </thead>
                   <tbody className="divide-y divide-stone-100">
                     {recentMovements.map((tx) => {
-                      const unit = itemUnitById.get(tx.item_id) || 'pcs';
+                      const unit = tx.item_unit || itemUnitById.get(tx.item_id) || 'pcs';
                       const signed = Number(tx.signed_quantity) || 0;
                       return (
                         <tr key={tx.id} className="hover:bg-stone-50/80">

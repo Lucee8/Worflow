@@ -11,6 +11,13 @@ import {
   ServerFirestoreLike,
   ServerSoftDeleteError,
 } from './softDeleteCRMQuotation.js';
+import {
+  executeFlagLinkedHardwareJobsForOrderEvent,
+  executeGetHardwareDashboardProjection,
+  executeGetHardwareLinkedUsersDirectory,
+  executeUpsertHardwareUserPermissions,
+  HardwareServerFirestoreLike,
+} from './hardwareServerOps.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
@@ -40,3 +47,105 @@ export const softDeleteCRMQuotation = onCall({ region: 'us-central1' }, async (r
     throw new HttpsError('internal', message);
   }
 });
+
+export const getHardwareDashboardProjection = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeGetHardwareDashboardProjection(
+      request.auth
+        ? {
+            uid: request.auth.uid,
+            token: request.auth.token as { email?: string; email_verified?: boolean },
+          }
+        : null,
+      {
+        db: adminDb as unknown as HardwareServerFirestoreLike,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerSoftDeleteError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Failed to load Hardware dashboard projection.';
+    throw new HttpsError('internal', message);
+  }
+});
+
+export const getHardwareLinkedUsersDirectory = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeGetHardwareLinkedUsersDirectory(
+      request.auth
+        ? {
+            uid: request.auth.uid,
+            token: request.auth.token as { email?: string; email_verified?: boolean },
+          }
+        : null,
+      {
+        db: adminDb as unknown as HardwareServerFirestoreLike,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerSoftDeleteError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Failed to load Hardware linked users directory.';
+    throw new HttpsError('internal', message);
+  }
+});
+
+export const upsertHardwareUserPermissions = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeUpsertHardwareUserPermissions(
+      request.auth
+        ? {
+            uid: request.auth.uid,
+            token: request.auth.token as { email?: string; email_verified?: boolean },
+          }
+        : null,
+      (request.data || {}) as {
+        target_user_id?: unknown;
+        permissions?: unknown;
+        reason?: unknown;
+      },
+      {
+        db: adminDb as unknown as HardwareServerFirestoreLike,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerSoftDeleteError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Failed to update Hardware permissions.';
+    throw new HttpsError('internal', message);
+  }
+});
+
+export const flagLinkedHardwareJobsForOrderEvent = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeFlagLinkedHardwareJobsForOrderEvent(
+      request.auth
+        ? {
+            uid: request.auth.uid,
+            token: request.auth.token as { email?: string; email_verified?: boolean },
+          }
+        : null,
+      (request.data || {}) as {
+        orderId?: unknown;
+        reason?: unknown;
+      },
+      {
+        db: adminDb as unknown as HardwareServerFirestoreLike,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerSoftDeleteError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Failed to flag linked Hardware jobs.';
+    throw new HttpsError('internal', message);
+  }
+});
+

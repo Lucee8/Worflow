@@ -678,11 +678,23 @@ function cleanUndefined<T>(obj: T): T {
 }
 
 function sanitizeUserForFirestore(user: User): Record<string, any> {
-  const { permissions: _ignoredPermissions, ...rest } = user as User & { permissions?: unknown };
+  const { permissions: rawPermissions, ...rest } = user as User & { permissions?: unknown };
   const normalizedStatus = (user.status || (user.is_active !== false ? 'ACTIVE' : 'INACTIVE')).toUpperCase() as User['status'];
   const normalizedRole = (String(user.role) === 'operator' ? 'cnc_operator' : user.role) as User['role'];
+  const sanitizedPermissions = Array.isArray(rawPermissions)
+    ? Array.from(
+        new Set(
+          rawPermissions
+            .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            .map((p) => p.trim())
+        )
+      ).slice(0, 30)
+    : undefined;
   return {
     ...rest,
+    ...(sanitizedPermissions && sanitizedPermissions.length > 0
+      ? { permissions: sanitizedPermissions }
+      : {}),
     email: (user.email || '').trim().toLowerCase(),
     role: normalizedRole,
     initials: (user.initials || user.name?.slice(0, 2) || 'US').trim().toUpperCase().slice(0, 6),

@@ -19,7 +19,8 @@ import {
   where,
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, db } from './firebase';
+import { httpsCallable } from 'firebase/functions';
+import { auth, db, functions } from './firebase';
 import {
   ActivityActorUser,
   buildRuleBoundActivityWrite,
@@ -783,12 +784,23 @@ export function subscribeHardwarePermissionProfiles(
   };
 }
 
+export interface HardwareLinkedUsersDirectoryOptions {
+  bypassCallable?: boolean;
+  callableInvoker?: (
+    name: string,
+    data?: unknown
+  ) => Promise<{ users: HardwareLinkedUserDirectoryProjection[] }>;
+}
+
 /**
  * Least-privilege directory projection for Hardware Staff linking & Permission Assignment.
- * Intentionally strips PII and auth fields (`email`, `phone`, `auth_uid`, `hourly_rate`, `notes`, `password_configured`).
+ * On live Firestore (`db`), invokes authorized server-side Cloud Function `getHardwareLinkedUsersDirectory`
+ * so `/userAuthMap` remains strictly Admin-only and PII (`email`, `phone`, `auth_uid`, `hourly_rate`,
+ * `notes`, `password_configured`) is never returned to clients.
  */
 export async function listHardwareLinkedUsersDirectory(
-  firestore: Firestore = db
+  firestore: Firestore = db,
+  options?: HardwareLinkedUsersDirectoryOptions
 ): Promise<HardwareLinkedUserDirectoryProjection[]> {
   const ctx = await resolveVerifiedHardwareActorContext(firestore);
   assertAnyHardwareCapability(
@@ -796,6 +808,23 @@ export async function listHardwareLinkedUsersDirectory(
     ['permissions.manage', 'staff.manage'],
     'list linked OrderFlow staff directory'
   );
+
+  if ((firestore === db && !options?.bypassCallable) || options?.callableInvoker) {
+    const invoke =
+      options?.callableInvoker ??
+      (async (fnName: string, payload?: unknown) => {
+        const fn = httpsCallable<unknown, { users: HardwareLinkedUserDirectoryProjection[] }>(
+          functions,
+          fnName
+        );
+        const res = await fn(payload);
+        return res.data;
+      });
+    const res = await invoke('getHardwareLinkedUsersDirectory', {});
+    return Array.isArray(res?.users)
+      ? [...res.users].sort((a, b) => a.name.localeCompare(b.name))
+      : [];
+  }
 
   const [usersSnap, authMapsSnap] = await Promise.all([
     getDocs(collection(firestore, 'users')),
@@ -913,6 +942,14 @@ export interface UpsertHardwareUserPermissionsInput {
   reason: string;
   firestore?: Firestore;
   actor?: ActivityActorUser | null;
+  useCallable?: boolean;
+  callableInvoker?: (
+    name: string,
+    data?: unknown
+  ) => Promise<{
+    profile: HardwareUserPermissionProfile;
+    log: HardwarePermissionLog;
+  }>;
 }
 
 export async function upsertHardwareUserPermissionsTransaction(
@@ -927,9 +964,41 @@ export async function upsertHardwareUserPermissionsTransaction(
     throw new Error('TARGET_USER_REQUIRED: Target OrderFlow user ID is required.');
   }
 
-  // Verify caller permissions BEFORE any directory queries against /userAuthMap
+  // Verify caller permissions BEFORE any directory queries or callable invocation
   const preCtx = await resolveVerifiedHardwareActorContext(firestore, input.actor);
   assertHardwareCapability(preCtx, 'permissions.manage', 'assign or revoke Hardware permissions');
+
+  const normalizedAfter = normalizeHardwarePermissionsMap(input.permissions);
+  const resolvedPreset = inferPresetFromHardwarePermissions(normalizedAfter);
+  const cleanReason = (input.reason || '').trim();
+
+  if ((firestore === db && input.useCallable !== false) || input.callableInvoker) {
+    const invoke =
+      input.callableInvoker ??
+      (async (fnName: string, payload?: unknown) => {
+        const fn = httpsCallable<
+          unknown,
+          { profile: HardwareUserPermissionProfile; log: HardwarePermissionLog }
+        >(functions, fnName);
+        const res = await fn(payload);
+        return res.data;
+      });
+    const res = await invoke('upsertHardwareUserPermissions', {
+      target_user_id: targetUserId,
+      permissions: normalizedAfter,
+      reason: cleanReason,
+    });
+    return {
+      profile: mapPermissionProfileDoc(
+        targetUserId,
+        (res.profile || {}) as unknown as Record<string, unknown>
+      ),
+      log: mapPermissionLogDoc(
+        String(res.log?.id || ''),
+        (res.log || {}) as unknown as Record<string, unknown>
+      ),
+    };
+  }
 
   // Pre-fetch /userAuthMap docs linked to target userId so they can be verified inside Phase-1 tx.get
   const targetAuthMapQuerySnap = await getDocs(
@@ -939,9 +1008,6 @@ export async function upsertHardwareUserPermissionsTransaction(
     new Set(targetAuthMapQuerySnap.docs.map((d) => d.id).filter(Boolean))
   );
 
-  const normalizedAfter = normalizeHardwarePermissionsMap(input.permissions);
-  const resolvedPreset = inferPresetFromHardwarePermissions(normalizedAfter);
-  const cleanReason = (input.reason || '').trim();
   const nowIso = new Date().toISOString();
 
   return runTransaction(firestore, async (tx) => {
@@ -1044,7 +1110,7 @@ export async function upsertHardwareUserPermissionsTransaction(
     const activityWrite = buildRuleBoundActivityWrite({
       actor: callerCtx.actor,
       module: 'mrp',
-      action: 'UPDATE',
+      action: beforeProfile ? 'UPDATE' : 'CREATE',
       entityType: 'mrp_hardware_permissions',
       entityId: targetUserId,
       entityLabel: targetUserRaw!.name || targetUserId,

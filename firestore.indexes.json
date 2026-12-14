@@ -64,6 +64,145 @@
         { "fieldPath": "entityType", "order": "ASCENDING" },
         { "fieldPath": "createdAt", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "tx_type", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "tx_type", "order": "ASCENDING" },
+        { "fieldPath": "reversed_tx_type", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "item_id", "order": "ASCENDING" },
+        { "fieldPath": "tx_type", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "item_id", "order": "ASCENDING" },
+        { "fieldPath": "tx_type", "order": "ASCENDING" },
+        { "fieldPath": "reversed_tx_type", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "item_id", "order": "ASCENDING" },
+        { "fieldPath": "ledger_sequence", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "job_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "invoice_batch_id", "order": "ASCENDING" },
+        { "fieldPath": "tx_type", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_jobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "order_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_hardware_permission_logs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "target_user_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_wood_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "item_id", "order": "ASCENDING" },
+        { "fieldPath": "ledger_sequence", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_wood_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "item_id", "order": "ASCENDING" },
+        { "fieldPath": "tx_type", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_wood_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "item_id", "order": "ASCENDING" },
+        { "fieldPath": "tx_type", "order": "ASCENDING" },
+        { "fieldPath": "reversed_tx_type", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_wood_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "tx_type", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_wood_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "order_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_wood_allocations",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "order_id", "order": "ASCENDING" },
+        { "fieldPath": "item_id", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_purchase_requisitions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "demand_signature", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "mrp_purchase_requisitions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

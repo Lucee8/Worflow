@@ -19,12 +19,20 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
+import {
+  ALL_HARDWARE_PERMISSION_KEYS,
+  buildPresetHardwarePermissions,
+} from './src/components/hardwarePermissions';
 
 const PROJECT_ID = 'demo-orderflow-security';
 const RULES_PATH = path.resolve(process.cwd(), 'firestore.rules');
@@ -1106,5 +1114,1005 @@ describe('OrderFlow Pro — Phase 1 Hardened Firestore Security Rules Suite', ()
       );
     });
   });
+
+  describe('5. Hardware V2 & MRP Stage 6 RBAC, Financial Least Privilege & Immutability', () => {
+    function buildPerms(enabled: ReadonlyArray<string>): Record<string, boolean> {
+      const base: Record<string, boolean> = {};
+      for (const k of ALL_HARDWARE_PERMISSION_KEYS) {
+        base[k] = enabled.includes(k);
+      }
+      return base;
+    }
+
+    async function seedHardwareBaseline() {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adminDb = ctx.firestore();
+        const nowIso = '2026-12-01T10:00:00Z';
+
+        // Grant Hardware capabilities to specific non-admin test actors:
+        // - polishPerson: dashboard.view ONLY (zero financial / ledger / raw master reads)
+        // - qcStaff: purchases.view + items.view (scoped to PURCHASE ledger entries)
+        // - woodManager: delegated permissions.manage + items.view + items.manage + purchases.create + issues.create
+        // - cncManager: issues.create + returns.create (NO override_negative)
+        await setDoc(doc(adminDb, 'mrp_hardware_permissions', ACTORS.polishPerson.userId), {
+          id: ACTORS.polishPerson.userId,
+          user_id: ACTORS.polishPerson.userId,
+          status: 'ACTIVE',
+          preset: 'custom',
+          permissions: buildPerms(['dashboard.view']),
+          version: 1,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+          updated_by_auth_uid: ACTORS.superAdmin.uid,
+          updated_by_name: ACTORS.superAdmin.name,
+          reason: 'Dashboard only user',
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_permissions', ACTORS.qcStaff.userId), {
+          id: ACTORS.qcStaff.userId,
+          user_id: ACTORS.qcStaff.userId,
+          status: 'ACTIVE',
+          preset: 'custom',
+          permissions: buildPerms(['items.view', 'purchases.view']),
+          version: 1,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+          updated_by_auth_uid: ACTORS.superAdmin.uid,
+          updated_by_name: ACTORS.superAdmin.name,
+          reason: 'Purchases viewer',
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_permissions', ACTORS.woodManager.userId), {
+          id: ACTORS.woodManager.userId,
+          user_id: ACTORS.woodManager.userId,
+          status: 'ACTIVE',
+          preset: 'custom',
+          permissions: buildPerms([
+            'permissions.manage',
+            'items.view',
+            'items.manage',
+            'purchases.view',
+            'purchases.create',
+            'issues.view',
+            'issues.create',
+          ]),
+          version: 1,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+          updated_by_auth_uid: ACTORS.superAdmin.uid,
+          updated_by_name: ACTORS.superAdmin.name,
+          reason: 'Delegated hardware permission manager',
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_permissions', ACTORS.cncManager.userId), {
+          id: ACTORS.cncManager.userId,
+          user_id: ACTORS.cncManager.userId,
+          status: 'ACTIVE',
+          preset: 'custom',
+          permissions: buildPerms(['items.view', 'issues.view', 'issues.create', 'returns.view', 'returns.create']),
+          version: 1,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+          updated_by_auth_uid: ACTORS.superAdmin.uid,
+          updated_by_name: ACTORS.superAdmin.name,
+          reason: 'Storekeeper issue/return without negative override',
+        });
+
+        // Seed Hardware Master Item, SKU Reservation, Supplier, Purchase Batch, Issue Allocation, Job, Ledger & Permission Log
+        await setDoc(doc(adminDb, 'mrp_hardware', 'hw_hinge_1'), {
+          id: 'hw_hinge_1',
+          name: 'Soft Close Hinge 110',
+          category: 'Hinges',
+          item_code: 'HNG-110',
+          item_code_normalized: 'HNG-110',
+          unit: 'pcs',
+          low_threshold: 10,
+          available_stock: 20,
+          reserved_stock: 4,
+          unit_cost: 120,
+          avg_unit_cost: 120,
+          stock_value: 2400,
+          supplier: 'Hettich India',
+          first_purchase_rate: 120,
+          previous_purchase_rate: null,
+          latest_unit_cost: 120,
+          latest_purchase_date: '2026-12-01',
+          purchase_count: 1,
+          opening_qty: 0,
+          purchased_qty: 25,
+          issued_qty: 5,
+          returned_qty: 0,
+          adjusted_qty: 0,
+          ledger_sequence: 2,
+          last_ledger_tx_id: 'tx_iss_seed_1',
+          ledger_migrated: true,
+          is_archived: false,
+          created_at: nowIso,
+          created_by: ACTORS.superAdmin.userId,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_item_codes', 'HNG-110'), {
+          id: 'HNG-110',
+          item_code: 'HNG-110',
+          item_code_normalized: 'HNG-110',
+          item_id: 'hw_hinge_1',
+          active: true,
+          created_at: nowIso,
+          created_by: ACTORS.superAdmin.userId,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_jobs', 'hwjob_ord_1'), {
+          id: 'hwjob_ord_1',
+          job_number: 'J-001',
+          order_id: 'ord_1',
+          order_doc_id: 'ord_1',
+          order_line_id: 'ord_1',
+          article_no: 'ART-001',
+          customer_id: 'cust_1',
+          customer_name: 'Rajesh Sharma',
+          product_name: 'Wood Dining Table',
+          quantity_units: 1,
+          selling_price: 55000,
+          selling_price_source: 'order_total_amount',
+          issued_qty_total: 5,
+          returned_qty_total: 0,
+          net_qty_total: 5,
+          issued_cost_total: 600,
+          returned_cost_total: 0,
+          net_hardware_cost: 600,
+          status: 'Active',
+          review_required: false,
+          last_ledger_tx_id: 'tx_iss_seed_1',
+          created_at: nowIso,
+          created_by: ACTORS.superAdmin.userId,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_ledger', 'tx_pur_seed_1'), {
+          id: 'tx_pur_seed_1',
+          item_id: 'hw_hinge_1',
+          item_code: 'HNG-110',
+          item_name: 'Soft Close Hinge 110',
+          tx_type: 'PURCHASE',
+          ledger_sequence: 1,
+          transaction_date: '2026-12-01',
+          quantity: 25,
+          signed_quantity: 25,
+          unit_cost: 120,
+          total_cost_excl_gst: 3000,
+          gst_percent: 18,
+          gst_amount: 540,
+          total_incl_gst: 3540,
+          stock_before: 0,
+          stock_after: 25,
+          avg_cost_before: 0,
+          avg_cost_after: 120,
+          stock_value_before: 0,
+          stock_value_after: 3000,
+          created_at: nowIso,
+          created_by: ACTORS.superAdmin.userId,
+          created_by_name: ACTORS.superAdmin.name,
+          created_by_role: ACTORS.superAdmin.role,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_ledger', 'tx_iss_seed_1'), {
+          id: 'tx_iss_seed_1',
+          item_id: 'hw_hinge_1',
+          item_code: 'HNG-110',
+          item_name: 'Soft Close Hinge 110',
+          tx_type: 'ISSUE',
+          ledger_sequence: 2,
+          transaction_date: '2026-12-01',
+          quantity: 5,
+          signed_quantity: -5,
+          unit_cost: 120,
+          total_cost_excl_gst: 600,
+          job_id: 'hwjob_ord_1',
+          job_number: 'J-001',
+          order_id: 'ord_1',
+          stock_before: 25,
+          stock_after: 20,
+          avg_cost_before: 120,
+          avg_cost_after: 120,
+          stock_value_before: 3000,
+          stock_value_after: 2400,
+          created_at: nowIso,
+          created_by: ACTORS.superAdmin.userId,
+          created_by_name: ACTORS.superAdmin.name,
+          created_by_role: ACTORS.superAdmin.role,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_issue_allocations', 'tx_iss_seed_1'), {
+          id: 'tx_iss_seed_1',
+          issue_tx_id: 'tx_iss_seed_1',
+          item_id: 'hw_hinge_1',
+          item_code: 'HNG-110',
+          item_name: 'Soft Close Hinge 110',
+          job_id: 'hwjob_ord_1',
+          job_number: 'J-001',
+          order_id: 'ord_1',
+          issued_quantity: 5,
+          returned_quantity: 0,
+          remaining_returnable_quantity: 5,
+          locked_unit_cost: 120,
+          is_reversed: false,
+          last_tx_id: 'tx_iss_seed_1',
+          created_at: nowIso,
+          created_by: ACTORS.superAdmin.userId,
+          updated_at: nowIso,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_hardware_permission_logs', 'hwperm_log_seed_1'), {
+          id: 'hwperm_log_seed_1',
+          target_user_id: ACTORS.polishPerson.userId,
+          target_user_name: ACTORS.polishPerson.name,
+          target_user_email: ACTORS.polishPerson.email,
+          actor_user_id: ACTORS.superAdmin.userId,
+          actor_auth_uid: ACTORS.superAdmin.uid,
+          actor_name: ACTORS.superAdmin.name,
+          preset_before: 'none',
+          preset_after: 'custom',
+          permissions_before: buildPerms([]),
+          permissions_after: buildPerms(['dashboard.view']),
+          changed_keys: [{ key: 'dashboard.view', from: false, to: true }],
+          version_before: 0,
+          version_after: 1,
+          reason: 'Initial seed',
+          created_at: nowIso,
+        });
+
+        await setDoc(doc(adminDb, 'mrp_consumption_logs', 'con_seed_1'), {
+          id: 'con_seed_1',
+          itemName: 'Teak Board',
+          quantityConsumed: 2,
+          unit: 'pcs',
+          orderArticleNo: 'ART-001',
+          timestamp: nowIso,
+        });
+      });
+    }
+
+    it('blocks unauthenticated and non-Hardware staff from all mrp_hardware* collections', async () => {
+      await seedHardwareBaseline();
+      const unauthDb = testEnv.unauthenticatedContext().firestore();
+      const carpDb = getActorDb(ACTORS.carpenter);
+
+      for (const db of [unauthDb, carpDb]) {
+        await assertFails(getDoc(doc(db, 'mrp_hardware', 'hw_hinge_1')));
+        await assertFails(getDocs(collection(db, 'mrp_hardware')));
+        await assertFails(getDoc(doc(db, 'mrp_hardware_ledger', 'tx_pur_seed_1')));
+        await assertFails(getDoc(doc(db, 'mrp_hardware_jobs', 'hwjob_ord_1')));
+        await assertFails(getDoc(doc(db, 'mrp_hardware_permissions', ACTORS.polishPerson.userId)));
+        await assertFails(getDoc(doc(db, 'mrp_hardware_permission_logs', 'hwperm_log_seed_1')));
+      }
+    });
+
+    it('enforces Dashboard Financial Least Privilege and preserves /userAuthMap list Admin-only isolation', async () => {
+      await seedHardwareBaseline();
+      const dashOnlyDb = getActorDb(ACTORS.polishPerson);
+      const delegatedMgrDb = getActorDb(ACTORS.woodManager);
+
+      // dashboard.view-only user CANNOT read raw mrp_hardware, mrp_hardware_ledger, mrp_hardware_jobs, or /userAuthMap
+      await assertFails(getDoc(doc(dashOnlyDb, 'mrp_hardware', 'hw_hinge_1')));
+      await assertFails(getDocs(collection(dashOnlyDb, 'mrp_hardware')));
+      await assertFails(getDoc(doc(dashOnlyDb, 'mrp_hardware_ledger', 'tx_pur_seed_1')));
+      await assertFails(getDocs(collection(dashOnlyDb, 'mrp_hardware_ledger')));
+      await assertFails(getDoc(doc(dashOnlyDb, 'mrp_hardware_jobs', 'hwjob_ord_1')));
+      await assertFails(getDocs(collection(dashOnlyDb, 'mrp_hardware_jobs')));
+      await assertFails(getDocs(collection(dashOnlyDb, 'userAuthMap')));
+
+      // Delegated permissions.manage user CANNOT list /userAuthMap, but CAN read mrp_hardware_permissions + own authMap
+      await assertFails(getDocs(collection(delegatedMgrDb, 'userAuthMap')));
+      await assertSucceeds(getDoc(doc(delegatedMgrDb, 'userAuthMap', ACTORS.woodManager.uid)));
+      await assertSucceeds(getDocs(collection(delegatedMgrDb, 'mrp_hardware_permissions')));
+      await assertSucceeds(getDocs(collection(delegatedMgrDb, 'mrp_hardware_permission_logs')));
+    });
+
+    it('enforces scoped mrp_hardware_ledger read queries and blocks unrestricted ledger scans', async () => {
+      await seedHardwareBaseline();
+      const purViewerDb = getActorDb(ACTORS.qcStaff);
+      const issWorkerDb = getActorDb(ACTORS.cncManager);
+
+      // purchases.view user CANNOT scan entire ledger or read ISSUE docs
+      await assertFails(getDocs(collection(purViewerDb, 'mrp_hardware_ledger')));
+      await assertFails(getDoc(doc(purViewerDb, 'mrp_hardware_ledger', 'tx_iss_seed_1')));
+      await assertSucceeds(getDoc(doc(purViewerDb, 'mrp_hardware_ledger', 'tx_pur_seed_1')));
+      await assertSucceeds(
+        getDocs(
+          query(
+            collection(purViewerDb, 'mrp_hardware_ledger'),
+            where('tx_type', '==', 'PURCHASE'),
+            orderBy('created_at', 'desc'),
+            limit(50)
+          )
+        )
+      );
+
+      // issues.view user CANNOT read PURCHASE docs, CAN query ISSUE docs
+      await assertFails(getDoc(doc(issWorkerDb, 'mrp_hardware_ledger', 'tx_pur_seed_1')));
+      await assertSucceeds(getDoc(doc(issWorkerDb, 'mrp_hardware_ledger', 'tx_iss_seed_1')));
+      await assertSucceeds(
+        getDocs(
+          query(
+            collection(issWorkerDb, 'mrp_hardware_ledger'),
+            where('tx_type', '==', 'ISSUE'),
+            orderBy('created_at', 'desc'),
+            limit(50)
+          )
+        )
+      );
+    });
+
+    it('enforces append-only immutability on ledgers, permission logs, and consumption logs', async () => {
+      await seedHardwareBaseline();
+      const superDb = getActorDb(ACTORS.superAdmin);
+      const adminDb = getActorDb(ACTORS.admin);
+
+      await assertFails(updateDoc(doc(superDb, 'mrp_hardware_ledger', 'tx_pur_seed_1'), { unit_cost: 1 }));
+      await assertFails(deleteDoc(doc(superDb, 'mrp_hardware_ledger', 'tx_pur_seed_1')));
+      await assertFails(updateDoc(doc(superDb, 'mrp_hardware_permission_logs', 'hwperm_log_seed_1'), { reason: 'tampered' }));
+      await assertFails(deleteDoc(doc(superDb, 'mrp_hardware_permission_logs', 'hwperm_log_seed_1')));
+      await assertFails(updateDoc(doc(adminDb, 'mrp_consumption_logs', 'con_seed_1'), { quantityConsumed: 99 }));
+    });
+
+    it('blocks direct BOM available_stock/reserved_stock tampering and enforces atomic ledger transactions & negative override rules', async () => {
+      await seedHardwareBaseline();
+      const workerDb = getActorDb(ACTORS.cncManager); // issues.create without override_negative
+      const mgrDb = getActorDb(ACTORS.woodManager); // items.manage + purchases.create + issues.create
+      const superDb = getActorDb(ACTORS.superAdmin);
+      const nowIso = '2026-12-02T10:00:00Z';
+
+      // 1. Direct stock / reserved_stock updates on mrp_hardware MUST FAIL (Legacy BOM bypass blocked)
+      await assertFails(
+        updateDoc(doc(workerDb, 'mrp_hardware', 'hw_hinge_1'), {
+          available_stock: 10,
+          updated_at: nowIso,
+          updated_by: ACTORS.cncManager.userId,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(mgrDb, 'mrp_hardware', 'hw_hinge_1'), {
+          reserved_stock: 10,
+          updated_at: nowIso,
+          updated_by: ACTORS.woodManager.userId,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(superDb, 'mrp_hardware', 'hw_hinge_1'), {
+          available_stock: 500,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+        })
+      );
+
+      // 2. items.manage metadata-only update SUCCEEDS when stock fields are untouched
+      await assertSucceeds(
+        updateDoc(doc(mgrDb, 'mrp_hardware', 'hw_hinge_1'), {
+          low_threshold: 15,
+          updated_at: nowIso,
+          updated_by: ACTORS.woodManager.userId,
+        })
+      );
+
+      // 3. Negative-stock ISSUE without issues.override_negative MUST FAIL even with atomic ledger docs
+      const negIssueFailBatch = writeBatch(workerDb);
+      negIssueFailBatch.set(doc(workerDb, 'mrp_hardware_ledger', 'tx_iss_neg_fail'), {
+        id: 'tx_iss_neg_fail',
+        item_id: 'hw_hinge_1',
+        item_code: 'HNG-110',
+        item_name: 'Soft Close Hinge 110',
+        tx_type: 'ISSUE',
+        ledger_sequence: 3,
+        transaction_date: '2026-12-02',
+        quantity: 30,
+        signed_quantity: -30,
+        unit_cost: 120,
+        total_cost_excl_gst: 3600,
+        job_id: 'hwjob_ord_1',
+        job_number: 'J-001',
+        order_id: 'ord_1',
+        negative_stock_override: true,
+        override_reason: 'Attempting negative without cap',
+        stock_before: 20,
+        stock_after: -10,
+        avg_cost_before: 120,
+        avg_cost_after: 120,
+        stock_value_before: 2400,
+        stock_value_after: 0,
+        created_at: nowIso,
+        created_by: ACTORS.cncManager.userId,
+        created_by_name: ACTORS.cncManager.name,
+        created_by_role: ACTORS.cncManager.role,
+      });
+      negIssueFailBatch.set(doc(workerDb, 'mrp_hardware_issue_allocations', 'tx_iss_neg_fail'), {
+        id: 'tx_iss_neg_fail',
+        issue_tx_id: 'tx_iss_neg_fail',
+        item_id: 'hw_hinge_1',
+        item_code: 'HNG-110',
+        item_name: 'Soft Close Hinge 110',
+        job_id: 'hwjob_ord_1',
+        job_number: 'J-001',
+        order_id: 'ord_1',
+        issued_quantity: 30,
+        returned_quantity: 0,
+        remaining_returnable_quantity: 30,
+        locked_unit_cost: 120,
+        is_reversed: false,
+        last_tx_id: 'tx_iss_neg_fail',
+        created_at: nowIso,
+        created_by: ACTORS.cncManager.userId,
+        updated_at: nowIso,
+      });
+      negIssueFailBatch.update(doc(workerDb, 'mrp_hardware', 'hw_hinge_1'), {
+        available_stock: -10,
+        stock_value: 0,
+        issued_qty: 35,
+        ledger_sequence: 3,
+        last_ledger_tx_id: 'tx_iss_neg_fail',
+        updated_at: nowIso,
+        updated_by: ACTORS.cncManager.userId,
+      });
+      negIssueFailBatch.update(doc(workerDb, 'mrp_hardware_jobs', 'hwjob_ord_1'), {
+        issued_qty_total: 35,
+        net_qty_total: 35,
+        issued_cost_total: 4200,
+        net_hardware_cost: 4200,
+        last_ledger_tx_id: 'tx_iss_neg_fail',
+        updated_at: nowIso,
+        updated_by: ACTORS.cncManager.userId,
+      });
+      await assertFails(negIssueFailBatch.commit());
+
+      // 4. Atomic multi-line same-item PURCHASE invoice batch SUCCEEDS under real Firestore rules
+      const multiBatch = writeBatch(mgrDb);
+      multiBatch.set(doc(mgrDb, 'mrp_hardware_purchase_batches', 'batch_multi_1'), {
+        id: 'batch_multi_1',
+        invoice_no: 'INV-100',
+        transaction_date: '2026-12-02',
+        tx_ids: ['tx_pur_b1', 'tx_pur_b2'],
+        item_ids: ['hw_hinge_1'],
+        line_count: 2,
+        taxable_total: 2000,
+        gst_total: 360,
+        total_incl_gst: 2360,
+        status: 'Posted',
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        created_by_name: ACTORS.woodManager.name,
+      });
+      multiBatch.set(doc(mgrDb, 'mrp_hardware_ledger', 'tx_pur_b1'), {
+        id: 'tx_pur_b1',
+        item_id: 'hw_hinge_1',
+        item_code: 'HNG-110',
+        item_name: 'Soft Close Hinge 110',
+        tx_type: 'PURCHASE',
+        ledger_sequence: 3,
+        transaction_date: '2026-12-02',
+        quantity: 10,
+        signed_quantity: 10,
+        unit_cost: 100,
+        total_cost_excl_gst: 1000,
+        gst_percent: 18,
+        gst_amount: 180,
+        total_incl_gst: 1180,
+        invoice_batch_id: 'batch_multi_1',
+        invoice_no: 'INV-100',
+        stock_before: 20,
+        stock_after: 30,
+        avg_cost_before: 120,
+        avg_cost_after: 113.3333,
+        stock_value_before: 2400,
+        stock_value_after: 3400,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        created_by_name: ACTORS.woodManager.name,
+        created_by_role: ACTORS.woodManager.role,
+      });
+      multiBatch.set(doc(mgrDb, 'mrp_hardware_ledger', 'tx_pur_b2'), {
+        id: 'tx_pur_b2',
+        item_id: 'hw_hinge_1',
+        item_code: 'HNG-110',
+        item_name: 'Soft Close Hinge 110',
+        tx_type: 'PURCHASE',
+        ledger_sequence: 4,
+        transaction_date: '2026-12-02',
+        quantity: 10,
+        signed_quantity: 10,
+        unit_cost: 100,
+        total_cost_excl_gst: 1000,
+        gst_percent: 18,
+        gst_amount: 180,
+        total_incl_gst: 1180,
+        invoice_batch_id: 'batch_multi_1',
+        invoice_no: 'INV-100',
+        stock_before: 30,
+        stock_after: 40,
+        avg_cost_before: 113.3333,
+        avg_cost_after: 110,
+        stock_value_before: 3400,
+        stock_value_after: 4400,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        created_by_name: ACTORS.woodManager.name,
+        created_by_role: ACTORS.woodManager.role,
+      });
+      multiBatch.update(doc(mgrDb, 'mrp_hardware', 'hw_hinge_1'), {
+        available_stock: 40,
+        stock_value: 4400,
+        avg_unit_cost: 110,
+        unit_cost: 110,
+        purchased_qty: 45,
+        purchase_count: 3,
+        latest_unit_cost: 100,
+        ledger_sequence: 4,
+        last_ledger_tx_id: 'tx_pur_b2',
+        updated_at: nowIso,
+        updated_by: ACTORS.woodManager.userId,
+      });
+      await assertSucceeds(multiBatch.commit());
+    });
+
+    it('allows verified manager to set ONLY order review flags on mrp_hardware_jobs without general job read/write access', async () => {
+      await seedHardwareBaseline();
+      const mgrDb = getActorDb(ACTORS.manager); // No Hardware permissions assigned
+      const carpDb = getActorDb(ACTORS.carpenter);
+      const nowIso = '2026-12-02T11:00:00Z';
+
+      // Manager without jobs.view CANNOT read mrp_hardware_jobs or change job status/costs
+      await assertFails(getDoc(doc(mgrDb, 'mrp_hardware_jobs', 'hwjob_ord_1')));
+      await assertFails(getDocs(collection(mgrDb, 'mrp_hardware_jobs')));
+      await assertFails(
+        updateDoc(doc(mgrDb, 'mrp_hardware_jobs', 'hwjob_ord_1'), {
+          status: 'Completed',
+          updated_at: nowIso,
+          updated_by: ACTORS.manager.userId,
+        })
+      );
+
+      // Manager CAN flag linked job with ONLY review_required/review_reason/updated_at/updated_by
+      await assertSucceeds(
+        updateDoc(doc(mgrDb, 'mrp_hardware_jobs', 'hwjob_ord_1'), {
+          review_required: true,
+          review_reason: 'Linked Order ART-001 was moved to Trash',
+          updated_at: nowIso,
+          updated_by: ACTORS.manager.userId,
+        })
+      );
+
+      // Non-manager staff (carpenter) CANNOT flag jobs
+      await assertFails(
+        updateDoc(doc(carpDb, 'mrp_hardware_jobs', 'hwjob_ord_1'), {
+          review_required: true,
+          review_reason: 'Unauthorized flag attempt',
+          updated_at: nowIso,
+          updated_by: ACTORS.carpenter.userId,
+        })
+      );
+    });
+
+    it('enforces 28-capability permission governance, Super Admin immutability, no self-mutation/delegation, and auditLogs request.time', async () => {
+      await seedHardwareBaseline();
+      const delegatedDb = getActorDb(ACTORS.woodManager);
+      const superDb = getActorDb(ACTORS.superAdmin);
+      const nowIso = '2026-12-02T12:00:00Z';
+
+      // 1. Even Super Admin CANNOT write a permission profile targeting Super Admin / Owner
+      await assertFails(
+        setDoc(doc(superDb, 'mrp_hardware_permissions', ACTORS.owner.userId), {
+          id: ACTORS.owner.userId,
+          user_id: ACTORS.owner.userId,
+          status: 'ACTIVE',
+          preset: 'none',
+          permissions: buildPresetHardwarePermissions('none'),
+          version: 1,
+          updated_at: nowIso,
+          updated_by: ACTORS.superAdmin.userId,
+          updated_by_auth_uid: ACTORS.superAdmin.uid,
+          updated_by_name: ACTORS.superAdmin.name,
+          reason: 'Should fail on owner',
+        })
+      );
+
+      // 2. Delegated permissions.manage user CANNOT self-mutate
+      await assertFails(
+        updateDoc(doc(delegatedDb, 'mrp_hardware_permissions', ACTORS.woodManager.userId), {
+          version: 2,
+          permissions: buildPerms(['permissions.manage', 'reversals.execute']),
+          updated_at: nowIso,
+          reason: 'Self escalation attempt',
+        })
+      );
+
+      // 3. Delegated permissions.manage user CANNOT grant permissions.manage or out-of-scope capability (reversals.execute)
+      await assertFails(
+        updateDoc(doc(delegatedDb, 'mrp_hardware_permissions', ACTORS.polishPerson.userId), {
+          version: 2,
+          permissions: buildPerms(['dashboard.view', 'permissions.manage']),
+          updated_at: nowIso,
+          updated_by: ACTORS.woodManager.userId,
+          updated_by_auth_uid: ACTORS.woodManager.uid,
+          updated_by_name: ACTORS.woodManager.name,
+          reason: 'Delegation escalation attempt',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(delegatedDb, 'mrp_hardware_permissions', ACTORS.polishPerson.userId), {
+          version: 2,
+          permissions: buildPerms(['dashboard.view', 'reversals.execute']),
+          updated_at: nowIso,
+          updated_by: ACTORS.woodManager.userId,
+          updated_by_auth_uid: ACTORS.woodManager.uid,
+          updated_by_name: ACTORS.woodManager.name,
+          reason: 'Out-of-scope capability grant',
+        })
+      );
+
+      // 4. Delegated manager CAN grant in-scope capabilities atomically with permissionLog + auditLogs(serverTimestamp) + activityTimeline(CREATE)
+      const nextPerms = buildPerms(['items.view', 'purchases.create']);
+      const validCreateBatch = writeBatch(delegatedDb);
+      validCreateBatch.set(doc(delegatedDb, 'mrp_hardware_permissions', ACTORS.carpenter.userId), {
+        id: ACTORS.carpenter.userId,
+        user_id: ACTORS.carpenter.userId,
+        status: 'ACTIVE',
+        preset: 'custom',
+        permissions: nextPerms,
+        version: 1,
+        updated_at: nowIso,
+        updated_at_server: serverTimestamp(),
+        updated_by: ACTORS.woodManager.userId,
+        updated_by_auth_uid: ACTORS.woodManager.uid,
+        updated_by_name: ACTORS.woodManager.name,
+        reason: 'In-scope store intake grant',
+      });
+      validCreateBatch.set(doc(delegatedDb, 'mrp_hardware_permission_logs', 'hwperm_log_valid_1'), {
+        id: 'hwperm_log_valid_1',
+        target_user_id: ACTORS.carpenter.userId,
+        target_user_name: ACTORS.carpenter.name,
+        target_user_email: ACTORS.carpenter.email,
+        actor_user_id: ACTORS.woodManager.userId,
+        actor_auth_uid: ACTORS.woodManager.uid,
+        actor_name: ACTORS.woodManager.name,
+        preset_before: 'none',
+        preset_after: 'custom',
+        permissions_before: buildPerms([]),
+        permissions_after: nextPerms,
+        changed_keys: [
+          { key: 'items.view', from: false, to: true },
+          { key: 'purchases.create', from: false, to: true },
+        ],
+        version_before: 0,
+        version_after: 1,
+        reason: 'In-scope store intake grant',
+        created_at: nowIso,
+        created_at_server: serverTimestamp(),
+      });
+      validCreateBatch.set(doc(delegatedDb, 'auditLogs', 'audit_hwperm_valid_1'), {
+        id: 'audit_hwperm_valid_1',
+        event_type: 'PERMISSION_CHANGED',
+        user_id: ACTORS.woodManager.userId,
+        user_email: ACTORS.woodManager.email,
+        user_role: ACTORS.woodManager.role,
+        target_resource: `mrp_hardware_permissions/${ACTORS.carpenter.userId}`,
+        details: 'Granted items.view and purchases.create within delegated scope',
+        timestamp: serverTimestamp(),
+      });
+      validCreateBatch.set(
+        doc(delegatedDb, 'activityTimeline', 'act_hwperm_create_1'),
+        buildActivityDoc(ACTORS.woodManager, {
+          id: 'act_hwperm_create_1',
+          module: 'mrp',
+          action: 'CREATE',
+          entityType: 'mrp_hardware_permissions',
+          entityId: ACTORS.carpenter.userId,
+          entityLabel: ACTORS.carpenter.name,
+          summary: 'Granted in-scope hardware capabilities',
+          proof: {
+            collection: 'mrp_hardware_permissions',
+            documentId: ACTORS.carpenter.userId,
+          },
+        })
+      );
+      await assertSucceeds(validCreateBatch.commit());
+    });
+  });
+
+  // ==========================================================================
+  // 6. WOOD V2 & BOM RBAC, LEDGER IMMUTABILITY & SCHEMA ENFORCEMENT
+  // ==========================================================================
+  describe('6. Wood V2 & BOM RBAC, Ledger Immutability & Schema Enforcement', () => {
+    it('allows verified Wood Operators (wood_tab_manager / manager / admin) to create Wood SKU with atomic OPENING ledger, record purchase, reserve/consume/return, and save BOM', async () => {
+      await seedBaselineData();
+      const woodMgrDb = getActorDb(ACTORS.woodManager);
+      const nowIso = '2026-12-03T10:00:00Z';
+      const today = '2026-12-03';
+
+      // 1. Atomic Create Wood SKU + OPENING ledger + activity proof
+      const createBatch = writeBatch(woodMgrDb);
+      createBatch.set(doc(woodMgrDb, 'mrp_wood', 'wd_item_1'), {
+        id: 'wd_item_1',
+        name: '18mm Marine Plywood',
+        category: 'Plywood',
+        item_code: 'PLY-18-MAR',
+        item_code_normalized: 'PLY-18-MAR',
+        thickness: '18mm',
+        grade: 'IS:710',
+        unit: 'sheets',
+        low_threshold: 5,
+        available_stock: 10,
+        reserved_stock: 0,
+        unit_cost: 2200,
+        avg_unit_cost: 2200,
+        stock_value: 22000,
+        supplier: 'Century Ply',
+        purchase_count: 0,
+        opening_qty: 10,
+        purchased_qty: 0,
+        consumed_qty: 0,
+        returned_qty: 0,
+        adjusted_qty: 0,
+        ledger_sequence: 1,
+        last_ledger_tx_id: 'wd_open_wd_item_1',
+        ledger_migrated: true,
+        is_archived: false,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        updated_at: nowIso,
+        updated_by: ACTORS.woodManager.userId,
+      });
+      createBatch.set(doc(woodMgrDb, 'mrp_wood_ledger', 'wd_open_wd_item_1'), {
+        id: 'wd_open_wd_item_1',
+        item_id: 'wd_item_1',
+        item_code: 'PLY-18-MAR',
+        item_name: '18mm Marine Plywood',
+        tx_type: 'OPENING',
+        ledger_sequence: 1,
+        transaction_date: today,
+        quantity: 10,
+        signed_quantity: 10,
+        unit_cost: 2200,
+        total_cost_excl_gst: 22000,
+        stock_before: 0,
+        stock_after: 10,
+        avg_cost_before: 0,
+        avg_cost_after: 2200,
+        stock_value_before: 0,
+        stock_value_after: 22000,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        created_by_name: ACTORS.woodManager.name,
+        created_by_role: ACTORS.woodManager.role,
+      });
+      createBatch.set(
+        doc(woodMgrDb, 'activityTimeline', 'act_wd_create_1'),
+        buildActivityDoc(ACTORS.woodManager, {
+          id: 'act_wd_create_1',
+          module: 'mrp',
+          action: 'CREATE',
+          entityType: 'mrp_wood',
+          entityId: 'wd_item_1',
+          entityLabel: '18mm Marine Plywood',
+          summary: 'Created Wood SKU',
+          proof: { collection: 'mrp_wood', documentId: 'wd_item_1' },
+        })
+      );
+      await assertSucceeds(createBatch.commit());
+
+      // 2. Save OrderFlow BOM record
+      const bomBatch = writeBatch(woodMgrDb);
+      bomBatch.set(doc(woodMgrDb, 'mrp_project_boms', 'ord_bom_1'), {
+        projectId: 'ord_bom_1',
+        order_id: 'ord_bom_1',
+        order_line_id: 'ord_bom_1',
+        article_no: 'ART-901',
+        items: [
+          {
+            id: 'bom_l_1',
+            material_id: 'wd_item_1',
+            name: '18mm Marine Plywood',
+            type: 'wood',
+            required_qty: 4,
+            unit: 'sheets',
+          },
+        ],
+        updated_at: nowIso,
+        updated_by: ACTORS.woodManager.userId,
+      });
+      bomBatch.set(
+        doc(woodMgrDb, 'activityTimeline', 'act_wd_bom_1'),
+        buildActivityDoc(ACTORS.woodManager, {
+          id: 'act_wd_bom_1',
+          module: 'mrp',
+          action: 'CREATE',
+          entityType: 'mrp_bom',
+          entityId: 'ord_bom_1',
+          entityLabel: 'ART-901',
+          summary: 'Saved project BOM',
+          proof: { collection: 'mrp_project_boms', documentId: 'ord_bom_1' },
+        })
+      );
+      await assertSucceeds(bomBatch.commit());
+
+      // 3. Atomic RESERVE against ledger + allocation + item
+      const resBatch = writeBatch(woodMgrDb);
+      resBatch.set(doc(woodMgrDb, 'mrp_wood_ledger', 'wdtx_res_1'), {
+        id: 'wdtx_res_1',
+        item_id: 'wd_item_1',
+        item_name: '18mm Marine Plywood',
+        tx_type: 'RESERVE',
+        ledger_sequence: 2,
+        transaction_date: today,
+        quantity: 4,
+        signed_quantity: 0,
+        reserved_delta: 4,
+        reserved_before: 0,
+        reserved_after: 4,
+        unit_cost: 2200,
+        total_cost_excl_gst: 8800,
+        order_id: 'ord_bom_1',
+        order_line_id: 'ord_bom_1',
+        article_no: 'ART-901',
+        allocation_id: 'wdalloc_ord_bom_1',
+        stock_before: 10,
+        stock_after: 10,
+        avg_cost_before: 2200,
+        avg_cost_after: 2200,
+        stock_value_before: 22000,
+        stock_value_after: 22000,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        created_by_name: ACTORS.woodManager.name,
+        created_by_role: ACTORS.woodManager.role,
+      });
+      resBatch.set(doc(woodMgrDb, 'mrp_wood_allocations', 'wdalloc_ord_bom_1'), {
+        id: 'wdalloc_ord_bom_1',
+        item_id: 'wd_item_1',
+        item_name: '18mm Marine Plywood',
+        order_id: 'ord_bom_1',
+        order_line_id: 'ord_bom_1',
+        article_no: 'ART-901',
+        reserved_quantity: 4,
+        issued_quantity: 0,
+        returned_quantity: 0,
+        remaining_returnable_quantity: 0,
+        locked_unit_cost: 2200,
+        is_reversed: false,
+        last_tx_id: 'wdtx_res_1',
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        updated_at: nowIso,
+      });
+      resBatch.update(doc(woodMgrDb, 'mrp_wood', 'wd_item_1'), {
+        reserved_stock: 4,
+        ledger_sequence: 2,
+        last_ledger_tx_id: 'wdtx_res_1',
+        updated_at: nowIso,
+        updated_by: ACTORS.woodManager.userId,
+      });
+      await assertSucceeds(resBatch.commit());
+    });
+
+    it('blocks unauthorized roles (carpenter / cnc_operator), unledgered stock/reserved tampering, ledger mutation, and non-Admin REVERSAL', async () => {
+      await seedBaselineData();
+      const woodMgrDb = getActorDb(ACTORS.woodManager);
+      const carpDb = getActorDb(ACTORS.carpenter);
+      const opDb = getActorDb(ACTORS.cncOperatorSwapnil);
+      const adminDb = getActorDb(ACTORS.admin);
+      const nowIso = '2026-12-03T10:00:00Z';
+      const today = '2026-12-03';
+
+      // Seed valid Wood V2 item via woodManager
+      const seedBatch = writeBatch(woodMgrDb);
+      seedBatch.set(doc(woodMgrDb, 'mrp_wood', 'wd_item_sec'), {
+        id: 'wd_item_sec',
+        name: '12mm HDHMR Board',
+        category: 'HDHMR',
+        thickness: '12mm',
+        grade: 'Action TESA',
+        unit: 'sheets',
+        low_threshold: 5,
+        available_stock: 10,
+        reserved_stock: 0,
+        unit_cost: 1500,
+        avg_unit_cost: 1500,
+        stock_value: 15000,
+        ledger_sequence: 1,
+        last_ledger_tx_id: 'wd_open_wd_item_sec',
+        ledger_migrated: true,
+        is_archived: false,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        updated_at: nowIso,
+        updated_by: ACTORS.woodManager.userId,
+      });
+      seedBatch.set(doc(woodMgrDb, 'mrp_wood_ledger', 'wd_open_wd_item_sec'), {
+        id: 'wd_open_wd_item_sec',
+        item_id: 'wd_item_sec',
+        item_name: '12mm HDHMR Board',
+        tx_type: 'OPENING',
+        ledger_sequence: 1,
+        transaction_date: today,
+        quantity: 10,
+        signed_quantity: 10,
+        unit_cost: 1500,
+        total_cost_excl_gst: 15000,
+        stock_before: 0,
+        stock_after: 10,
+        avg_cost_before: 0,
+        avg_cost_after: 1500,
+        stock_value_before: 0,
+        stock_value_after: 15000,
+        created_at: nowIso,
+        created_by: ACTORS.woodManager.userId,
+        created_by_name: ACTORS.woodManager.name,
+        created_by_role: ACTORS.woodManager.role,
+      });
+      await assertSucceeds(seedBatch.commit());
+
+      // 1. Carpenter & CNC Operator cannot mutate Wood or BOM or read Wood ledger
+      await assertFails(getDocs(collection(carpDb, 'mrp_wood_ledger')));
+      await assertFails(getDocs(collection(opDb, 'mrp_wood')));
+      await assertFails(
+        setDoc(doc(carpDb, 'mrp_project_boms', 'ord_carp_forged'), {
+          projectId: 'ord_carp_forged',
+          items: [],
+        })
+      );
+
+      // 2. Even Wood Manager cannot directly tamper available_stock or reserved_stock without a matching ledger doc
+      await assertFails(
+        updateDoc(doc(woodMgrDb, 'mrp_wood', 'wd_item_sec'), {
+          available_stock: 999,
+          updated_at: nowIso,
+          updated_by: ACTORS.woodManager.userId,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(woodMgrDb, 'mrp_wood', 'wd_item_sec'), {
+          reserved_stock: 5,
+          updated_at: nowIso,
+          updated_by: ACTORS.woodManager.userId,
+        })
+      );
+
+      // 3. Immutable Wood ledger blocks update & delete even for Admin
+      await assertFails(
+        updateDoc(doc(adminDb, 'mrp_wood_ledger', 'wd_open_wd_item_sec'), { unit_cost: 1 })
+      );
+      await assertFails(deleteDoc(doc(adminDb, 'mrp_wood_ledger', 'wd_open_wd_item_sec')));
+
+      // 4. Non-Admin Wood Manager cannot post REVERSAL entries; Admin CAN post REVERSAL
+      await assertFails(
+        setDoc(doc(woodMgrDb, 'mrp_wood_ledger', 'wdrev_forged_1'), {
+          id: 'wdrev_forged_1',
+          item_id: 'wd_item_sec',
+          item_name: '12mm HDHMR Board',
+          tx_type: 'REVERSAL',
+          ledger_sequence: 2,
+          transaction_date: today,
+          quantity: 10,
+          signed_quantity: -10,
+          unit_cost: 1500,
+          total_cost_excl_gst: 15000,
+          reversed_tx_id: 'wd_open_wd_item_sec',
+          reversed_tx_type: 'ADJUSTMENT',
+          reversal_reason: 'Unauthorized reversal attempt',
+          stock_before: 10,
+          stock_after: 0,
+          avg_cost_before: 1500,
+          avg_cost_after: 0,
+          stock_value_before: 15000,
+          stock_value_after: 0,
+          created_at: nowIso,
+          created_by: ACTORS.woodManager.userId,
+          created_by_name: ACTORS.woodManager.name,
+          created_by_role: ACTORS.woodManager.role,
+        })
+      );
+    });
+  });
 });
+
 

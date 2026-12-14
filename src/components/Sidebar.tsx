@@ -4,7 +4,7 @@
  */
 
 import { User, HardwarePermissionsMap } from '../types';
-import { hasPermission, getRoleDisplayName } from '../permissions';
+import { hasPermission, isUserAuthorized, getRoleDisplayName, type AuthorizableUser } from '../permissions';
 import { isAdminRole } from './cncHelpers';
 import { hasAnyHardwareViewCapability } from './hardwarePermissions';
 import { motion } from 'motion/react';
@@ -71,29 +71,50 @@ export const ALL_NAV_ITEMS = [
 export const MANAGER_NAV_ORDER = ['crm', 'orders', 'create_order', 'detail_order_form'] as const;
 
 export function getNavItemsForUser(
-  role: string,
+  userOrRole: string | AuthorizableUser,
   hardwarePermissions?: HardwarePermissionsMap,
   hardwareIsSuperAdmin = false
 ) {
+  const userObj: AuthorizableUser | null =
+    typeof userOrRole === 'object' && userOrRole !== null ? userOrRole : null;
+  const role = typeof userOrRole === 'string' ? userOrRole : String(userObj?.role || '');
+  const canSeeTab = (tabId: string): boolean =>
+    userObj ? isUserAuthorized(userObj, tabId) : hasPermission(role, tabId);
+
   const canSeeHardware = hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
   const hardwareNav = ALL_NAV_ITEMS.find((item) => item.id === 'hardware');
 
-  // For workers (carpenter, polish_person, qc_staff), show their worker items (+ Hardware if explicitly granted)
+  // For workers (carpenter, polish_person, qc_staff), show their worker items (+ Hardware / custom granted tabs)
   if (['carpenter', 'polish_person', 'qc_staff'].includes(role)) {
-    const base = ALL_NAV_ITEMS.filter((item) => ['my_orders', 'profile'].includes(item.id));
+    const base = ALL_NAV_ITEMS.filter(
+      (item) =>
+        ['my_orders', 'profile'].includes(item.id) ||
+        (Boolean(userObj?.permissions?.length) && item.id !== 'hardware' && canSeeTab(item.id))
+    );
     return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
   }
-  // For manager specifically, preserve exact requested order: CRM -> Orders -> Work Order -> Detail Order Form (+ Hardware if granted)
+  // For manager specifically, preserve exact requested order: CRM -> Orders -> Work Order -> Detail Order Form (+ custom granted tabs / Hardware)
   if (role === 'manager') {
     const base = MANAGER_NAV_ORDER
       .map((id) => ALL_NAV_ITEMS.find((item) => item.id === id))
-      .filter((item): item is typeof ALL_NAV_ITEMS[number] => Boolean(item && hasPermission(role, item.id)));
-    return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
+      .filter((item): item is typeof ALL_NAV_ITEMS[number] => Boolean(item && canSeeTab(item.id)));
+    const customExtras = userObj?.permissions?.length
+      ? ALL_NAV_ITEMS.filter(
+          (item) =>
+            !MANAGER_NAV_ORDER.includes(item.id as (typeof MANAGER_NAV_ORDER)[number]) &&
+            item.id !== 'my_orders' &&
+            item.id !== 'profile' &&
+            item.id !== 'hardware' &&
+            canSeeTab(item.id)
+        )
+      : [];
+    const combined = [...base, ...customExtras];
+    return canSeeHardware && hardwareNav ? [...combined, hardwareNav] : combined;
   }
   // For admin, wood_tab_manager, and others, filter by permission (+ independent Hardware link if granted)
   const base = ALL_NAV_ITEMS.filter((item) => {
     if (item.id === 'my_orders' || item.id === 'profile' || item.id === 'hardware') return false;
-    return hasPermission(role, item.id);
+    return canSeeTab(item.id);
   });
   return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
 }
@@ -121,10 +142,10 @@ export default function Sidebar({
     }
   }, [confirmLogout]);
 
-  // Dynamically filter navigation links based on centralized RBAC permissions + independent Hardware capabilities
+  // Dynamically filter navigation links based on centralized RBAC permissions + custom user.permissions + Hardware capabilities
   const navItems = React.useMemo(
-    () => getNavItemsForUser(currentUser.role, hardwarePermissions, hardwareIsSuperAdmin),
-    [currentUser.role, hardwareIsSuperAdmin, hardwarePermissions]
+    () => getNavItemsForUser(currentUser, hardwarePermissions, hardwareIsSuperAdmin),
+    [currentUser, hardwareIsSuperAdmin, hardwarePermissions]
   );
 
   const handleLinkClick = (tabId: string) => {

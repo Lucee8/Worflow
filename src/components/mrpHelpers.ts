@@ -50,13 +50,17 @@ export interface WoodItem {
     | 'Plywood'
     | 'MDF'
     | 'HDF'
+    | 'HDHMR'
     | 'Particle Board'
+    | 'Blockboard'
     | 'Teak Wood'
     | 'Oak Wood'
+    | 'Timber Logs'
     | 'Laminate Sheets'
     | 'Veneers'
     | 'Solid Wood'
-    | 'Other Custom Materials';
+    | 'Other Custom Materials'
+    | string;
   thickness: string;
   grade: string;
   available_stock: number;
@@ -65,6 +69,35 @@ export interface WoodItem {
   low_threshold: number;
   unit_cost: number;
   supplier: string;
+  // Additive Wood V2 optional compatibility fields
+  item_code?: string;
+  item_code_normalized?: string;
+  brand?: string;
+  size_spec?: string;
+  avg_unit_cost?: number;
+  stock_value?: number;
+  default_supplier_id?: string;
+  first_purchase_rate?: number | null;
+  previous_purchase_rate?: number | null;
+  latest_unit_cost?: number;
+  latest_purchase_date?: string;
+  purchase_count?: number;
+  opening_qty?: number;
+  purchased_qty?: number;
+  consumed_qty?: number;
+  returned_qty?: number;
+  adjusted_qty?: number;
+  ledger_sequence?: number;
+  last_ledger_tx_id?: string;
+  ledger_migrated?: boolean;
+  is_archived?: boolean;
+  archived_at?: string;
+  archived_by?: string;
+  archive_reason?: string;
+  created_at?: string;
+  created_by?: string;
+  updated_at?: string;
+  updated_by?: string;
 }
 
 export interface ConsumptionLog {
@@ -74,6 +107,9 @@ export interface ConsumptionLog {
   unit: string;
   orderArticleNo: string;
   timestamp: string;
+  order_id?: string;
+  item_id?: string;
+  ledger_tx_id?: string;
 }
 
 const SEEDED_DEMO_HARDWARE_BY_ID: Readonly<Record<string, string>> = {
@@ -171,29 +207,38 @@ export function computeMRPOverviewStats(
   hardwareInventory: ReadonlyArray<HardwareItem>,
   woodInventory: ReadonlyArray<WoodItem>
 ): MRPOverviewStats {
-  const totalHwStockCount = hardwareInventory.reduce(
+  const activeHw = hardwareInventory.filter((h) => !h.is_archived);
+  const activeWood = woodInventory.filter((w) => !w.is_archived);
+
+  const totalHwStockCount = activeHw.reduce(
     (acc, h) => acc + (Number(h.available_stock) || 0),
     0
   );
-  const totalWoodStockCount = woodInventory.reduce(
+  const totalWoodStockCount = activeWood.reduce(
     (acc, w) => acc + (Number(w.available_stock) || 0),
     0
   );
 
-  const hwInventoryValue = hardwareInventory.reduce(
-    (acc, h) => acc + (Number(h.available_stock) || 0) * (Number(h.unit_cost) || 0),
-    0
-  );
-  const woodInventoryValue = woodInventory.reduce(
-    (acc, w) => acc + (Number(w.available_stock) || 0) * (Number(w.unit_cost) || 0),
-    0
-  );
+  const hwInventoryValue = activeHw.reduce((acc, h) => {
+    const val =
+      typeof h.stock_value === 'number' && Number.isFinite(h.stock_value)
+        ? Math.max(0, h.stock_value)
+        : Math.max(0, Number(h.available_stock) || 0) * Math.max(0, Number(h.unit_cost) || 0);
+    return acc + val;
+  }, 0);
+  const woodInventoryValue = activeWood.reduce((acc, w) => {
+    const val =
+      typeof w.stock_value === 'number' && Number.isFinite(w.stock_value)
+        ? Math.max(0, w.stock_value)
+        : Math.max(0, Number(w.available_stock) || 0) * Math.max(0, Number(w.unit_cost) || 0);
+    return acc + val;
+  }, 0);
   const totalValue = hwInventoryValue + woodInventoryValue;
 
-  const hwLowItems = hardwareInventory.filter(
+  const hwLowItems = activeHw.filter(
     (h) => (Number(h.available_stock) || 0) <= (Number(h.low_threshold) || 0)
   );
-  const woodLowItems = woodInventory.filter(
+  const woodLowItems = activeWood.filter(
     (w) => (Number(w.available_stock) || 0) <= (Number(w.low_threshold) || 0)
   );
 

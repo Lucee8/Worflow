@@ -1120,10 +1120,9 @@ export function subscribeHardwareWorkspace(
     unsubs.push(unsub);
   };
 
-  // 1. Hardware Items (needed for items, issues, purchases, jobs, dashboard, trends)
+  // 1. Hardware Items (requires explicit item/ops/report/ledger capability; dashboard-only uses server projection)
   if (
     allowAny([
-      'dashboard.view',
       'items.view',
       'purchases.view',
       'issues.view',
@@ -1239,87 +1238,82 @@ export function subscribeHardwareWorkspace(
       }
     );
   } else {
-    // Scoped tx_type queries ONLY — never broad unrestricted ledger scan
-    if (allowAny(['purchases.view', 'suppliers.view', 'reports.view'])) {
+    const attachScopedLedgerPair = (
+      stateField: 'purchaseLedger' | 'issueLedger' | 'returnLedger',
+      targetType: 'PURCHASE' | 'ISSUE' | 'RETURN',
+      limitCount: number,
+      afterEmit?: () => void
+    ) => {
+      let directRows: HardwareLedgerTransaction[] = [];
+      let reversalRows: HardwareLedgerTransaction[] = [];
+      const emitMerged = () => {
+        const byId = new Map<string, HardwareLedgerTransaction>();
+        for (const r of directRows) byId.set(r.id, r);
+        for (const r of reversalRows) byId.set(r.id, r);
+        const merged = Array.from(byId.values())
+          .sort((a, b) => {
+            const dateCmp = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+            if (dateCmp !== 0) return dateCmp;
+            return (b.ledger_sequence || 0) - (a.ledger_sequence || 0);
+          })
+          .slice(0, limitCount);
+        onUpdate((prev) => ({
+          ...prev,
+          [stateField]: merged,
+          loading: false,
+        }));
+        afterEmit?.();
+      };
+
       attachCollection(
-        'purchaseLedger',
+        stateField,
         HARDWARE_COLLECTIONS.ledger,
         query(
           collection(db, HARDWARE_COLLECTIONS.ledger),
-          where('tx_type', 'in', ['PURCHASE', 'REVERSAL']),
+          where('tx_type', '==', targetType),
           orderBy('created_at', 'desc'),
-          limit(500)
+          limit(limitCount)
         ),
         (docs) => {
-          const purchaseLedger = docs
-            .map((d) => ({ ...(d.data as unknown as HardwareLedgerTransaction), id: d.id }))
-            .filter(
-              (t) =>
-                t.tx_type === 'PURCHASE' ||
-                (t.tx_type === 'REVERSAL' && t.reversed_tx_type === 'PURCHASE')
-            );
-          onUpdate((prev) => ({
-            ...prev,
-            purchaseLedger,
-            loading: false,
+          directRows = docs.map((d) => ({
+            ...(d.data as unknown as HardwareLedgerTransaction),
+            id: d.id,
           }));
-          scheduleTrendsRefresh();
+          emitMerged();
         }
       );
+
+      attachCollection(
+        stateField,
+        HARDWARE_COLLECTIONS.ledger,
+        query(
+          collection(db, HARDWARE_COLLECTIONS.ledger),
+          where('tx_type', '==', 'REVERSAL'),
+          where('reversed_tx_type', '==', targetType),
+          orderBy('created_at', 'desc'),
+          limit(limitCount)
+        ),
+        (docs) => {
+          reversalRows = docs.map((d) => ({
+            ...(d.data as unknown as HardwareLedgerTransaction),
+            id: d.id,
+          }));
+          emitMerged();
+        }
+      );
+    };
+
+    // Scoped tx_type queries ONLY — never broad unrestricted ledger scan
+    if (allowAny(['purchases.view', 'reports.view'])) {
+      attachScopedLedgerPair('purchaseLedger', 'PURCHASE', 500, scheduleTrendsRefresh);
     }
 
     if (allow('issues.view')) {
-      attachCollection(
-        'issueLedger',
-        HARDWARE_COLLECTIONS.ledger,
-        query(
-          collection(db, HARDWARE_COLLECTIONS.ledger),
-          where('tx_type', 'in', ['ISSUE', 'REVERSAL']),
-          orderBy('created_at', 'desc'),
-          limit(300)
-        ),
-        (docs) => {
-          const issueLedger = docs
-            .map((d) => ({ ...(d.data as unknown as HardwareLedgerTransaction), id: d.id }))
-            .filter(
-              (t) =>
-                t.tx_type === 'ISSUE' ||
-                (t.tx_type === 'REVERSAL' && t.reversed_tx_type === 'ISSUE')
-            );
-          onUpdate((prev) => ({
-            ...prev,
-            issueLedger,
-            loading: false,
-          }));
-        }
-      );
+      attachScopedLedgerPair('issueLedger', 'ISSUE', 300);
     }
 
     if (allow('returns.view')) {
-      attachCollection(
-        'returnLedger',
-        HARDWARE_COLLECTIONS.ledger,
-        query(
-          collection(db, HARDWARE_COLLECTIONS.ledger),
-          where('tx_type', 'in', ['RETURN', 'REVERSAL']),
-          orderBy('created_at', 'desc'),
-          limit(300)
-        ),
-        (docs) => {
-          const returnLedger = docs
-            .map((d) => ({ ...(d.data as unknown as HardwareLedgerTransaction), id: d.id }))
-            .filter(
-              (t) =>
-                t.tx_type === 'RETURN' ||
-                (t.tx_type === 'REVERSAL' && t.reversed_tx_type === 'RETURN')
-            );
-          onUpdate((prev) => ({
-            ...prev,
-            returnLedger,
-            loading: false,
-          }));
-        }
-      );
+      attachScopedLedgerPair('returnLedger', 'RETURN', 300);
     }
   }
 
@@ -1342,8 +1336,8 @@ export function subscribeHardwareWorkspace(
     );
   }
 
-  // 5. Jobs (Full jobs only when jobs.view; minimal jobPickers for issues/returns)
-  if (allowAny(['jobs.view', 'issues.view', 'returns.view', 'dashboard.view'])) {
+  // 5. Jobs (Full jobs only when jobs.view; minimal jobPickers for issues/returns; dashboard-only uses server projection)
+  if (allowAny(['jobs.view', 'issues.view', 'returns.view'])) {
     const canViewJobDetails = allow('jobs.view');
     attachCollection('jobs', HARDWARE_COLLECTIONS.jobs, collection(db, HARDWARE_COLLECTIONS.jobs), (docs) => {
       const rawJobs = docs.map((d) => {

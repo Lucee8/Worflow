@@ -167,10 +167,42 @@ export function isUserAuthorized(user: AuthorizableUser, permission: string): bo
   // Custom assigned permissions override if present (never bypasses SUPER_ADMIN_ONLY_PERMISSIONS)
   if (user?.permissions && Array.isArray(user.permissions)) {
     if (user.permissions.includes('*')) return true;
-    if (user.permissions.includes(permission)) return true;
+    if (
+      user.permissions.some(
+        (p) => p === permission || String(p).toLowerCase().replace(/[-_]/g, '') === normalizedTarget
+      )
+    ) {
+      return true;
+    }
   }
 
   return hasPermission(user?.role, permission);
+}
+
+/**
+ * Unified Wood & Boards MRP + BOM operation authorization.
+ * - Super Admin, Verified Owner, Admin -> allowed
+ * - wood_tab_manager -> allowed (dedicated Wood operator role)
+ * - manager -> NOT granted raw Wood MRP ledger/inventory write access unless explicitly granted `mrp`
+ */
+export function isWoodMrpOperator(user: AuthorizableUser): boolean {
+  if (!isActiveUserRecord(user)) return false;
+  if (isSuperAdminUser(user)) return true;
+  const normalizedRole = normalizeRoleKey(user?.role);
+  if (normalizedRole === 'ADMIN' || normalizedRole === 'WOOD_TAB_MANAGER') {
+    return true;
+  }
+  return isUserAuthorized(user, 'mrp');
+}
+
+/**
+ * OrderFlow quotation/order confirmation actors may auto-initialize scaled BOM drafts
+ * on confirmed product lines without gaining raw Wood ledger/inventory mutation rights.
+ */
+export function canAutoInitializeBom(user: AuthorizableUser): boolean {
+  if (!isActiveUserRecord(user)) return false;
+  if (isWoodMrpOperator(user)) return true;
+  return normalizeRoleKey(user?.role) === 'MANAGER';
 }
 
 /**

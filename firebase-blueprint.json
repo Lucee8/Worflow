@@ -161,39 +161,508 @@
     },
     "mrp_hardware": {
       "title": "Hardware Material",
-      "description": "Hardware items master list in the Material Requirement Planning dashboard",
+      "description": "Hardware items master list in Material Requirement Planning (WMA valuation excl. GST and ledger-tracked)",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_code_normalized": { "type": "string" },
         "name": { "type": "string" },
         "category": { "type": "string" },
+        "brand": { "type": "string" },
         "available_stock": { "type": "number" },
         "reserved_stock": { "type": "number" },
         "unit": { "type": "string" },
         "low_threshold": { "type": "number" },
         "unit_cost": { "type": "number" },
-        "supplier": { "type": "string" }
+        "avg_unit_cost": { "type": "number" },
+        "stock_value": { "type": "number" },
+        "supplier": { "type": "string" },
+        "default_supplier_id": { "type": "string" },
+        "first_purchase_rate": { "type": "number" },
+        "previous_purchase_rate": { "type": "number" },
+        "latest_unit_cost": { "type": "number" },
+        "latest_purchase_date": { "type": "string" },
+        "purchase_count": { "type": "number" },
+        "opening_qty": { "type": "number" },
+        "purchased_qty": { "type": "number" },
+        "issued_qty": { "type": "number" },
+        "returned_qty": { "type": "number" },
+        "adjusted_qty": { "type": "number" },
+        "ledger_sequence": { "type": "number" },
+        "last_ledger_tx_id": { "type": "string" },
+        "ledger_migrated": { "type": "boolean" },
+        "is_archived": { "type": "boolean" },
+        "archived_at": { "type": "string" },
+        "archived_by": { "type": "string" },
+        "archive_reason": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
       },
       "required": ["id", "name", "category", "available_stock", "reserved_stock", "unit", "low_threshold", "unit_cost"]
     },
-    "mrp_wood": {
-      "title": "Wood Board Material",
-      "description": "Wood/timber items master list in the Material Requirement Planning dashboard",
+    "mrp_hardware_item_code": {
+      "title": "Hardware Item Code Reservation",
+      "description": "Unique uppercase normalized SKU code reservation preventing duplicate hardware item codes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_code_normalized": { "type": "string" },
+        "item_id": { "type": "string" },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "item_code", "item_code_normalized", "item_id", "active", "created_at", "created_by"]
+    },
+    "mrp_hardware_supplier": {
+      "title": "Hardware Supplier",
+      "description": "Approved hardware vendor directory with GSTIN and contact metadata",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "name": { "type": "string" },
+        "contact_person": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "gst_number": { "type": "string" },
+        "address": { "type": "string" },
+        "notes": { "type": "string" },
+        "is_active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "name", "is_active", "created_at", "created_by"]
+    },
+    "mrp_hardware_ledger_tx": {
+      "title": "Hardware Stock Ledger Transaction",
+      "description": "Immutable append-only stock valuation ledger (OPENING, PURCHASE, ISSUE, RETURN, ADJUSTMENT, REVERSAL)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "item_id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_name": { "type": "string" },
+        "tx_type": { "type": "string", "enum": ["OPENING", "PURCHASE", "ISSUE", "RETURN", "ADJUSTMENT", "REVERSAL"] },
+        "ledger_sequence": { "type": "number" },
+        "transaction_date": { "type": "string", "format": "date" },
+        "quantity": { "type": "number" },
+        "signed_quantity": { "type": "number" },
+        "unit_cost": { "type": "number" },
+        "total_cost_excl_gst": { "type": "number" },
+        "gst_percent": { "type": "number" },
+        "gst_amount": { "type": "number" },
+        "total_incl_gst": { "type": "number" },
+        "invoice_no": { "type": "string" },
+        "invoice_batch_id": { "type": "string" },
+        "supplier_id": { "type": "string" },
+        "supplier_name": { "type": "string" },
+        "job_id": { "type": "string" },
+        "job_number": { "type": "string" },
+        "order_id": { "type": "string" },
+        "order_line_id": { "type": "string" },
+        "article_no": { "type": "string" },
+        "staff_id": { "type": "string" },
+        "staff_name": { "type": "string" },
+        "original_issue_tx_id": { "type": "string" },
+        "reversed_tx_id": { "type": "string" },
+        "reversed_tx_type": { "type": "string", "enum": ["PURCHASE", "ISSUE", "RETURN", "ADJUSTMENT"] },
+        "reversal_reason": { "type": "string" },
+        "negative_stock_override": { "type": "boolean" },
+        "override_reason": { "type": "string" },
+        "reason": { "type": "string" },
+        "notes": { "type": "string" },
+        "stock_before": { "type": "number" },
+        "stock_after": { "type": "number" },
+        "avg_cost_before": { "type": "number" },
+        "avg_cost_after": { "type": "number" },
+        "stock_value_before": { "type": "number" },
+        "stock_value_after": { "type": "number" },
+        "is_migration": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "created_by_name": { "type": "string" },
+        "created_by_role": { "type": "string" }
+      },
+      "required": ["id", "item_id", "item_name", "tx_type", "ledger_sequence", "transaction_date", "quantity", "signed_quantity", "unit_cost", "total_cost_excl_gst", "stock_before", "stock_after", "avg_cost_before", "avg_cost_after", "stock_value_before", "stock_value_after", "created_at", "created_by", "created_by_role"]
+    },
+    "mrp_hardware_purchase_batch": {
+      "title": "Hardware Purchase Batch",
+      "description": "Atomic multi-line hardware purchase invoice summary linking child ledger entries",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "invoice_no": { "type": "string" },
+        "transaction_date": { "type": "string", "format": "date" },
+        "supplier_id": { "type": "string" },
+        "supplier_name": { "type": "string" },
+        "tx_ids": { "type": "array" },
+        "item_ids": { "type": "array" },
+        "line_count": { "type": "number" },
+        "taxable_total": { "type": "number" },
+        "gst_total": { "type": "number" },
+        "total_incl_gst": { "type": "number" },
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["Posted", "Partially Reversed", "Reversed"] },
+        "reversed_tx_ids": { "type": "array" },
+        "reversed_at": { "type": "string", "format": "date-time" },
+        "reversed_by": { "type": "string" },
+        "reversal_reason": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "created_by_name": { "type": "string" }
+      },
+      "required": ["id", "transaction_date", "tx_ids", "item_ids", "line_count", "taxable_total", "gst_total", "total_incl_gst", "status", "created_at", "created_by"]
+    },
+    "mrp_hardware_issue_allocation": {
+      "title": "Hardware Issue Allocation",
+      "description": "Locked WMA issue lot balance tracking cumulative returns and reversals per issue transaction",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "issue_tx_id": { "type": "string" },
+        "item_id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_name": { "type": "string" },
+        "job_id": { "type": "string" },
+        "job_number": { "type": "string" },
+        "order_id": { "type": "string" },
+        "issued_quantity": { "type": "number" },
+        "returned_quantity": { "type": "number" },
+        "remaining_returnable_quantity": { "type": "number" },
+        "locked_unit_cost": { "type": "number" },
+        "is_reversed": { "type": "boolean" },
+        "reversed_by_tx_id": { "type": "string" },
+        "last_tx_id": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "issue_tx_id", "item_id", "item_name", "issued_quantity", "returned_quantity", "remaining_returnable_quantity", "locked_unit_cost", "is_reversed", "last_tx_id", "created_at", "created_by", "updated_at"]
+    },
+    "mrp_hardware_job": {
+      "title": "Hardware Job",
+      "description": "Independent Hardware Job per confirmed order product line tracking net material cost and status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "job_number": { "type": "string" },
+        "order_id": { "type": "string" },
+        "order_line_id": { "type": "string" },
+        "parent_order_id": { "type": "string" },
+        "order_doc_id": { "type": "string" },
+        "article_no": { "type": "string" },
+        "customer_id": { "type": "string" },
+        "customer_name": { "type": "string" },
+        "product_name": { "type": "string" },
         "category": { "type": "string" },
+        "sub_category": { "type": "string" },
+        "quantity_units": { "type": "number" },
+        "selling_price": { "type": "number" },
+        "selling_price_source": { "type": "string" },
+        "issued_qty_total": { "type": "number" },
+        "returned_qty_total": { "type": "number" },
+        "net_qty_total": { "type": "number" },
+        "issued_cost_total": { "type": "number" },
+        "returned_cost_total": { "type": "number" },
+        "net_hardware_cost": { "type": "number" },
+        "status": { "type": "string", "enum": ["Active", "Completed"] },
+        "review_required": { "type": "boolean" },
+        "review_reason": { "type": "string" },
+        "last_ledger_tx_id": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" },
+        "completed_at": { "type": "string", "format": "date-time" },
+        "completed_by": { "type": "string" },
+        "reopened_at": { "type": "string", "format": "date-time" },
+        "reopened_by": { "type": "string" },
+        "reopen_reason": { "type": "string" }
+      },
+      "required": ["id", "job_number", "order_id", "order_line_id", "article_no", "customer_name", "product_name", "selling_price", "selling_price_source", "issued_qty_total", "returned_qty_total", "net_qty_total", "issued_cost_total", "returned_cost_total", "net_hardware_cost", "status", "created_at", "created_by"]
+    },
+    "mrp_hardware_staff_member": {
+      "title": "Workshop Hardware Staff Member",
+      "description": "Hardware workshop staff member eligible as stock issue/return recipient and optionally linked to an OrderFlow user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staff_code": { "type": "string" },
+        "staff_code_normalized": { "type": "string" },
+        "name": { "type": "string" },
+        "designation": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "has_login_account": { "type": "boolean" },
+        "linked_user_id": { "type": "string" },
+        "linked_user_email": { "type": "string" },
+        "is_active": { "type": "boolean" },
+        "notes": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "staff_code", "staff_code_normalized", "name", "designation", "has_login_account", "is_active", "created_at", "created_by"]
+    },
+    "mrp_hardware_staff_code": {
+      "title": "Hardware Staff Code Reservation",
+      "description": "Unique uppercase normalized staff code reservation enforcing workshop staff code uniqueness",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staff_code": { "type": "string" },
+        "staff_code_normalized": { "type": "string" },
+        "staff_id": { "type": "string" },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "staff_code", "staff_code_normalized", "staff_id", "active", "created_at", "created_by"]
+    },
+    "mrp_hardware_meta_counters": {
+      "title": "Hardware Sequential Counters",
+      "description": "Transactional sequence counters for generating monotonic J-001+ Hardware Job numbers",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "next_job_seq": { "type": "number" },
+        "last_job_number": { "type": "string" },
+        "last_job_id": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "next_job_seq", "updated_at"]
+    },
+    "mrp_hardware_permission_profile": {
+      "title": "Hardware User Permission Profile",
+      "description": "Independent 28-capability Hardware permission profile keyed by linked OrderFlow /users/{userId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "user_id": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED"] },
+        "preset": { "type": "string", "enum": ["none", "viewer", "storekeeper", "hardware_manager", "hardware_admin", "custom"] },
+        "permissions": { "type": "object" },
+        "version": { "type": "number" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_at_server": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" },
+        "updated_by_auth_uid": { "type": "string" },
+        "updated_by_name": { "type": "string" },
+        "reason": { "type": "string" }
+      },
+      "required": ["id", "user_id", "status", "preset", "permissions", "version", "updated_at", "updated_by", "updated_by_auth_uid", "updated_by_name", "reason"]
+    },
+    "mrp_hardware_permission_log": {
+      "title": "Hardware Permission Audit Log",
+      "description": "Immutable diff log tracking every Hardware permission assignment, delegation, and revocation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "target_user_id": { "type": "string" },
+        "target_user_name": { "type": "string" },
+        "target_user_email": { "type": "string" },
+        "actor_user_id": { "type": "string" },
+        "actor_auth_uid": { "type": "string" },
+        "actor_name": { "type": "string" },
+        "preset_before": { "type": "string", "enum": ["none", "viewer", "storekeeper", "hardware_manager", "hardware_admin", "custom"] },
+        "preset_after": { "type": "string", "enum": ["none", "viewer", "storekeeper", "hardware_manager", "hardware_admin", "custom"] },
+        "permissions_before": { "type": "object" },
+        "permissions_after": { "type": "object" },
+        "changed_keys": { "type": "array" },
+        "version_before": { "type": "number" },
+        "version_after": { "type": "number" },
+        "reason": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_at_server": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "target_user_id", "target_user_name", "actor_user_id", "actor_auth_uid", "actor_name", "preset_before", "preset_after", "permissions_before", "permissions_after", "changed_keys", "version_before", "version_after", "reason", "created_at"]
+    },
+    "mrp_wood": {
+      "title": "Wood Board Material",
+      "description": "Wood, plywood, HDHMR, laminate & timber master list with WMA valuation excl. GST and ledger-tracked stock",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_code_normalized": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "brand": { "type": "string" },
         "thickness": { "type": "string" },
+        "size_spec": { "type": "string" },
         "grade": { "type": "string" },
         "available_stock": { "type": "number" },
         "reserved_stock": { "type": "number" },
         "unit": { "type": "string" },
         "low_threshold": { "type": "number" },
         "unit_cost": { "type": "number" },
-        "supplier": { "type": "string" }
+        "avg_unit_cost": { "type": "number" },
+        "stock_value": { "type": "number" },
+        "supplier": { "type": "string" },
+        "default_supplier_id": { "type": "string" },
+        "first_purchase_rate": { "type": "number" },
+        "previous_purchase_rate": { "type": "number" },
+        "latest_unit_cost": { "type": "number" },
+        "latest_purchase_date": { "type": "string" },
+        "purchase_count": { "type": "number" },
+        "opening_qty": { "type": "number" },
+        "purchased_qty": { "type": "number" },
+        "consumed_qty": { "type": "number" },
+        "returned_qty": { "type": "number" },
+        "adjusted_qty": { "type": "number" },
+        "ledger_sequence": { "type": "number" },
+        "last_ledger_tx_id": { "type": "string" },
+        "ledger_migrated": { "type": "boolean" },
+        "is_archived": { "type": "boolean" },
+        "archived_at": { "type": "string" },
+        "archived_by": { "type": "string" },
+        "archive_reason": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
       },
       "required": ["id", "name", "category", "thickness", "grade", "available_stock", "reserved_stock", "unit", "low_threshold", "unit_cost"]
+    },
+    "mrp_wood_supplier": {
+      "title": "Wood Supplier",
+      "description": "Approved timber, board, plywood & laminate vendor directory with GSTIN metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "contact_person": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "gst_number": { "type": "string" },
+        "address": { "type": "string" },
+        "notes": { "type": "string" },
+        "is_active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "name", "is_active", "created_at", "created_by"]
+    },
+    "mrp_wood_ledger_tx": {
+      "title": "Wood Stock Ledger Transaction",
+      "description": "Immutable append-only Wood stock & WMA valuation ledger (OPENING, PURCHASE, RESERVE, RELEASE, CONSUMPTION, RETURN, ADJUSTMENT, REVERSAL)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "item_id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_name": { "type": "string" },
+        "tx_type": { "type": "string", "enum": ["OPENING", "PURCHASE", "RESERVE", "RELEASE", "CONSUMPTION", "RETURN", "ADJUSTMENT", "REVERSAL"] },
+        "ledger_sequence": { "type": "number" },
+        "transaction_date": { "type": "string", "format": "date" },
+        "quantity": { "type": "number" },
+        "signed_quantity": { "type": "number" },
+        "reserved_delta": { "type": "number" },
+        "reserved_before": { "type": "number" },
+        "reserved_after": { "type": "number" },
+        "unit_cost": { "type": "number" },
+        "total_cost_excl_gst": { "type": "number" },
+        "gst_percent": { "type": "number" },
+        "gst_amount": { "type": "number" },
+        "total_incl_gst": { "type": "number" },
+        "invoice_no": { "type": "string" },
+        "invoice_batch_id": { "type": "string" },
+        "supplier_id": { "type": "string" },
+        "supplier_name": { "type": "string" },
+        "order_id": { "type": "string" },
+        "order_line_id": { "type": "string" },
+        "article_no": { "type": "string" },
+        "bom_line_id": { "type": "string" },
+        "allocation_id": { "type": "string" },
+        "original_consumption_tx_id": { "type": "string" },
+        "reversed_tx_id": { "type": "string" },
+        "reversed_tx_type": { "type": "string", "enum": ["PURCHASE", "RESERVE", "RELEASE", "CONSUMPTION", "RETURN", "ADJUSTMENT"] },
+        "reversal_reason": { "type": "string" },
+        "reason": { "type": "string" },
+        "notes": { "type": "string" },
+        "stock_before": { "type": "number" },
+        "stock_after": { "type": "number" },
+        "avg_cost_before": { "type": "number" },
+        "avg_cost_after": { "type": "number" },
+        "stock_value_before": { "type": "number" },
+        "stock_value_after": { "type": "number" },
+        "is_migration": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "created_by_name": { "type": "string" },
+        "created_by_role": { "type": "string" }
+      },
+      "required": ["id", "item_id", "item_name", "tx_type", "ledger_sequence", "transaction_date", "quantity", "signed_quantity", "unit_cost", "total_cost_excl_gst", "stock_before", "stock_after", "avg_cost_before", "avg_cost_after", "stock_value_before", "stock_value_after", "created_at", "created_by", "created_by_role"]
+    },
+    "mrp_wood_purchase_batch": {
+      "title": "Wood Purchase Batch",
+      "description": "Atomic multi-line Wood purchase invoice summary linking child ledger entries",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "invoice_no": { "type": "string" },
+        "transaction_date": { "type": "string", "format": "date" },
+        "supplier_id": { "type": "string" },
+        "supplier_name": { "type": "string" },
+        "tx_ids": { "type": "array" },
+        "item_ids": { "type": "array" },
+        "line_count": { "type": "number" },
+        "taxable_total": { "type": "number" },
+        "gst_total": { "type": "number" },
+        "total_incl_gst": { "type": "number" },
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["Posted", "Partially Reversed", "Reversed"] },
+        "reversed_tx_ids": { "type": "array" },
+        "reversed_at": { "type": "string", "format": "date-time" },
+        "reversed_by": { "type": "string" },
+        "reversal_reason": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "created_by_name": { "type": "string" }
+      },
+      "required": ["id", "transaction_date", "tx_ids", "item_ids", "line_count", "taxable_total", "gst_total", "total_incl_gst", "status", "created_at", "created_by"]
+    },
+    "mrp_wood_allocation": {
+      "title": "Wood Order Allocation",
+      "description": "Tracks BOM reservations, workshop consumption, locked WMA cost, and remaining returnable balances per order line and wood item",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "item_id": { "type": "string" },
+        "item_code": { "type": "string" },
+        "item_name": { "type": "string" },
+        "order_id": { "type": "string" },
+        "order_line_id": { "type": "string" },
+        "article_no": { "type": "string" },
+        "product_name": { "type": "string" },
+        "bom_line_id": { "type": "string" },
+        "reserved_quantity": { "type": "number" },
+        "issued_quantity": { "type": "number" },
+        "returned_quantity": { "type": "number" },
+        "remaining_returnable_quantity": { "type": "number" },
+        "locked_unit_cost": { "type": "number" },
+        "is_reversed": { "type": "boolean" },
+        "reversed_by_tx_id": { "type": "string" },
+        "last_tx_id": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "created_by": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "item_id", "item_name", "order_id", "order_line_id", "article_no", "reserved_quantity", "issued_quantity", "returned_quantity", "remaining_returnable_quantity", "locked_unit_cost", "is_reversed", "last_tx_id", "created_at", "created_by", "updated_at"]
     },
     "mrp_consumption_logs": {
       "title": "Consumption Log",
@@ -211,11 +680,16 @@
     },
     "mrp_project_boms": {
       "title": "Project BOM",
-      "description": "Bill of Materials (BOM) custom lists allocated per order project",
+      "description": "Bill of Materials (BOM) custom lists allocated per confirmed OrderFlow product line",
       "type": "object",
       "properties": {
         "projectId": { "type": "string" },
-        "items": { "type": "array" }
+        "order_id": { "type": "string" },
+        "order_line_id": { "type": "string" },
+        "article_no": { "type": "string" },
+        "items": { "type": "array" },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_by": { "type": "string" }
       },
       "required": ["projectId", "items"]
     },
@@ -633,11 +1107,71 @@
     },
     "/mrp_hardware/{itemId}": {
       "schema": "mrp_hardware",
-      "description": "Master list directory storing technical or decorative hardware items"
+      "description": "Master list directory storing technical or decorative hardware items (WMA valuation excl. GST)"
+    },
+    "/mrp_hardware_item_codes/{codeId}": {
+      "schema": "mrp_hardware_item_code",
+      "description": "Unique uppercase normalized item code reservations for hardware SKUs"
+    },
+    "/mrp_hardware_suppliers/{supplierId}": {
+      "schema": "mrp_hardware_supplier",
+      "description": "Approved hardware suppliers directory"
+    },
+    "/mrp_hardware_ledger/{txId}": {
+      "schema": "mrp_hardware_ledger_tx",
+      "description": "Immutable append-only hardware stock and valuation transaction ledger"
+    },
+    "/mrp_hardware_purchase_batches/{batchId}": {
+      "schema": "mrp_hardware_purchase_batch",
+      "description": "Atomic multi-line hardware supplier purchase invoice headers"
+    },
+    "/mrp_hardware_issue_allocations/{allocId}": {
+      "schema": "mrp_hardware_issue_allocation",
+      "description": "Locked issue cost allocations tracking remaining returnable quantities per issue"
+    },
+    "/mrp_hardware_jobs/{jobId}": {
+      "schema": "mrp_hardware_job",
+      "description": "Independent Hardware Jobs per order line item with cumulative hardware costing"
+    },
+    "/mrp_hardware_staff/{staffId}": {
+      "schema": "mrp_hardware_staff_member",
+      "description": "Workshop hardware staff directory eligible for issue and return receipts"
+    },
+    "/mrp_hardware_staff_codes/{codeId}": {
+      "schema": "mrp_hardware_staff_code",
+      "description": "Unique normalized workshop staff code reservations"
+    },
+    "/mrp_hardware_meta/{metaId}": {
+      "schema": "mrp_hardware_meta_counters",
+      "description": "Sequential counters document (`counters`) for monotonic J-001+ job numbering"
+    },
+    "/mrp_hardware_permissions/{userId}": {
+      "schema": "mrp_hardware_permission_profile",
+      "description": "Independent 28-capability Hardware permission profiles keyed by staff userId"
+    },
+    "/mrp_hardware_permission_logs/{logId}": {
+      "schema": "mrp_hardware_permission_log",
+      "description": "Immutable append-only audit log of Hardware permission grants, changes, and revocations"
     },
     "/mrp_wood/{itemId}": {
       "schema": "mrp_wood",
-      "description": "Master list directory storing high-end timber, plywood woods and board varieties"
+      "description": "Master list directory storing timber, plywood, HDHMR, laminates and board varieties (WMA valuation excl. GST)"
+    },
+    "/mrp_wood_suppliers/{supplierId}": {
+      "schema": "mrp_wood_supplier",
+      "description": "Approved wood, board, and timber vendor directory"
+    },
+    "/mrp_wood_ledger/{txId}": {
+      "schema": "mrp_wood_ledger_tx",
+      "description": "Immutable append-only Wood stock, reservation, consumption, and valuation ledger"
+    },
+    "/mrp_wood_purchase_batches/{batchId}": {
+      "schema": "mrp_wood_purchase_batch",
+      "description": "Atomic multi-line Wood purchase invoice headers"
+    },
+    "/mrp_wood_allocations/{allocId}": {
+      "schema": "mrp_wood_allocation",
+      "description": "BOM reservations, consumption quantities, and locked returnable balances per order product line"
     },
     "/mrp_consumption_logs/{logId}": {
       "schema": "mrp_consumption_logs",
@@ -645,7 +1179,11 @@
     },
     "/mrp_project_boms/{projectId}": {
       "schema": "mrp_project_boms",
-      "description": "Store custom Bill Of Materials lists per active custom order project"
+      "description": "Store custom and auto-generated Bill Of Materials lists per active custom order project"
+    },
+    "/mrp_purchase_requisitions/{reqId}": {
+      "schema": "mrp_purchase_requisition",
+      "description": "Persistent combined Wood + Hardware purchase requisitions with duplicate demand protection, supplier details, and procurement status tracking"
     },
     "/crmCustomers/{customerId}": {
       "schema": "crmCustomer",

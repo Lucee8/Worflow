@@ -17,7 +17,8 @@ import {
   startAfter,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { httpsCallable } from 'firebase/functions';
+import { db, functions, handleFirestoreError, OperationType } from './firebase';
 import {
   ActivityActorUser,
   buildRuleBoundActivityWrite,
@@ -26,9 +27,11 @@ import {
 import {
   assertAllHardwareCapabilities,
   assertHardwareCapability,
+  resolveHardwareAuthSession,
   resolveVerifiedHardwareActorContext,
   resolveVerifiedHardwareActorInTransaction,
 } from './hardwarePermissionService';
+import { isOwnerEmail } from '../permissions';
 import {
   hasAnyHardwareCapability,
   hasHardwareCapability,
@@ -52,6 +55,8 @@ import {
   HardwareStaffMember,
   HardwareSupplier,
   Order,
+  ProjectBOMLineItem,
+  ProjectBOMRecord,
   User,
 } from '../types';
 import type { HardwareItem } from '../components/mrpHelpers';
@@ -1048,22 +1053,50 @@ export async function flagLinkedHardwareJobsForOrderEventTransaction(
   if (!cleanOrderId || !cleanReason) return [];
 
   const firestore = input.firestore ?? db;
-  const [byOrderSnap, byDocSnap] = await Promise.all([
-    getDocs(
-      query(collection(firestore, HARDWARE_COLLECTIONS.jobs), where('order_id', '==', cleanOrderId))
-    ),
-    getDocs(
-      query(collection(firestore, HARDWARE_COLLECTIONS.jobs), where('order_doc_id', '==', cleanOrderId))
-    ),
-  ]);
-
-  const jobIds = Array.from(
-    new Set([...byOrderSnap.docs.map((d) => d.id), ...byDocSnap.docs.map((d) => d.id)])
-  );
+  let jobIds: string[] = [];
+  try {
+    const [byOrderSnap, byDocSnap] = await Promise.all([
+      getDocs(
+        query(collection(firestore, HARDWARE_COLLECTIONS.jobs), where('order_id', '==', cleanOrderId))
+      ),
+      getDocs(
+        query(collection(firestore, HARDWARE_COLLECTIONS.jobs), where('order_doc_id', '==', cleanOrderId))
+      ),
+    ]);
+    jobIds = Array.from(
+      new Set([...byOrderSnap.docs.map((d) => d.id), ...byDocSnap.docs.map((d) => d.id)])
+    );
+  } catch (readErr) {
+    if (firestore === db) {
+      const fn = httpsCallable<
+        { orderId: string; reason: string },
+        { flaggedJobIds: string[] }
+      >(functions, 'flagLinkedHardwareJobsForOrderEvent');
+      await fn({ orderId: cleanOrderId, reason: cleanReason });
+      return [];
+    }
+    throw readErr;
+  }
   if (jobIds.length === 0) return [];
 
   const nowIso = new Date().toISOString();
-  const actorId = (input.actorId || 'system').trim();
+  let actorId = (input.actorId || 'system').trim();
+  const session = resolveHardwareAuthSession(firestore);
+  if (session?.uid) {
+    try {
+      const mapSnap = await getDoc(doc(firestore, 'userAuthMap', session.uid));
+      const mapUserId = mapSnap.exists() ? String(mapSnap.data()?.userId || '').trim() : '';
+      if (mapUserId) {
+        actorId = mapUserId;
+      } else if (isOwnerEmail(session.email) && (!input.actorId || input.actorId === 'system')) {
+        actorId = 'user_lucee_gmail';
+      }
+    } catch {
+      if (isOwnerEmail(session.email) && (!input.actorId || input.actorId === 'system')) {
+        actorId = 'user_lucee_gmail';
+      }
+    }
+  }
 
   return await runTransaction(firestore, async (tx) => {
     const jobRefs = jobIds.map((id) => doc(firestore, HARDWARE_COLLECTIONS.jobs, id));
@@ -1079,15 +1112,17 @@ export async function flagLinkedHardwareJobsForOrderEventTransaction(
           ? `${current.review_reason} | ${cleanReason}`.slice(0, 400)
           : cleanReason.slice(0, 400);
 
-      const updated: HardwareJob = {
-        ...current,
+      const patch = {
         review_required: true,
         review_reason: combinedReason,
         updated_at: nowIso,
         updated_by: actorId,
       };
-      tx.set(jobRefs[i], updated);
-      updatedJobs.push(updated);
+      tx.update(jobRefs[i], patch);
+      updatedJobs.push({
+        ...current,
+        ...patch,
+      });
     }
 
     return updatedJobs;
@@ -1213,15 +1248,28 @@ export async function recordPurchaseTransaction(
   // with `recomputePurchaseRateHistory`.
   let preFetchedPurchaseIds: string[] = [];
   try {
-    const preSnap = await getDocs(
-      query(
-        collection(firestore, HARDWARE_COLLECTIONS.ledger),
-        where('item_id', '==', input.item_id),
-        where('tx_type', 'in', ['PURCHASE', 'REVERSAL']),
-        limit(MAX_SYNCHRONOUS_ITEM_LEDGER_HISTORY + 1)
-      )
+    const [purSnap, revSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(firestore, HARDWARE_COLLECTIONS.ledger),
+          where('item_id', '==', input.item_id),
+          where('tx_type', '==', 'PURCHASE'),
+          limit(MAX_SYNCHRONOUS_ITEM_LEDGER_HISTORY + 1)
+        )
+      ),
+      getDocs(
+        query(
+          collection(firestore, HARDWARE_COLLECTIONS.ledger),
+          where('item_id', '==', input.item_id),
+          where('tx_type', '==', 'REVERSAL'),
+          where('reversed_tx_type', '==', 'PURCHASE'),
+          limit(MAX_SYNCHRONOUS_ITEM_LEDGER_HISTORY + 1)
+        )
+      ),
+    ]);
+    preFetchedPurchaseIds = Array.from(
+      new Set([...purSnap.docs.map((d) => d.id), ...revSnap.docs.map((d) => d.id)])
     );
-    preFetchedPurchaseIds = preSnap.docs.map((d) => d.id);
   } catch {
     preFetchedPurchaseIds = [];
   }
@@ -1460,17 +1508,28 @@ export async function recordPurchaseInvoiceBatchTransaction(
   await Promise.all(
     uniqueItemIds.map(async (itemId) => {
       try {
-        const snap = await getDocs(
-          query(
-            collection(firestore, HARDWARE_COLLECTIONS.ledger),
-            where('item_id', '==', itemId),
-            where('tx_type', 'in', ['PURCHASE', 'REVERSAL']),
-            limit(MAX_SYNCHRONOUS_ITEM_LEDGER_HISTORY + 1)
-          )
-        );
+        const [purSnap, revSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(firestore, HARDWARE_COLLECTIONS.ledger),
+              where('item_id', '==', itemId),
+              where('tx_type', '==', 'PURCHASE'),
+              limit(MAX_SYNCHRONOUS_ITEM_LEDGER_HISTORY + 1)
+            )
+          ),
+          getDocs(
+            query(
+              collection(firestore, HARDWARE_COLLECTIONS.ledger),
+              where('item_id', '==', itemId),
+              where('tx_type', '==', 'REVERSAL'),
+              where('reversed_tx_type', '==', 'PURCHASE'),
+              limit(MAX_SYNCHRONOUS_ITEM_LEDGER_HISTORY + 1)
+            )
+          ),
+        ]);
         preHistoryIdsByItem.set(
           itemId,
-          snap.docs.map((d) => d.id)
+          Array.from(new Set([...purSnap.docs.map((d) => d.id), ...revSnap.docs.map((d) => d.id)]))
         );
       } catch {
         preHistoryIdsByItem.set(itemId, []);
@@ -1870,12 +1929,56 @@ export async function reversePurchaseInvoiceBatchTransaction(
   }
 }
 
+function syncHardwareBomLineCounters(
+  bomData: ProjectBOMRecord | null,
+  matcher: { bom_line_id?: string; item_id: string },
+  delta: { issued?: number; returned?: number },
+  txId: string,
+  nowIso: string,
+  actorId: string
+): ProjectBOMRecord | null {
+  if (!bomData || !Array.isArray(bomData.items)) return null;
+  let touched = false;
+  const nextItems: ProjectBOMLineItem[] = bomData.items.map((line) => {
+    const matchesLine =
+      (matcher.bom_line_id && line.id === matcher.bom_line_id) ||
+      (line.type === 'hardware' && (line.material_id === matcher.item_id || line.id === matcher.item_id));
+    if (!matchesLine || touched) return line;
+    touched = true;
+    const issuedAdd = delta.issued || 0;
+    const returnedAdd = delta.returned || 0;
+    const nextIssued = roundQty(Math.max(0, (Number(line.issued_qty) || 0) + issuedAdd));
+    const nextReturned = roundQty(Math.max(0, (Number(line.returned_qty) || 0) + returnedAdd));
+    const nextReserved =
+      issuedAdd > 0
+        ? roundQty(Math.max(0, (Number(line.reserved_qty) || 0) - issuedAdd))
+        : roundQty(Math.max(0, Number(line.reserved_qty) || 0));
+    return {
+      ...line,
+      reserved_qty: nextReserved,
+      issued_qty: nextIssued,
+      returned_qty: nextReturned,
+      updated_at: nowIso,
+    };
+  });
+  if (!touched) return null;
+  return {
+    ...bomData,
+    items: nextItems,
+    last_hw_tx_id: txId,
+    updated_at: nowIso,
+    updated_by: actorId,
+  };
+}
+
 export interface RecordIssueInput extends HardwareActorContext {
   tx_id?: string;
   item_id: string;
   quantity: number;
   transaction_date?: string;
   job_id?: string;
+  bom_project_id?: string;
+  bom_line_id?: string;
   staff_id?: string;
   staff_name?: string;
   override_reason?: string;
@@ -1907,17 +2010,21 @@ export async function recordIssueTransaction(
   const txRef = doc(firestore, HARDWARE_COLLECTIONS.ledger, txId);
   const allocRef = doc(firestore, HARDWARE_COLLECTIONS.allocations, txId);
   const jobRef = input.job_id ? doc(firestore, HARDWARE_COLLECTIONS.jobs, input.job_id) : null;
+  const bomRef = input.bom_project_id
+    ? doc(firestore, 'mrp_project_boms', input.bom_project_id)
+    : null;
 
   try {
     return await runTransaction(firestore, async (tx) => {
       const ctx = await resolveVerifiedHardwareActorInTransaction(tx, firestore, input.actor);
       assertHardwareCapability(ctx, 'issues.create', 'issue hardware stock');
 
-      const [itemSnap, txSnap, allocSnap, jobSnap] = await Promise.all([
+      const [itemSnap, txSnap, allocSnap, jobSnap, bomSnap] = await Promise.all([
         tx.get(itemRef),
         tx.get(txRef),
         tx.get(allocRef),
         jobRef ? tx.get(jobRef) : Promise.resolve(null),
+        bomRef ? tx.get(bomRef) : Promise.resolve(null),
       ]);
 
       if (!itemSnap.exists()) {
@@ -2089,11 +2196,26 @@ export async function recordIssueTransaction(
         authOverride: ctx.session,
       });
 
+      const updatedBom =
+        bomRef && bomSnap && bomSnap.exists()
+          ? syncHardwareBomLineCounters(
+              bomSnap.data() as ProjectBOMRecord,
+              { bom_line_id: input.bom_line_id, item_id: current.id },
+              { issued: qty },
+              txId,
+              nowIso,
+              ctx.userId
+            )
+          : null;
+
       tx.set(txRef, ledgerTx);
       tx.set(allocRef, allocation);
       tx.set(itemRef, updatedItem);
       if (jobRef && updatedJob) {
         tx.set(jobRef, updatedJob);
+      }
+      if (bomRef && updatedBom) {
+        tx.set(bomRef, updatedBom);
       }
       tx.set(activityEntry.ref, activityEntry.data);
 
@@ -2110,6 +2232,8 @@ export interface RecordReturnInput extends HardwareActorContext {
   quantity: number;
   reason: string;
   transaction_date?: string;
+  bom_project_id?: string;
+  bom_line_id?: string;
   staff_id?: string;
   staff_name?: string;
   notes?: string;
@@ -2170,11 +2294,15 @@ export async function recordReturnTransaction(
 
       const itemRef = doc(firestore, HARDWARE_COLLECTIONS.items, origTx.item_id);
       const jobRef = origTx.job_id ? doc(firestore, HARDWARE_COLLECTIONS.jobs, origTx.job_id) : null;
+      const bomRef = input.bom_project_id
+        ? doc(firestore, 'mrp_project_boms', input.bom_project_id)
+        : null;
 
       // Phase 2 reads (still before any writes!)
-      const [itemSnap, jobSnap] = await Promise.all([
+      const [itemSnap, jobSnap, bomSnap] = await Promise.all([
         tx.get(itemRef),
         jobRef ? tx.get(jobRef) : Promise.resolve(null),
+        bomRef ? tx.get(bomRef) : Promise.resolve(null),
       ]);
 
       if (!itemSnap.exists()) {
@@ -2301,11 +2429,26 @@ export async function recordReturnTransaction(
         authOverride: ctx.session,
       });
 
+      const updatedBom =
+        bomRef && bomSnap && bomSnap.exists()
+          ? syncHardwareBomLineCounters(
+              bomSnap.data() as ProjectBOMRecord,
+              { bom_line_id: input.bom_line_id, item_id: current.id },
+              { returned: qty },
+              txId,
+              nowIso,
+              ctx.userId
+            )
+          : null;
+
       tx.set(returnTxRef, ledgerTx);
       tx.set(allocRef, updatedAlloc);
       tx.set(itemRef, updatedItem);
       if (jobRef && updatedJob) {
         tx.set(jobRef, updatedJob);
+      }
+      if (bomRef && updatedBom) {
+        tx.set(bomRef, updatedBom);
       }
       tx.set(activityEntry.ref, activityEntry.data);
 
@@ -2946,21 +3089,42 @@ async function fetchLedgerByTxTypeScope(
   limitCount = 500
 ): Promise<HardwareLedgerTransaction[]> {
   const safeLimit = Math.max(25, Math.min(1000, Math.floor(limitCount)));
-  const snap = await getDocs(
-    query(
-      collection(firestoreInstance, HARDWARE_COLLECTIONS.ledger),
-      where('tx_type', 'in', [targetType, 'REVERSAL']),
-      orderBy('created_at', 'desc'),
-      limit(safeLimit)
-    )
-  );
-  return snap.docs
-    .map((d) => ({ ...(d.data() as HardwareLedgerTransaction), id: d.id }))
-    .filter(
-      (t) =>
-        t.tx_type === targetType ||
-        (t.tx_type === 'REVERSAL' && t.reversed_tx_type === targetType)
-    );
+  const ledgerCol = collection(firestoreInstance, HARDWARE_COLLECTIONS.ledger);
+  const [directSnap, reversalSnap] = await Promise.all([
+    getDocs(
+      query(
+        ledgerCol,
+        where('tx_type', '==', targetType),
+        orderBy('created_at', 'desc'),
+        limit(safeLimit)
+      )
+    ),
+    getDocs(
+      query(
+        ledgerCol,
+        where('tx_type', '==', 'REVERSAL'),
+        where('reversed_tx_type', '==', targetType),
+        orderBy('created_at', 'desc'),
+        limit(safeLimit)
+      )
+    ),
+  ]);
+
+  const byId = new Map<string, HardwareLedgerTransaction>();
+  for (const d of directSnap.docs) {
+    byId.set(d.id, { ...(d.data() as HardwareLedgerTransaction), id: d.id });
+  }
+  for (const d of reversalSnap.docs) {
+    byId.set(d.id, { ...(d.data() as HardwareLedgerTransaction), id: d.id });
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => {
+      const dateCmp = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+      if (dateCmp !== 0) return dateCmp;
+      return (b.ledger_sequence || 0) - (a.ledger_sequence || 0);
+    })
+    .slice(0, safeLimit);
 }
 
 export async function fetchScopedPurchaseLedgerEntries(
@@ -3019,11 +3183,31 @@ export async function fetchJobScopedLedgerEntries(
   return snap.docs.map((d) => ({ ...(d.data() as HardwareLedgerTransaction), id: d.id }));
 }
 
+export interface HardwareDashboardProjectionOptions {
+  bypassCallable?: boolean;
+  callableInvoker?: (
+    name: string,
+    data?: unknown
+  ) => Promise<HardwareDashboardProjection>;
+}
+
 export async function fetchHardwareDashboardProjection(
-  firestoreInstance: Firestore = db
+  firestoreInstance: Firestore = db,
+  options?: HardwareDashboardProjectionOptions
 ): Promise<HardwareDashboardProjection> {
   const ctx = await resolveVerifiedHardwareActorContext(firestoreInstance);
   assertHardwareCapability(ctx, 'dashboard.view', 'read Hardware Dashboard summary');
+
+  if ((firestoreInstance === db && !options?.bypassCallable) || options?.callableInvoker) {
+    const invoke =
+      options?.callableInvoker ??
+      (async (fnName: string, payload?: unknown) => {
+        const fn = httpsCallable<unknown, HardwareDashboardProjection>(functions, fnName);
+        const res = await fn(payload);
+        return res.data;
+      });
+    return await invoke('getHardwareDashboardProjection', {});
+  }
 
   const canViewFinancials =
     ctx.isVerifiedSuperAdmin ||
@@ -3111,6 +3295,11 @@ export async function fetchHardwareDashboardProjection(
   const todayPurchases = todayTxs.filter((t) => t.tx_type === 'PURCHASE' && !reversedTodayIds.has(t.id));
   const todayIssues = todayTxs.filter((t) => t.tx_type === 'ISSUE' && !reversedTodayIds.has(t.id));
 
+  const itemUnitById = new Map<string, string>();
+  for (const it of items) {
+    itemUnitById.set(it.id, it.unit || 'pcs');
+  }
+
   const recentMovements: HardwareDashboardMovementProjection[] = recentLedgerSnap.docs.map((d) => {
     const t = { ...(d.data() as HardwareLedgerTransaction), id: d.id };
     return {
@@ -3118,6 +3307,7 @@ export async function fetchHardwareDashboardProjection(
       ledger_sequence: Number(t.ledger_sequence) || 0,
       item_id: t.item_id,
       item_name: t.item_name,
+      item_unit: itemUnitById.get(t.item_id) || 'pcs',
       tx_type: t.tx_type,
       quantity: roundQty(Number(t.quantity) || 0),
       signed_quantity: roundQty(Number(t.signed_quantity) || 0),

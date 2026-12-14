@@ -1444,6 +1444,7 @@ export interface HardwareDashboardMovementProjection {
   ledger_sequence: number;
   item_id: string;
   item_name: string;
+  item_unit?: string;
   tx_type: HardwareTransactionType;
   quantity: number;
   signed_quantity: number;
@@ -1545,5 +1546,309 @@ export interface HardwareLinkedUserDirectoryProjection {
   is_active: boolean;
   is_super_admin_protected: boolean;
 }
+
+// ==========================================
+// WOOD & BOARDS MRP V2 + UNIFIED BOM TYPES
+// ==========================================
+
+export type WoodCategory =
+  | 'Plywood'
+  | 'MDF'
+  | 'HDF'
+  | 'HDHMR'
+  | 'Particle Board'
+  | 'Blockboard'
+  | 'Teak Wood'
+  | 'Oak Wood'
+  | 'Timber Logs'
+  | 'Laminate Sheets'
+  | 'Veneers'
+  | 'Solid Wood'
+  | 'Other Custom Materials';
+
+export type WoodTransactionType =
+  | 'OPENING'
+  | 'PURCHASE'
+  | 'RESERVE'
+  | 'RELEASE'
+  | 'CONSUMPTION'
+  | 'RETURN'
+  | 'ADJUSTMENT'
+  | 'REVERSAL';
+
+export type WoodReversibleTxType =
+  | 'OPENING'
+  | 'PURCHASE'
+  | 'CONSUMPTION'
+  | 'RETURN'
+  | 'ADJUSTMENT';
+
+export interface WoodItemV2 {
+  id: string;
+  name: string;
+  category: WoodCategory | string;
+  item_code?: string;
+  item_code_normalized?: string;
+  brand?: string;
+  thickness: string;
+  size_spec?: string;
+  grade: string;
+  unit: string;
+  low_threshold: number;
+  /** Physical on-hand balance (excl. reserved deduction until consumed) */
+  available_stock: number;
+  /** Earmarked quantity reserved across active BOM allocations (always <= available_stock when consistent) */
+  reserved_stock: number;
+  /** Synced with avg_unit_cost for backward compatibility */
+  unit_cost: number;
+  /** Weighted Moving Average unit cost (excl. GST, 4 decimals) */
+  avg_unit_cost: number;
+  /** Inventory asset value at WMA (2 decimals, floored at 0) */
+  stock_value: number;
+  supplier: string;
+  default_supplier_id?: string;
+  first_purchase_rate: number | null;
+  previous_purchase_rate: number | null;
+  latest_unit_cost: number;
+  latest_purchase_date?: string;
+  purchase_count: number;
+  opening_qty: number;
+  purchased_qty: number;
+  consumed_qty: number;
+  returned_qty: number;
+  adjusted_qty: number;
+  ledger_sequence: number;
+  last_ledger_tx_id?: string;
+  ledger_migrated?: boolean;
+  is_archived?: boolean;
+  archived_at?: string;
+  archived_by?: string;
+  archive_reason?: string;
+  created_at?: string;
+  created_by?: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface WoodSupplier {
+  id: string;
+  name: string;
+  contact_person?: string;
+  phone?: string;
+  email?: string;
+  gst_number?: string;
+  address?: string;
+  notes?: string;
+  is_active: boolean;
+  created_at: string;
+  created_by: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface WoodLedgerTransaction {
+  id: string;
+  item_id: string;
+  item_code?: string;
+  item_name: string;
+  tx_type: WoodTransactionType;
+  ledger_sequence: number;
+  transaction_date: string;
+  quantity: number;
+  signed_quantity: number;
+  /** Delta applied to item.reserved_stock (+ reserve, - release / reserved-consumption) */
+  reserved_delta?: number;
+  reserved_before?: number;
+  reserved_after?: number;
+  unit_cost: number;
+  total_cost_excl_gst: number;
+  gst_percent?: number;
+  gst_amount?: number;
+  total_incl_gst?: number;
+  invoice_no?: string;
+  invoice_batch_id?: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  order_id?: string;
+  order_line_id?: string;
+  article_no?: string;
+  bom_line_id?: string;
+  allocation_id?: string;
+  original_consumption_tx_id?: string;
+  reversed_tx_id?: string;
+  reversed_tx_type?: WoodReversibleTxType;
+  reversal_reason?: string;
+  reason?: string;
+  notes?: string;
+  stock_before: number;
+  stock_after: number;
+  avg_cost_before: number;
+  avg_cost_after: number;
+  stock_value_before: number;
+  stock_value_after: number;
+  is_migration?: boolean;
+  created_at: string;
+  created_by: string;
+  created_by_name?: string;
+  created_by_role: UserRole | string;
+}
+
+export interface WoodPurchaseBatch {
+  id: string;
+  invoice_no?: string;
+  transaction_date: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  tx_ids: string[];
+  item_ids: string[];
+  line_count: number;
+  taxable_total: number;
+  gst_total: number;
+  total_incl_gst: number;
+  notes?: string;
+  status: 'Posted' | 'Partially Reversed' | 'Reversed';
+  reversed_tx_ids?: string[];
+  reversed_at?: string;
+  reversed_by?: string;
+  reversal_reason?: string;
+  created_at: string;
+  created_by: string;
+  created_by_name?: string;
+}
+
+export interface WoodAllocation {
+  /** Deterministic per (order_id, order_line_id, item_id) or consumption tx */
+  id: string;
+  item_id: string;
+  item_code?: string;
+  item_name: string;
+  order_id: string;
+  order_line_id: string;
+  article_no: string;
+  product_name?: string;
+  bom_line_id?: string;
+  reserved_quantity: number;
+  issued_quantity: number;
+  returned_quantity: number;
+  remaining_returnable_quantity: number;
+  locked_unit_cost: number;
+  is_reversed?: boolean;
+  reversed_by_tx_id?: string;
+  last_tx_id: string;
+  created_at: string;
+  created_by: string;
+  updated_at: string;
+}
+
+export interface ProjectBOMLineItem {
+  id: string;
+  material_id?: string;
+  name: string;
+  type: 'wood' | 'hardware';
+  order_line_id?: string;
+  required_qty: number;
+  per_unit_qty?: number;
+  scaled_from_units?: number;
+  is_auto_generated?: boolean;
+  is_manually_edited?: boolean;
+  auto_key?: string;
+  reserved_qty?: number;
+  issued_qty?: number;
+  returned_qty?: number;
+  unit: string;
+  notes?: string;
+  updated_at?: string;
+}
+
+export interface ProjectBOMRecord {
+  projectId: string;
+  order_id?: string;
+  order_line_id?: string;
+  article_no?: string;
+  source_order_units?: number;
+  auto_generated_at?: string;
+  last_hw_tx_id?: string;
+  items: ProjectBOMLineItem[];
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export type PurchaseRequisitionStatus =
+  | 'Draft'
+  | 'Submitted'
+  | 'Partially Ordered'
+  | 'Ordered'
+  | 'Cancelled';
+
+export type PurchaseRequisitionScope =
+  | 'single_order'
+  | 'quotation_group'
+  | 'consolidated';
+
+export interface PurchaseRequisitionLine {
+  line_key: string;
+  material_id: string | null;
+  material_code?: string;
+  material_name: string;
+  type: 'wood' | 'hardware';
+  unit: string;
+  required_qty: number;
+  issued_qty: number;
+  allocated_stock_qty: number;
+  shortage_qty: number;
+  supplier_id?: string;
+  supplier_name: string;
+  supplier_phone?: string;
+  supplier_gst?: string;
+  unit_cost: number | null;
+  estimated_cost: number | null;
+  source_order_ids: string[];
+  source_article_nos: string[];
+  is_unlinked: boolean;
+}
+
+export interface PurchaseRequisitionRecord {
+  id: string;
+  requisition_number: string;
+  scope: PurchaseRequisitionScope;
+  source_order_ids: string[];
+  source_article_nos: string[];
+  parent_group_id?: string;
+  demand_signature: string;
+  lines: PurchaseRequisitionLine[];
+  total_shortage_lines: number;
+  total_estimated_cost: number | null;
+  has_restricted_hardware_costs: boolean;
+  status: PurchaseRequisitionStatus;
+  notes?: string;
+  created_at: string;
+  created_by: string;
+  created_by_name?: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface OrderFlowProductLine {
+  order_id: string;
+  order_line_id: string;
+  parent_group_id: string;
+  article_no: string;
+  customer_id: string;
+  customer_name: string;
+  product_name: string;
+  category: string;
+  sub_category: string;
+  size: string;
+  material: string;
+  color_shade: string;
+  quantity_units: number;
+  current_status: OrderStage | string;
+  delivery_date: string;
+  quotation_ref?: string;
+  quotation_item_id?: string;
+  order: Order;
+}
+
+
 
 

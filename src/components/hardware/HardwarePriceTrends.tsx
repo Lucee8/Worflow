@@ -7,6 +7,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Download, TrendingUp } from 'lucide-react';
 import { hasHardwareCapability } from '../hardwarePermissions';
 import { HardwarePermissionsMap } from '../../types';
+import { roundRate } from '../hardwareAccounting';
 import { HardwareEmptyState } from './HardwareUICommon';
 import {
   computePriceTrendSeriesBoundary,
@@ -98,6 +99,12 @@ export default function HardwarePriceTrends({
               100
             : null;
 
+        const firstRate = projSummary.first_purchase_rate;
+        const pctVsFirst =
+          firstRate !== null && firstRate > 0
+            ? roundRate(((projSummary.latest_unit_cost - firstRate) / firstRate) * 100)
+            : null;
+
         return {
           summary: {
             item_id: projSummary.item_id,
@@ -107,6 +114,7 @@ export default function HardwarePriceTrends({
             first_purchase_rate: projSummary.first_purchase_rate,
             previous_purchase_rate: projSummary.previous_purchase_rate,
             pct_change_vs_previous: projSummary.pct_change_vs_previous,
+            pct_change_vs_first: pctVsFirst,
             purchase_count: projSummary.purchase_count,
           },
           points,

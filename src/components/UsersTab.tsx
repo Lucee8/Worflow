@@ -119,6 +119,7 @@ export default function UsersTab({
   const [userStatus, setUserStatus] = React.useState<UserStatus>('ACTIVE');
   const [userPhone, setUserPhone] = React.useState('');
   const [isGoogleLinked, setIsGoogleLinked] = React.useState(false);
+  const [customMrpAccess, setCustomMrpAccess] = React.useState(false);
 
   // Compute metric cards
   const totalUsers = users.length;
@@ -159,6 +160,10 @@ export default function UsersTab({
     setUserStatus(u.status || (u.is_active ? 'ACTIVE' : 'INACTIVE'));
     setUserPhone(u.phone || '');
     setIsGoogleLinked(u.google_linked || false);
+    const existingPerms = Array.isArray(u.permissions)
+      ? u.permissions.map((p) => String(p).trim().toLowerCase())
+      : [];
+    setCustomMrpAccess(existingPerms.includes('mrp') || existingPerms.includes('*'));
     setShowAddModal(false);
   };
 
@@ -171,6 +176,7 @@ export default function UsersTab({
     setUserStatus('ACTIVE');
     setUserPhone('');
     setIsGoogleLinked(false);
+    setCustomMrpAccess(false);
     setShowAddModal(true);
   };
 
@@ -206,6 +212,7 @@ export default function UsersTab({
       created_at: new Date().toISOString(),
       created_by: currentUser.id,
       google_linked: isGoogleLinked || emailClean.endsWith('@gmail.com'),
+      ...(customMrpAccess ? { permissions: ['mrp'] } : {}),
     };
 
     onAddUser(newUser);
@@ -236,6 +243,15 @@ export default function UsersTab({
       return;
     }
 
+    const preservedOtherPerms = Array.isArray(editingUser.permissions)
+      ? editingUser.permissions
+          .map((p) => String(p).trim().toLowerCase())
+          .filter((p) => Boolean(p) && p !== 'mrp')
+      : [];
+    const nextPermissions = customMrpAccess
+      ? Array.from(new Set([...preservedOtherPerms, 'mrp']))
+      : preservedOtherPerms;
+
     const updated: User = {
       ...editingUser,
       name: fullName.trim(),
@@ -246,6 +262,7 @@ export default function UsersTab({
       is_active: userStatus === 'ACTIVE',
       phone: userPhone.trim() || undefined,
       google_linked: isGoogleLinked || emailClean.endsWith('@gmail.com'),
+      permissions: nextPermissions,
     };
 
     onUpdateUser(updated);
@@ -807,17 +824,37 @@ export default function UsersTab({
                 />
               </div>
 
-              <div className="flex items-center gap-1.5 select-none pt-1">
-                <input
-                  type="checkbox"
-                  id="isGoogleLinkedToggle"
-                  checked={isGoogleLinked}
-                  onChange={() => setIsGoogleLinked(!isGoogleLinked)}
-                  className="h-4 w-4 text-amber-600 rounded border-stone-300 focus:ring-amber-500 cursor-pointer"
-                />
-                <label htmlFor="isGoogleLinkedToggle" className="font-bold text-stone-600 font-sans cursor-pointer text-[11px] leading-tight select-none">
-                  Google SSO Linked Identity
-                </label>
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center gap-1.5 select-none">
+                  <input
+                    type="checkbox"
+                    id="isGoogleLinkedToggle"
+                    checked={isGoogleLinked}
+                    onChange={() => setIsGoogleLinked(!isGoogleLinked)}
+                    className="h-4 w-4 text-amber-600 rounded border-stone-300 focus:ring-amber-500 cursor-pointer"
+                  />
+                  <label htmlFor="isGoogleLinkedToggle" className="font-bold text-stone-600 font-sans cursor-pointer text-[11px] leading-tight select-none">
+                    Google SSO Linked Identity
+                  </label>
+                </div>
+
+                {userRole !== 'admin' && userRole !== 'super_admin' && userRole !== 'wood_tab_manager' && (
+                  <div className="flex items-start gap-1.5 select-none bg-amber-50/70 border border-amber-200/80 rounded-xl p-2.5">
+                    <input
+                      type="checkbox"
+                      id="customMrpAccessToggle"
+                      checked={customMrpAccess}
+                      onChange={() => setCustomMrpAccess(!customMrpAccess)}
+                      className="h-4 w-4 mt-0.5 text-amber-700 rounded border-stone-300 focus:ring-amber-500 cursor-pointer"
+                    />
+                    <label htmlFor="customMrpAccessToggle" className="font-bold text-stone-700 font-sans cursor-pointer text-[11px] leading-tight select-none">
+                      Grant Wood &amp; BOM MRP Access (<span className="font-mono text-amber-800">mrp</span>)
+                      <span className="block font-normal text-[10px] text-stone-500 mt-0.5">
+                        Allows Wood inventory, BOM planning, and Purchase Requisition operations without full Admin access.
+                      </span>
+                    </label>
+                  </div>
+                )}
               </div>
 
               <div className="flex gap-2 justify-end pt-3 border-t border-stone-100">
