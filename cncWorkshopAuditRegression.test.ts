@@ -48,6 +48,7 @@
     getQueueDateFilterBounds,
     getQueueItemRunningStartTimestampMs,
     matchesQueueDateAndTimeFilter,
+    matchesQueueMachineFilter,
     resolveQueueFilterFromDashboardDrilldown,
   } from './src/components/cncQueueDateTimeFilter';
   import {
@@ -1858,5 +1859,166 @@
       assert.equal('amount' in patch, false);
       assert.equal('order_id' in patch, false);
       assert.equal('created_at' in patch, false);
+    });
+  });
+
+  describe('CNC Production Overview Machine-Type Card Drilldown & Queue Filtering', () => {
+    const NOW = new Date('2026-12-06T12:00:00+05:30');
+
+    it('maps Small and Big Machine Hours card drilldowns to exact machineFilter while preserving date range', () => {
+      const dashToday = computeCNCDashboardMetrics({
+        cncJobs: [],
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'today',
+        costConfig: DEFAULT_COST_CONFIG,
+        now: NOW,
+      });
+
+      const smallDrill = resolveQueueFilterFromDashboardDrilldown({
+        preset: 'today',
+        bounds: dashToday.bounds,
+        dateDimension: 'job_date',
+        statusFilter: 'all',
+        machineFilter: 'Small',
+      });
+      assert.equal(smallDrill.datePreset, 'today');
+      assert.equal(smallDrill.dateDimension, 'job_date');
+      assert.equal(smallDrill.statusFilter, 'all');
+      assert.equal(smallDrill.machineFilter, 'Small');
+
+      const bigDrill = resolveQueueFilterFromDashboardDrilldown({
+        preset: 'today',
+        bounds: dashToday.bounds,
+        dateDimension: 'job_date',
+        statusFilter: 'all',
+        machineFilter: 'Big',
+      });
+      assert.equal(bigDrill.datePreset, 'today');
+      assert.equal(bigDrill.machineFilter, 'Big');
+
+      // Existing non-machine KPI drilldowns still reset machineFilter to 'all'
+      const completedDrill = resolveQueueFilterFromDashboardDrilldown({
+        preset: 'today',
+        bounds: dashToday.bounds,
+        dateDimension: 'completion_date',
+        statusFilter: 'Completed',
+      });
+      assert.equal(completedDrill.machineFilter, 'all');
+    });
+
+    it('filters Job Queue strictly by Small / Big machine while preserving date filter, sorting, and All Machines reset', () => {
+      const smallJobMorning = makeJob({
+        id: 'q_small_1',
+        job_number: 'CNC-S1',
+        machine_name: 'Small',
+        job_date: '2026-12-06',
+        start_time: '09:00',
+        stop_time: '10:00',
+        status: 'Completed',
+      });
+      const smallJobNormalized = makeJob({
+        id: 'q_small_2',
+        job_number: 'CNC-S2',
+        machine_name: ' small ',
+        job_date: '2026-12-06',
+        start_time: '11:00',
+        stop_time: '12:00',
+        status: 'In Progress',
+      });
+      const bigJobToday = makeJob({
+        id: 'q_big_1',
+        job_number: 'CNC-B1',
+        machine_name: 'Big',
+        job_date: '2026-12-06',
+        start_time: '10:30',
+        stop_time: '13:30',
+        status: 'Completed',
+      });
+      const bigJobYesterday = makeJob({
+        id: 'q_big_yest',
+        job_number: 'CNC-B2',
+        machine_name: 'BIG',
+        job_date: '2026-12-05',
+        start_time: '14:00',
+        stop_time: '15:00',
+        status: 'Completed',
+      });
+      const unknownMachineJob = makeJob({
+        id: 'q_unknown_1',
+        job_number: 'CNC-U1',
+        machine_name: '',
+        job_date: '2026-12-06',
+        start_time: '15:00',
+        stop_time: '16:00',
+        status: 'Queued',
+      });
+
+      const queueItems = [
+        ...[smallJobNormalized, bigJobToday, smallJobMorning, bigJobYesterday, unknownMachineJob].map(
+          (job) => ({
+            id: job.id,
+            article_no: job.job_number,
+            job_date: job.job_date,
+            machine_name: job.machine_name || 'Small',
+            start_time: job.start_time,
+            stop_time: job.stop_time,
+            isOrderPendingOnly: false,
+            rawJob: job,
+          })
+        ),
+        {
+          id: 'pending_ord_101',
+          article_no: 'ORD-101',
+          job_date: '2026-12-06',
+          machine_name: 'Small',
+          isOrderPendingOnly: true,
+        },
+      ];
+
+      const applyFilters = (machineFilter: 'all' | 'Small' | 'Big', datePreset: 'today' | 'all') =>
+        queueItems
+          .filter(
+            (item) =>
+              matchesQueueMachineFilter(item, machineFilter) &&
+              matchesQueueDateAndTimeFilter(
+                item,
+                {
+                  datePreset,
+                  customStartDate: '',
+                  customEndDate: '',
+                  startTime: '',
+                  endTime: '',
+                  dateDimension: 'job_date',
+                },
+                NOW
+              )
+          )
+          .sort(compareCNCQueueItemsChronologically);
+
+      // 1. Small Machine + Today -> only Small jobs today in chronological order (excludes Big, blank machine, and unassigned pending orders)
+      const smallToday = applyFilters('Small', 'today');
+      assert.deepEqual(
+        smallToday.map((i) => i.id),
+        ['q_small_1', 'q_small_2']
+      );
+
+      // 2. Big Machine + Today -> only Big jobs today (excludes Dec 5 Big job and Small jobs)
+      const bigToday = applyFilters('Big', 'today');
+      assert.deepEqual(
+        bigToday.map((i) => i.id),
+        ['q_big_1']
+      );
+
+      // 3. Big Machine + All Dates -> includes Dec 6 & Dec 5 Big jobs sorted latest date first
+      const bigAllDates = applyFilters('Big', 'all');
+      assert.deepEqual(
+        bigAllDates.map((i) => i.id),
+        ['q_big_1', 'q_big_yest']
+      );
+
+      // 4. All Machines + All Dates -> restores full queue (including unknown & pending order)
+      const allMachinesAllDates = applyFilters('all', 'all');
+      assert.equal(allMachinesAllDates.length, 6);
     });
   });

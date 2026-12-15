@@ -17,6 +17,10 @@ import {
   toISTDateYMD,
 } from './cncDashboardDateFilter';
 import {
+  CNCMachineOption,
+  resolveNormalizedCNCMachine,
+} from './cncHelpers';
+import {
   ASIA_KOLKATA_TZ,
   getKolkataDateParts,
   getKolkataDateString,
@@ -57,15 +61,43 @@ export interface CNCQueueDateTimeFilterState {
   dateDimension?: CNCReportingDateDimension; // defaults to 'job_date'
 }
 
+export type CNCMachineFilter = 'all' | CNCMachineOption;
+
+export const CNC_MACHINE_FILTER_OPTIONS: ReadonlyArray<{
+  id: CNCMachineFilter;
+  label: string;
+}> = [
+  { id: 'all', label: 'All Machines' },
+  { id: 'Small', label: 'Small Machine' },
+  { id: 'Big', label: 'Big Machine' },
+];
+
 export interface QueueFilterableItem {
   id?: string;
   article_no?: string;
   job_date: string;
+  machine_name?: string;
   start_time?: string;
   stop_time?: string;
   is_overnight?: boolean;
+  isOrderPendingOnly?: boolean;
   rawJob?: CNCJob;
   rawOrder?: Order;
+}
+
+/**
+ * Evaluates whether a CNC Job Queue item matches the active machine-type filter.
+ * Uses canonical machine classification (`Small` / `Big`), keeping unassigned pending orders
+ * visible only under `all`.
+ */
+export function matchesQueueMachineFilter(
+  item: Pick<QueueFilterableItem, 'rawJob' | 'machine_name' | 'isOrderPendingOnly'>,
+  machineFilter: CNCMachineFilter = 'all'
+): boolean {
+  if (machineFilter === 'all') return true;
+  if (item.isOrderPendingOnly) return false;
+  const machineSource = item.rawJob ? item.rawJob.machine_name : item.machine_name;
+  return resolveNormalizedCNCMachine(machineSource) === machineFilter;
 }
 
 const pad2 = (n: number): string => String(n).padStart(2, '0');
@@ -492,14 +524,22 @@ export function resolveQueueFilterFromDashboardDrilldown(params: {
   bounds: CNCDateFilterBounds;
   dateDimension: CNCReportingDateDimension;
   statusFilter?: string;
+  machineFilter?: CNCMachineFilter;
 }): {
   datePreset: CNCQueueDatePreset;
   customStartDate: string;
   customEndDate: string;
   dateDimension: CNCReportingDateDimension;
   statusFilter: string;
+  machineFilter: CNCMachineFilter;
 } {
-  const { preset, bounds, dateDimension, statusFilter = 'all' } = params;
+  const {
+    preset,
+    bounds,
+    dateDimension,
+    statusFilter = 'all',
+    machineFilter = 'all',
+  } = params;
   let datePreset: CNCQueueDatePreset = 'custom';
   let customStartDate = bounds.startYMD || '';
   let customEndDate = bounds.endYMD || '';
@@ -520,6 +560,7 @@ export function resolveQueueFilterFromDashboardDrilldown(params: {
     customEndDate,
     dateDimension,
     statusFilter,
+    machineFilter,
   };
 }
 

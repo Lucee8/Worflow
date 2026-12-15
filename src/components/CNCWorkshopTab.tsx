@@ -47,10 +47,13 @@ import {
   validateCNCStatusTransition,
 } from './cncDashboardDateFilter';
 import {
+  CNC_MACHINE_FILTER_OPTIONS,
   CNC_QUEUE_DATE_OPTIONS,
+  CNCMachineFilter,
   CNCQueueDatePreset,
   compareCNCQueueItemsChronologically,
   matchesQueueDateAndTimeFilter,
+  matchesQueueMachineFilter,
   resolveQueueFilterFromDashboardDrilldown,
 } from './cncQueueDateTimeFilter';
 import { getKolkataDateParts, getKolkataDateString, parseDateTimestampMs } from './DateRangeFilter';
@@ -120,6 +123,7 @@ import {
   Plus, 
   Search, 
   Filter, 
+  ArrowLeft,
   ArrowRight, 
   Printer, 
   TrendingUp, 
@@ -319,6 +323,7 @@ export default function CNCWorkshopTab({
   // Search & Filter States
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [machineFilter, setMachineFilter] = useState<CNCMachineFilter>('all');
   const [queueDatePreset, setQueueDatePreset] = useState<CNCQueueDatePreset>('all');
   const [queueDateDimension, setQueueDateDimension] = useState<CNCReportingDateDimension>('job_date');
   const [queueCustomStart, setQueueCustomStart] = useState<string>('');
@@ -657,10 +662,11 @@ export default function CNCWorkshopTab({
     return items;
   }, [scopedCncJobs, activeAllCncJobs, pendingQueueOrders, orders, customerMap]);
 
-  // Filtered queue items based on search, Date & Time filter, Date Dimension, and statusFilter
+  // Filtered queue items based on search, Date & Time filter, Date Dimension, Machine Type, and statusFilter
   const hasActiveQueueFilters = Boolean(
     searchTerm.trim() ||
       statusFilter !== 'all' ||
+      machineFilter !== 'all' ||
       queueDatePreset !== 'all' ||
       queueDateDimension !== 'job_date' ||
       queueCustomStart ||
@@ -672,6 +678,7 @@ export default function CNCWorkshopTab({
   const handleClearQueueFilters = () => {
     setSearchTerm('');
     setStatusFilter('all');
+    setMachineFilter('all');
     setQueueDatePreset('all');
     setQueueDateDimension('job_date');
     setQueueCustomStart('');
@@ -740,6 +747,8 @@ export default function CNCWorkshopTab({
           (statusFilter === 'Completed' && item.status === 'Completed') ||
           (statusFilter === 'Rework' && item.status === 'Rework');
 
+        const matchMachine = matchesQueueMachineFilter(item, machineFilter);
+
         const matchDateTime = matchesQueueDateAndTimeFilter(item, {
           datePreset: queueDatePreset,
           customStartDate: queueCustomStart,
@@ -749,13 +758,14 @@ export default function CNCWorkshopTab({
           dateDimension: queueDateDimension,
         });
 
-        return matchSearch && matchStatus && matchDateTime;
+        return matchSearch && matchStatus && matchMachine && matchDateTime;
       })
       .sort(compareCNCQueueItemsChronologically);
   }, [
     queueItems,
     searchTerm,
     statusFilter,
+    machineFilter,
     queueDatePreset,
     queueDateDimension,
     queueCustomStart,
@@ -1004,13 +1014,15 @@ export default function CNCWorkshopTab({
   // KPI Click-to-Filter Drill-Down -> opens Job Queue showing the exact records counted by the KPI
   const handleDrilldownToQueue = (
     dimension: CNCReportingDateDimension,
-    targetStatus: string = 'all'
+    targetStatus: string = 'all',
+    targetMachine: CNCMachineFilter = 'all'
   ) => {
     const mapped = resolveQueueFilterFromDashboardDrilldown({
       preset: cncDatePreset,
       bounds: dashboardMetrics.bounds,
       dateDimension: dimension,
       statusFilter: targetStatus,
+      machineFilter: targetMachine,
     });
     setSearchTerm('');
     setQueueStartTime('');
@@ -1021,6 +1033,7 @@ export default function CNCWorkshopTab({
     setQueueCustomEnd(mapped.customEndDate);
     setQueueDateDimension(mapped.dateDimension);
     setStatusFilter(mapped.statusFilter);
+    setMachineFilter(mapped.machineFilter);
     setActiveSubTab('queue');
   };
 
@@ -3287,8 +3300,10 @@ export default function CNCWorkshopTab({
 
                   <button
                     type="button"
-                    onClick={() => handleDrilldownToQueue('job_date', 'all')}
-                    className="bg-slate-50/80 hover:bg-teal-50/40 border border-slate-200/70 hover:border-teal-300 p-3.5 rounded-xl text-left transition cursor-pointer"
+                    onClick={() => handleDrilldownToQueue('job_date', 'all', 'Small')}
+                    title="Click to open Job Queue filtered by Small Machine"
+                    aria-label="Small Machine Hours - view Small Machine jobs in Job Queue"
+                    className="group bg-slate-50/80 hover:bg-teal-50/50 border border-slate-200/70 hover:border-teal-400 hover:shadow-sm hover:-translate-y-0.5 p-3.5 rounded-xl text-left transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
                   >
                     <div className="flex items-center justify-between gap-1.5 text-xs font-bold text-slate-700">
                       <span className="flex items-center gap-1.5 min-w-0">
@@ -3302,15 +3317,21 @@ export default function CNCWorkshopTab({
                     <div className="text-2xl font-black text-slate-900 mt-1 font-display">
                       {dashboardMetrics.smallMachineHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
                     </div>
-                    <div className="text-[11px] text-slate-500 font-medium mt-0.5">
-                      {dashboardSectionLabels.machiningSubtitle}
+                    <div className="flex items-center justify-between gap-1 text-[11px] text-slate-500 font-medium mt-0.5">
+                      <span className="truncate">{dashboardSectionLabels.machiningSubtitle}</span>
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-teal-700 opacity-75 group-hover:opacity-100 shrink-0">
+                        <span>View jobs</span>
+                        <ArrowRight size={11} className="group-hover:translate-x-0.5 transition-transform" />
+                      </span>
                     </div>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => handleDrilldownToQueue('job_date', 'all')}
-                    className="bg-slate-50/80 hover:bg-slate-100/90 border border-slate-200/70 hover:border-slate-400 p-3.5 rounded-xl text-left transition cursor-pointer"
+                    onClick={() => handleDrilldownToQueue('job_date', 'all', 'Big')}
+                    title="Click to open Job Queue filtered by Big Machine"
+                    aria-label="Big Machine Hours - view Big Machine jobs in Job Queue"
+                    className="group bg-slate-50/80 hover:bg-slate-100/90 border border-slate-200/70 hover:border-slate-400 hover:shadow-sm hover:-translate-y-0.5 p-3.5 rounded-xl text-left transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
                   >
                     <div className="flex items-center justify-between gap-1.5 text-xs font-bold text-slate-700">
                       <span className="flex items-center gap-1.5 min-w-0">
@@ -3324,8 +3345,12 @@ export default function CNCWorkshopTab({
                     <div className="text-2xl font-black text-slate-900 mt-1 font-display">
                       {dashboardMetrics.bigMachineHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
                     </div>
-                    <div className="text-[11px] text-slate-500 font-medium mt-0.5">
-                      {dashboardSectionLabels.machiningSubtitle}
+                    <div className="flex items-center justify-between gap-1 text-[11px] text-slate-500 font-medium mt-0.5">
+                      <span className="truncate">{dashboardSectionLabels.machiningSubtitle}</span>
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-slate-600 opacity-75 group-hover:opacity-100 shrink-0">
+                        <span>View jobs</span>
+                        <ArrowRight size={11} className="group-hover:translate-x-0.5 transition-transform" />
+                      </span>
                     </div>
                   </button>
 
@@ -3697,6 +3722,23 @@ export default function CNCWorkshopTab({
                 </div>
 
                 <select
+                  aria-label="Filter Job Queue by Machine"
+                  value={machineFilter}
+                  onChange={(e) => setMachineFilter(e.target.value as CNCMachineFilter)}
+                  className={`px-3 py-2 border rounded-xl text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-teal-700 cursor-pointer ${
+                    machineFilter !== 'all'
+                      ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                      : 'bg-stone-50 border-stone-200 text-stone-700 focus:bg-white'
+                  }`}
+                >
+                  {CNC_MACHINE_FILTER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
                   aria-label="Filter Job Queue by Status"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
@@ -3815,6 +3857,37 @@ export default function CNCWorkshopTab({
                 )}
               </div>
             )}
+            {/* Active Machine Type Indicator Banner */}
+            {machineFilter !== 'all' && (
+              <div className="pt-2.5 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-[#115e59] font-bold">
+                    <Cpu size={12} />
+                    <span>
+                      Active Machine Filter: {machineFilter === 'Small' ? 'Small Machine' : 'Big Machine'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMachineFilter('all')}
+                    className="px-2.5 py-1 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 border border-stone-200 text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <X size={12} />
+                    <span>All Machines</span>
+                  </button>
+                </div>
+                {canAccessDashboard && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveSubTab('dashboard')}
+                    className="px-2.5 py-1 rounded-lg text-xs font-bold text-[#115e59] hover:bg-teal-50 inline-flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <ArrowLeft size={12} />
+                    <span>Back to CNC Dashboard</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Mobile Compact Search & Filter Strip */}
@@ -3893,6 +3966,23 @@ export default function CNCWorkshopTab({
                 </select>
 
                 <select
+                  aria-label="Filter Job Queue by Machine"
+                  value={machineFilter}
+                  onChange={(e) => setMachineFilter(e.target.value as CNCMachineFilter)}
+                  className={`py-1 px-2 border rounded-lg text-xs font-semibold focus:outline-none ${
+                    machineFilter !== 'all'
+                      ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                      : 'bg-stone-50 border-stone-200 text-stone-700 focus:bg-white'
+                  }`}
+                >
+                  {CNC_MACHINE_FILTER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
                   aria-label="Filter Job Queue by Status"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
@@ -3921,6 +4011,35 @@ export default function CNCWorkshopTab({
                 Queue: <strong className="text-teal-800 font-bold">{filteredQueueItems.length}</strong>
               </span>
             </div>
+
+            {machineFilter !== 'all' && (
+              <div className="pt-2 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-[#115e59] text-[11px] font-bold">
+                    <Cpu size={11} />
+                    <span>{machineFilter === 'Small' ? 'Small Machine' : 'Big Machine'}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMachineFilter('all')}
+                    className="px-2 py-0.5 rounded-md bg-stone-100 hover:bg-stone-200 text-stone-700 text-[11px] font-semibold inline-flex items-center gap-1"
+                  >
+                    <X size={11} />
+                    <span>All Machines</span>
+                  </button>
+                </div>
+                {canAccessDashboard && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveSubTab('dashboard')}
+                    className="text-[11px] font-bold text-[#115e59] inline-flex items-center gap-1"
+                  >
+                    <ArrowLeft size={11} />
+                    <span>Dashboard</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {(queueDatePreset === 'custom' || isQueueTimeFilterOpen || Boolean(queueStartTime || queueEndTime)) && (
               <div className="pt-2 border-t border-stone-100 grid grid-cols-2 gap-2">
