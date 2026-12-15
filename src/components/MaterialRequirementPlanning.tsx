@@ -9,12 +9,16 @@ import {
   BookOpen,
   Boxes,
   Building2,
+  CheckCircle2,
   ClipboardCheck,
   DollarSign,
+  Download,
+  FilePlus2,
   Hammer,
   Layers,
   LayoutDashboard,
   Package,
+  RefreshCw,
   Search,
   ShoppingCart,
   Sliders,
@@ -31,7 +35,14 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../db/firebase';
 import { fetchHardwareDashboardProjection, HARDWARE_COLLECTIONS } from '../db/hardwareService';
-import { WOOD_COLLECTIONS } from '../db/woodService';
+import {
+  createPurchaseRequisitionTransaction,
+  parseFriendlyWoodError,
+  syncOrderFlowBomsTransaction,
+  updatePurchaseRequisitionStatusTransaction,
+  WOOD_COLLECTIONS,
+} from '../db/woodService';
+import { isWoodMrpOperator } from '../permissions';
 import {
   Customer,
   HardwareDashboardProjection,
@@ -40,8 +51,11 @@ import {
   HardwareJob,
   HardwarePermissionsMap,
   HardwareStaffMember,
+  HardwareSupplier,
   Order,
   ProjectBOMRecord,
+  PurchaseRequisitionRecord,
+  PurchaseRequisitionStatus,
   StatusLog,
   User,
   WoodAllocation,
@@ -66,21 +80,25 @@ import {
 import { roundCurrency, roundQty } from './hardwareAccounting';
 import {
   computeWoodFreeStock,
+  computeWoodLedgerFlowTotals,
   computeWoodStockStatus,
   normalizeWoodItemForUI,
 } from './woodAccounting';
 import {
-  evaluateProjectBomSummary,
+  buildConsolidatedPurchaseRequisitionDraft,
+  evaluateConsolidatedMrpDemand,
   extractConfirmedOrderFlowProductLines,
   findLinkedHardwareJobForLine,
+  formatConsolidatedPurchaseRequisitionCsv,
 } from './mrpBomHelpers';
 import {
   formatDateTimeShort,
   formatINR,
   formatQtyNum,
   normalizeHardwareItemForUI,
+  todayISTDateString,
 } from './hardware/hardwareUIServiceBoundary';
-import { FeedbackBanner, HardwareEmptyState } from './hardware/HardwareUICommon';
+import { FeedbackBanner, HardwareEmptyState, HardwareModal } from './hardware/HardwareUICommon';
 import HardwareManagementModule from './hardware/HardwareManagementModule';
 import { WoodCatalogPanel } from './wood/WoodCatalogPanel';
 import { WoodPurchasesPanel } from './wood/WoodPurchasesPanel';
@@ -151,8 +169,16 @@ export default function MaterialRequirementPlanning({
   const [hardwareJobs, setHardwareJobs] = useState<HardwareJob[]>([]);
   const [hardwareAllocations, setHardwareAllocations] = useState<HardwareIssueAllocation[]>([]);
   const [hardwareStaff, setHardwareStaff] = useState<HardwareStaffMember[]>([]);
+  const [hardwareSuppliers, setHardwareSuppliers] = useState<HardwareSupplier[]>([]);
+  const [purchaseRequisitions, setPurchaseRequisitions] = useState<PurchaseRequisitionRecord[]>([]);
   const [hwDashboardProjection, setHwDashboardProjection] =
     useState<HardwareDashboardProjection | null>(null);
+
+  const [syncingBoms, setSyncingBoms] = useState(false);
+  const [consolidatedReqModalOpen, setConsolidatedReqModalOpen] = useState(false);
+  const [creatingReq, setCreatingReq] = useState(false);
+  const [reqNotes, setReqNotes] = useState('');
+  const [updatingReqId, setUpdatingReqId] = useState<string | null>(null);
 
   const [collectionErrors, setCollectionErrors] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{
@@ -166,6 +192,7 @@ export default function MaterialRequirementPlanning({
     const role = String(currentUser?.role || '').trim().toLowerCase();
     return role === 'super_admin' || role === 'admin';
   }, [currentUser?.role, hardwareIsSuperAdmin]);
+  const isWoodOperatorUser = useMemo(() => isWoodMrpOperator(currentUser), [currentUser]);
 
   const canReadHardwareMaster =
     hardwareIsSuperAdmin ||
@@ -177,6 +204,14 @@ export default function MaterialRequirementPlanning({
       'jobs.view',
       'reports.view',
       'ledger.view',
+    ]);
+  const canReadHardwareSuppliers =
+    hardwareIsSuperAdmin ||
+    hasAnyHardwareCapability(effectiveHwPerms, [
+      'suppliers.view',
+      'purchases.view',
+      'items.manage',
+      'purchases.create',
     ]);
   const canSeeHardwareValuation =
     hardwareIsSuperAdmin ||
@@ -515,11 +550,61 @@ export default function MaterialRequirementPlanning({
       setHwDashboardProjection(null);
     }
 
+    // 12. Hardware Suppliers (strictly capability-gated for purchase requisition contact/GST enrichment)
+    if (canReadHardwareSuppliers) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, HARDWARE_COLLECTIONS.suppliers),
+          (snapshot) => {
+            clearErr('hardwareSuppliers');
+            const list = snapshot.docs
+              .map((d) => ({ ...(d.data() as HardwareSupplier), id: d.id }))
+              .sort((a, b) => a.name.localeCompare(b.name));
+            setHardwareSuppliers(list);
+          },
+          (error) =>
+            setErr('hardwareSuppliers', error, OperationType.LIST, HARDWARE_COLLECTIONS.suppliers)
+        )
+      );
+    } else {
+      setHardwareSuppliers([]);
+    }
+
+    // 13. Persistent Purchase Requisitions (gated to Wood MRP operators)
+    if (isWoodOperatorUser) {
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, WOOD_COLLECTIONS.purchaseRequisitions),
+            orderBy('created_at', 'desc')
+          ),
+          (snapshot) => {
+            clearErr('purchaseRequisitions');
+            const list = snapshot.docs.map((d) => ({
+              ...(d.data() as PurchaseRequisitionRecord),
+              id: d.id,
+            }));
+            setPurchaseRequisitions(list);
+          },
+          (error) =>
+            setErr(
+              'purchaseRequisitions',
+              error,
+              OperationType.LIST,
+              WOOD_COLLECTIONS.purchaseRequisitions
+            )
+        )
+      );
+    } else {
+      setPurchaseRequisitions([]);
+    }
+
     return () => {
       unsubs.forEach((fn) => fn());
     };
   }, [
     canReadHardwareMaster,
+    canReadHardwareSuppliers,
     canSeeHardwareValuation,
     canViewHardwareAllocations,
     canViewHardwareDashboard,
@@ -528,6 +613,7 @@ export default function MaterialRequirementPlanning({
     effectiveHwPerms,
     hardwareIsSuperAdmin,
     isWoodAdmin,
+    isWoodOperatorUser,
   ]);
 
   // Extract Confirmed OrderFlow Product Lines
@@ -593,16 +679,7 @@ export default function MaterialRequirementPlanning({
       }
     }
 
-    const totalPurchasesValue = roundCurrency(
-      woodLedger
-        .filter((tx) => tx.tx_type === 'PURCHASE')
-        .reduce((sum, tx) => sum + (Number(tx.total_cost_excl_gst) || 0), 0)
-    );
-    const totalConsumedValue = roundCurrency(
-      woodLedger
-        .filter((tx) => tx.tx_type === 'CONSUMPTION')
-        .reduce((sum, tx) => sum + (Number(tx.total_cost_excl_gst) || 0), 0)
-    );
+    const { totalPurchasesValue, totalConsumedValue } = computeWoodLedgerFlowTotals(woodLedger);
 
     return {
       skuCount: activeWoodItems.length,
@@ -663,7 +740,85 @@ export default function MaterialRequirementPlanning({
     };
   }, [activeHardwareItems, canReadHardwareMaster, hwDashboardProjection]);
 
-  // Evaluate BOM readiness across all active OrderFlow lines
+  // Deterministic cross-order stock allocation & demand evaluation
+  const consolidatedDemand = useMemo(
+    () =>
+      evaluateConsolidatedMrpDemand({
+        orderLines: activeOrderLinesForDashboard,
+        bomByProjectId,
+        woodInventory: woodItems,
+        hardwareInventory: hardwareItems,
+        woodAllocations,
+        hardwareAllocations,
+        hardwareJobs,
+      }),
+    [
+      activeOrderLinesForDashboard,
+      bomByProjectId,
+      hardwareAllocations,
+      hardwareItems,
+      hardwareJobs,
+      woodAllocations,
+      woodItems,
+    ]
+  );
+
+  const bomPanelConsolidatedDemand = useMemo(
+    () =>
+      includeDispatchedLines
+        ? evaluateConsolidatedMrpDemand({
+            orderLines: allOrderLines,
+            bomByProjectId,
+            woodInventory: woodItems,
+            hardwareInventory: hardwareItems,
+            woodAllocations,
+            hardwareAllocations,
+            hardwareJobs,
+          })
+        : consolidatedDemand,
+    [
+      allOrderLines,
+      bomByProjectId,
+      consolidatedDemand,
+      hardwareAllocations,
+      hardwareItems,
+      hardwareJobs,
+      includeDispatchedLines,
+      woodAllocations,
+      woodItems,
+    ]
+  );
+
+  const consolidatedRequisitionDraft = useMemo(
+    () =>
+      buildConsolidatedPurchaseRequisitionDraft({
+        scope: 'consolidated',
+        allOrderLines: activeOrderLinesForDashboard,
+        bomByProjectId,
+        woodInventory: woodItems,
+        hardwareInventory: hardwareItems,
+        woodAllocations,
+        hardwareAllocations,
+        hardwareJobs,
+        woodSuppliers,
+        hardwareSuppliers,
+        canSeeHardwareValuation,
+      }),
+    [
+      activeOrderLinesForDashboard,
+      bomByProjectId,
+      canSeeHardwareValuation,
+      hardwareAllocations,
+      hardwareItems,
+      hardwareJobs,
+      hardwareSuppliers,
+      woodAllocations,
+      woodItems,
+      woodSuppliers,
+    ]
+  );
+
+  // Evaluate BOM readiness across all active OrderFlow lines using cross-order summaries
   const orderBomRows = useMemo(() => {
     const q = dashboardOrderSearch.trim().toLowerCase();
     return activeOrderLinesForDashboard
@@ -671,16 +826,17 @@ export default function MaterialRequirementPlanning({
         const bomRecord = bomByProjectId.get(line.order_id);
         const bomItems = bomRecord?.items || [];
         const linkedJob = findLinkedHardwareJobForLine(line, hardwareJobs);
-        const summary = evaluateProjectBomSummary({
-          bomItems,
-          orderId: line.order_id,
-          orderLineId: line.order_line_id,
-          woodInventory: woodItems,
-          woodAllocations,
-          hardwareInventory: hardwareItems,
-          hardwareAllocations,
-          linkedHardwareJob: linkedJob,
-        });
+        const summary = consolidatedDemand.orderSummariesByOrderId.get(line.order_id) || {
+          readiness: 'No Requirements' as const,
+          totalLines: 0,
+          woodLines: 0,
+          hardwareLines: 0,
+          satisfiedLines: 0,
+          shortageLines: 0,
+          unlinkedLines: 0,
+          totalEstimatedShortageCost: 0,
+          evaluations: [],
+        };
         return {
           line,
           bomCount: bomItems.length,
@@ -700,18 +856,96 @@ export default function MaterialRequirementPlanning({
   }, [
     activeOrderLinesForDashboard,
     bomByProjectId,
+    consolidatedDemand,
     dashboardOrderSearch,
-    hardwareAllocations,
-    hardwareItems,
     hardwareJobs,
-    woodAllocations,
-    woodItems,
   ]);
 
-  const totalBomShortageOrders = useMemo(
-    () => orderBomRows.filter((r) => r.summary.shortageLines > 0).length,
-    [orderBomRows]
-  );
+  const totalBomShortageOrders = consolidatedDemand.shortageOrderCount;
+
+  const handleSyncOrderFlowBoms = useCallback(async () => {
+    if (!isWoodOperatorUser) return;
+    setSyncingBoms(true);
+    try {
+      const res = await syncOrderFlowBomsTransaction({
+        actor: currentUser,
+        orders,
+        woodInventory: woodItems,
+        hardwareInventory: hardwareItems,
+      });
+      notify(
+        'success',
+        `OrderFlow BOM sync complete: ${res.createdCount} initialized, ${res.updatedCount} rescaled, ${res.skippedCount} unchanged.`
+      );
+    } catch (err) {
+      notify('error', parseFriendlyWoodError(err));
+    } finally {
+      setSyncingBoms(false);
+    }
+  }, [currentUser, hardwareItems, isWoodOperatorUser, notify, orders, woodItems]);
+
+  const handleCreateConsolidatedRequisition = async (initialStatus: 'Draft' | 'Submitted') => {
+    if (consolidatedRequisitionDraft.lines.length === 0) return;
+    setCreatingReq(true);
+    try {
+      const created = await createPurchaseRequisitionTransaction({
+        actor: currentUser,
+        scope: consolidatedRequisitionDraft.scope,
+        source_order_ids: consolidatedRequisitionDraft.source_order_ids,
+        source_article_nos: consolidatedRequisitionDraft.source_article_nos,
+        lines: consolidatedRequisitionDraft.lines,
+        total_shortage_lines: consolidatedRequisitionDraft.total_shortage_lines,
+        total_estimated_cost: consolidatedRequisitionDraft.total_estimated_cost,
+        has_restricted_hardware_costs: consolidatedRequisitionDraft.has_restricted_hardware_costs,
+        demand_signature: consolidatedRequisitionDraft.demand_signature,
+        notes: reqNotes.trim() || undefined,
+        initial_status: initialStatus,
+      });
+      notify(
+        'success',
+        `Saved Purchase Requisition ${created.requisition_number} (${created.status}) with ${created.total_shortage_lines} shortage line(s).`
+      );
+      setReqNotes('');
+      setConsolidatedReqModalOpen(false);
+    } catch (err) {
+      notify('error', parseFriendlyWoodError(err));
+    } finally {
+      setCreatingReq(false);
+    }
+  };
+
+  const handleUpdateRequisitionStatus = async (
+    reqId: string,
+    status: PurchaseRequisitionStatus
+  ) => {
+    setUpdatingReqId(reqId);
+    try {
+      const updated = await updatePurchaseRequisitionStatusTransaction({
+        actor: currentUser,
+        req_id: reqId,
+        status,
+      });
+      notify('success', `Requisition ${updated.requisition_number} updated to ${updated.status}.`);
+    } catch (err) {
+      notify('error', parseFriendlyWoodError(err));
+    } finally {
+      setUpdatingReqId(null);
+    }
+  };
+
+  const handleExportSavedRequisition = (req: PurchaseRequisitionRecord) => {
+    const csv = formatConsolidatedPurchaseRequisitionCsv(
+      `${req.requisition_number} (${req.scope})`,
+      req.lines
+    );
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${req.requisition_number}_${todayISTDateString()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const totalCombinedAlertCount = woodStats.lowItems.length + hardwareStats.lowCount;
   const totalCombinedValuation = useMemo(() => {
@@ -992,7 +1226,7 @@ export default function MaterialRequirementPlanning({
                   Live material availability, Wood reservations, and Hardware issue status per active order line.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
                   <Search
                     size={13}
@@ -1006,6 +1240,27 @@ export default function MaterialRequirementPlanning({
                     className="pl-8 pr-3 py-1.5 bg-stone-50 border border-stone-200 rounded-lg text-xs text-stone-800 focus:outline-none focus:ring-1 focus:ring-[#593622]"
                   />
                 </div>
+                {isWoodOperatorUser && (
+                  <button
+                    type="button"
+                    disabled={syncingBoms}
+                    onClick={handleSyncOrderFlowBoms}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 text-xs font-bold hover:bg-amber-100 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    <RefreshCw size={12} className={syncingBoms ? 'animate-spin' : ''} />
+                    {syncingBoms ? 'Syncing BOMs...' : 'Sync OrderFlow BOMs'}
+                  </button>
+                )}
+                {isWoodOperatorUser && consolidatedRequisitionDraft.lines.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConsolidatedReqModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#593622]/30 bg-white text-[#593622] text-xs font-bold hover:bg-stone-50 transition cursor-pointer"
+                  >
+                    <FilePlus2 size={12} />
+                    Consolidated PR ({consolidatedRequisitionDraft.lines.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveTab('bom')}
@@ -1257,6 +1512,132 @@ export default function MaterialRequirementPlanning({
               </div>
             </div>
           </div>
+          {/* PERSISTENT PURCHASE REQUISITIONS & CONSOLIDATED SHORTAGES */}
+          {isWoodOperatorUser && (
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-black uppercase text-[#593622] flex items-center gap-2">
+                    <ShoppingCart size={16} />
+                    Purchase Requisitions (Cross-Order Wood &amp; Hardware)
+                  </h3>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    Shared free stock is allocated deterministically by delivery priority; duplicate active requisitions for identical shortages are blocked.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={consolidatedRequisitionDraft.lines.length === 0}
+                  onClick={() => setConsolidatedReqModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#593622] text-white text-xs font-bold hover:bg-[#462a1a] disabled:opacity-50 cursor-pointer self-start"
+                >
+                  <FilePlus2 size={13} />
+                  Generate Consolidated Requisition ({consolidatedRequisitionDraft.lines.length})
+                </button>
+              </div>
+
+              {purchaseRequisitions.length === 0 ? (
+                <div className="p-6 text-center text-stone-500 text-xs bg-stone-50 rounded-xl border border-stone-200/70">
+                  No persistent Purchase Requisitions saved yet. Generate a consolidated or order-level requisition when BOM shortages appear.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-stone-50 border-y border-stone-200 text-stone-500 font-bold uppercase text-[10px] tracking-wider">
+                        <th className="py-2 px-3">Requisition #</th>
+                        <th className="py-2 px-3">Scope / Articles</th>
+                        <th className="py-2 px-3 text-center">Lines</th>
+                        <th className="py-2 px-3 text-right">Est. Total</th>
+                        <th className="py-2 px-3">Status</th>
+                        <th className="py-2 px-3">Updated</th>
+                        <th className="py-2 px-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {purchaseRequisitions.slice(0, 15).map((req) => {
+                        const isTerminal = req.status === 'Ordered' || req.status === 'Cancelled';
+                        const hideCost = req.has_restricted_hardware_costs && !canSeeHardwareValuation;
+                        return (
+                          <tr key={req.id} className="hover:bg-amber-50/20">
+                            <td className="py-2.5 px-3 font-mono font-bold text-[#593622] whitespace-nowrap">
+                              {req.requisition_number}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span className="text-[10px] uppercase font-bold text-stone-500 block">
+                                {req.scope.replace('_', ' ')}
+                                {req.parent_group_id ? ` · ${req.parent_group_id}` : ''}
+                              </span>
+                              <span className="text-stone-800 font-medium">
+                                {req.source_article_nos.join(', ') || '—'}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono font-bold">
+                              {req.total_shortage_lines}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums">
+                              {hideCost || req.total_estimated_cost === null
+                                ? 'Restricted'
+                                : formatINR(req.total_estimated_cost)}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${
+                                  req.status === 'Ordered'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : req.status === 'Cancelled'
+                                    ? 'bg-stone-100 text-stone-500 border-stone-200'
+                                    : req.status === 'Submitted' || req.status === 'Partially Ordered'
+                                    ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                {req.status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-[11px] text-stone-500 whitespace-nowrap">
+                              {formatDateTimeShort(req.updated_at)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                {(!isTerminal || isWoodAdmin) && (
+                                  <select
+                                    aria-label={`Status for ${req.requisition_number}`}
+                                    disabled={updatingReqId === req.id}
+                                    value={req.status}
+                                    onChange={(e) =>
+                                      void handleUpdateRequisitionStatus(
+                                        req.id,
+                                        e.target.value as PurchaseRequisitionStatus
+                                      )
+                                    }
+                                    className="px-2 py-1 border border-stone-200 rounded-lg bg-white text-[11px] font-semibold"
+                                  >
+                                    <option value="Draft">Draft</option>
+                                    <option value="Submitted">Submitted</option>
+                                    <option value="Partially Ordered">Partially Ordered</option>
+                                    <option value="Ordered">Ordered</option>
+                                    <option value="Cancelled">Cancelled</option>
+                                  </select>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleExportSavedRequisition(req)}
+                                  className="px-2 py-1 rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-100 text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1"
+                                >
+                                  <Download size={11} /> CSV
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -1269,12 +1650,19 @@ export default function MaterialRequirementPlanning({
           activeOrderId={activeOrderId}
           onSelectOrderId={setActiveOrderId}
           bomByProjectId={bomByProjectId}
+          consolidatedDemand={bomPanelConsolidatedDemand}
           woodItems={woodItems}
           woodAllocations={woodAllocations}
+          woodSuppliers={woodSuppliers}
           hardwareItems={hardwareItems}
           hardwareJobs={hardwareJobs}
           hardwareAllocations={hardwareAllocations}
           hardwareStaff={hardwareStaff}
+          hardwareSuppliers={hardwareSuppliers}
+          purchaseRequisitions={purchaseRequisitions}
+          isWoodOperator={isWoodOperatorUser}
+          onSyncOrderFlowBoms={handleSyncOrderFlowBoms}
+          syncingBoms={syncingBoms}
           canManageHardwareJobs={canManageHardwareJobs}
           canIssueHardware={canIssueHardware}
           canOverrideNegativeHardware={canOverrideNegativeHardware}
@@ -1386,6 +1774,137 @@ export default function MaterialRequirementPlanning({
           isSuperAdmin={hardwareIsSuperAdmin}
         />
       )}
+
+      {/* Consolidated Cross-Order Purchase Requisition Modal */}
+      <HardwareModal
+        open={consolidatedReqModalOpen}
+        title="Consolidated Cross-Order Purchase Requisition"
+        subtitle={`Combined shortages across ${consolidatedRequisitionDraft.source_article_nos.length} active order(s)`}
+        onClose={() => setConsolidatedReqModalOpen(false)}
+        maxWidthClass="max-w-4xl"
+      >
+        <div className="space-y-3 text-xs">
+          {consolidatedRequisitionDraft.lines.length === 0 ? (
+            <div className="py-8 text-center text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl">
+              <CheckCircle2 size={24} className="mx-auto mb-2" />
+              <p className="font-bold">Zero Consolidated Shortages</p>
+              <p className="text-emerald-700 mt-0.5">
+                Current physical free stock and project reservations cover all configured BOM requirements.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-amber-950">
+                <div>
+                  <span className="font-bold">
+                    {consolidatedRequisitionDraft.wood_shortage_lines} Wood +{' '}
+                    {consolidatedRequisitionDraft.hardware_shortage_lines} Hardware shortage line(s)
+                  </span>
+                  <span className="block text-[11px] text-amber-800 mt-0.5">
+                    Est. Total:{' '}
+                    {consolidatedRequisitionDraft.total_estimated_cost === null
+                      ? 'Restricted (Hardware valuation hidden)'
+                      : formatINR(consolidatedRequisitionDraft.total_estimated_cost)}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={creatingReq}
+                    onClick={() => void handleCreateConsolidatedRequisition('Draft')}
+                    className="px-3 py-1.5 rounded-lg border border-[#593622] text-[#593622] bg-white font-semibold hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+                  >
+                    Save Draft PR
+                  </button>
+                  <button
+                    type="button"
+                    disabled={creatingReq}
+                    onClick={() => void handleCreateConsolidatedRequisition('Submitted')}
+                    className="px-3 py-1.5 rounded-lg bg-[#593622] text-white font-semibold hover:bg-[#462a1a] disabled:opacity-50 cursor-pointer"
+                  >
+                    {creatingReq ? 'Saving...' : 'Submit PR'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const csv = formatConsolidatedPurchaseRequisitionCsv(
+                        'Consolidated Active Orders',
+                        consolidatedRequisitionDraft.lines
+                      );
+                      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `consolidated_pr_${todayISTDateString()}.csv`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-200 bg-white text-stone-700 font-semibold hover:bg-stone-50 cursor-pointer"
+                  >
+                    <Download size={12} /> CSV
+                  </button>
+                </div>
+              </div>
+
+              <label className="block">
+                <span className="font-semibold text-stone-700">Procurement Notes (Optional)</span>
+                <input
+                  type="text"
+                  value={reqNotes}
+                  onChange={(e) => setReqNotes(e.target.value)}
+                  placeholder="Urgent delivery schedule or supplier instructions..."
+                  className="mt-1 w-full px-3 py-2 border border-stone-200 rounded-lg"
+                />
+              </label>
+
+              <div className="overflow-x-auto border border-stone-200 rounded-xl max-h-[340px]">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-[#faf7f4] border-b border-stone-200 text-[11px] text-stone-600 uppercase">
+                      <th className="py-2 px-3">Material</th>
+                      <th className="py-2 px-3">Impacted Orders</th>
+                      <th className="py-2 px-3 text-right">Shortage</th>
+                      <th className="py-2 px-3">Supplier &amp; GST</th>
+                      <th className="py-2 px-3 text-right">Est. Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {consolidatedRequisitionDraft.lines.map((r) => (
+                      <tr key={r.line_key}>
+                        <td className="py-2 px-3">
+                          <span className="font-semibold text-stone-900 block">
+                            {r.material_name}
+                          </span>
+                          <span className="text-[10px] font-mono text-stone-500">
+                            {r.type === 'wood' ? 'Wood' : 'HW'} · {r.material_code || 'UNLINKED'}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 text-[11px] text-stone-600">
+                          {r.source_article_nos.join(', ')}
+                        </td>
+                        <td className="py-2 px-3 text-right font-bold text-red-700 tabular-nums whitespace-nowrap">
+                          {formatQtyNum(r.shortage_qty)} {r.unit}
+                        </td>
+                        <td className="py-2 px-3 text-[11px] text-stone-600">
+                          <span className="font-medium text-stone-800 block">{r.supplier_name}</span>
+                          {(r.supplier_phone || r.supplier_gst) && (
+                            <span className="text-[10px] text-stone-500">
+                              {[r.supplier_phone, r.supplier_gst].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right font-semibold tabular-nums">
+                          {r.estimated_cost === null ? 'Restricted' : formatINR(r.estimated_cost)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      </HardwareModal>
     </div>
   );
 }

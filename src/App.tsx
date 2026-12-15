@@ -82,12 +82,15 @@ import LoginScreen from './components/LoginScreen';
 import Sidebar from './components/Sidebar';
 import {
   hasPermission,
+  isUserAuthorized,
+  canAutoInitializeBom,
   getDefaultTabForRole,
   getRoleDisplayName,
   canMoveModuleRecordToTrash,
   canSoftDeleteCRMQuotation,
   canCreateStandaloneOrder,
 } from './permissions';
+import { syncOrderFlowBomsTransaction } from './db/woodService';
 import { HardwarePermissionsMap } from './types';
 import { subscribeMyHardwarePermissions } from './db/hardwarePermissionService';
 import { createEmptyHardwarePermissions, hasAnyHardwareViewCapability } from './components/hardwarePermissions';
@@ -234,9 +237,12 @@ export default function App() {
       if (tab === 'hardware') {
         return hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
       }
+      if (currentUser) {
+        return isUserAuthorized(currentUser, tab);
+      }
       return hasPermission(role, tab);
     },
-    [hardwareIsSuperAdmin, hardwarePermissions]
+    [currentUser, hardwareIsSuperAdmin, hardwarePermissions]
   );
 
   // Debounced localStorage cache persistence (prevents main-thread JSON.stringify bursts on multi-collection sync)
@@ -683,7 +689,7 @@ export default function App() {
         : null;
     const defaultTab = getDefaultTabForRole(updatedUser.role);
     setCurrentTab(
-      requestedTab === 'hardware' || (requestedTab && hasPermission(updatedUser.role, requestedTab))
+      requestedTab === 'hardware' || (requestedTab && isUserAuthorized(updatedUser, requestedTab))
         ? requestedTab
         : defaultTab
     );
@@ -812,12 +818,22 @@ export default function App() {
       payments: [...newPayments, ...db.payments],
     });
 
+    if (currentUser && auth.currentUser && canAutoInitializeBom(currentUser)) {
+      Promise.all(firebasePromises).finally(() => {
+        void syncOrderFlowBomsTransaction({
+          actor: currentUser,
+          orders: ordersToAdd,
+        }).catch((err) => console.warn('Order Auto-BOM initialization notice:', err));
+      });
+    }
+
     setCurrentTab('orders'); // Jump back to listings tab
     const articleSummary = ordersToAdd.map((o) => o.article_no).join(', ');
     alert(`Success: ${ordersToAdd.length} Work Order(s) registered! Article NO(s): ${articleSummary}`);
   };
 
   const handleUpdateOrder = (updatedOrder: Order, newLog?: StatusLog) => {
+    const prevOrder = db.orders.find((o) => o.id === updatedOrder.id);
     const freshOrders = db.orders.map((o) => (o.id === updatedOrder.id ? updatedOrder : o));
     let freshLogs = [...db.statusLogs];
     if (newLog) {
@@ -834,7 +850,21 @@ export default function App() {
     saveOrderToFirebase(updatedOrder, {
       actor: currentUser,
       statusLog: newLog,
-    }).catch(err => console.error("Failed to update order in Firestore:", err));
+    })
+      .then(() => {
+        const bomInputsChanged =
+          !prevOrder ||
+          prevOrder.no_of_units !== updatedOrder.no_of_units ||
+          prevOrder.material !== updatedOrder.material ||
+          prevOrder.wood_schedule !== updatedOrder.wood_schedule;
+        if (bomInputsChanged && currentUser && auth.currentUser && canAutoInitializeBom(currentUser)) {
+          void syncOrderFlowBomsTransaction({
+            actor: currentUser,
+            orders: [updatedOrder],
+          }).catch((err) => console.warn('Order update Auto-BOM sync notice:', err));
+        }
+      })
+      .catch(err => console.error("Failed to update order in Firestore:", err));
     if (newLog && !(currentUser && auth.currentUser)) {
       saveStatusLogToFirebase(newLog).catch(err => console.error("Failed to save status log in Firestore:", err));
     }
@@ -1182,6 +1212,7 @@ export default function App() {
       }
 
       const allocatedItemTotals = allocateQuotationGrandTotalAcrossItems(sanitizedQuote);
+      const syncedOrdersForBom: Order[] = [];
 
       sanitizedQuote.items.forEach((item, idx) => {
         const itemTotal =
@@ -1237,6 +1268,7 @@ export default function App() {
             updated_at: new Date().toISOString(),
           };
           freshOrders[existingOrderIndex] = updatedOrder;
+          syncedOrdersForBom.push(updatedOrder);
           saveOrderToFirebase(updatedOrder, { actor: currentUser }).catch(err => console.error("Order update failed:", err));
 
           // Preserve actual recorded historical payment transactions without rewriting or reducing them.
@@ -1311,6 +1343,7 @@ export default function App() {
           };
 
           freshOrders = [newOrder, ...freshOrders];
+          syncedOrdersForBom.push(newOrder);
 
           // Create payment record for new order
           const paymentRecord: Payment = {
@@ -1385,6 +1418,13 @@ export default function App() {
         crmCustomers: freshCrmCustomers,
         crmPayments: freshCrmPayments,
       });
+
+      if (syncedOrdersForBom.length > 0 && currentUser && auth.currentUser && canAutoInitializeBom(currentUser)) {
+        void syncOrderFlowBomsTransaction({
+          actor: currentUser,
+          orders: syncedOrdersForBom,
+        }).catch((err) => console.warn('Quotation Auto-BOM sync notice:', err));
+      }
     } else {
       updateDbState({ ...currentDb, crmQuotations: updatedQuotations });
     }
@@ -1846,7 +1886,7 @@ export default function App() {
           <React.Suspense fallback={<TabLoadingFallback />}>
 
           {/* TAB: DASHBOARD VIEW (Admin Only) */}
-          {currentTab === 'dashboard' && hasPermission(currentUser.role, 'dashboard') && (
+          {currentTab === 'dashboard' && isUserAuthorized(currentUser, 'dashboard') && (
             <motion.div
               key="dashboard"
               initial={{ opacity: 0, y: 15 }}
@@ -1871,7 +1911,7 @@ export default function App() {
           )}
 
           {/* TAB: CRM MODULE TAB (Admin & Manager) */}
-          {currentTab === 'crm' && hasPermission(currentUser.role, 'crm') && (
+          {currentTab === 'crm' && isUserAuthorized(currentUser, 'crm') && (
             <motion.div
               key="crm"
               initial={{ opacity: 0, y: 15 }}
@@ -1911,7 +1951,7 @@ export default function App() {
           )}
 
           {/* TAB: ORDERS DIRECTORY LISTINGS (Admin & Manager) */}
-          {currentTab === 'orders' && hasPermission(currentUser.role, 'orders') && (
+          {currentTab === 'orders' && isUserAuthorized(currentUser, 'orders') && (
             <motion.div
               key="orders"
               initial={{ opacity: 0, y: 15 }}
@@ -1939,7 +1979,7 @@ export default function App() {
           )}
 
           {/* TAB: CUSTOMER PROFILES PIPELINES & HISTORY (Admin Only) */}
-          {currentTab === 'customers' && hasPermission(currentUser.role, 'customers') && (
+          {currentTab === 'customers' && isUserAuthorized(currentUser, 'customers') && (
             <motion.div
               key="customers"
               initial={{ opacity: 0, y: 15 }}
@@ -1963,7 +2003,7 @@ export default function App() {
           )}
 
           {/* TAB: WOOD MANAGEMENT REQUIREMENT REQUESTS (Admin & Wood Tab Manager) */}
-          {currentTab === 'wood_management' && hasPermission(currentUser.role, 'wood_management') && (
+          {currentTab === 'wood_management' && isUserAuthorized(currentUser, 'wood_management') && (
             <motion.div
               key="wood_management"
               initial={{ opacity: 0, y: 15 }}
@@ -1979,7 +2019,7 @@ export default function App() {
           )}
 
           {/* TAB: CNC WORKSHOP (Admin & CNC Manager) */}
-          {currentTab === 'cnc_workshop' && hasPermission(currentUser.role, 'cnc_workshop') && (
+          {currentTab === 'cnc_workshop' && isUserAuthorized(currentUser, 'cnc_workshop') && (
             <motion.div
               key="cnc_workshop"
               initial={{ opacity: 0, y: 15 }}
@@ -2007,7 +2047,7 @@ export default function App() {
           )}
 
           {/* TAB: CREATE NEW CUSTOM SERIAL ORDER (Wizard Form, Admin & Manager) */}
-          {currentTab === 'create_order' && hasPermission(currentUser.role, 'create_order') && (
+          {currentTab === 'create_order' && isUserAuthorized(currentUser, 'create_order') && (
             <motion.div
               key="create_order"
               initial={{ opacity: 0, y: 15 }}
@@ -2042,7 +2082,7 @@ export default function App() {
           )}
 
           {/* TAB: CALENDAR DEADLINES TRACKING (Admin Only) */}
-          {currentTab === 'calendar' && hasPermission(currentUser.role, 'calendar') && (
+          {currentTab === 'calendar' && isUserAuthorized(currentUser, 'calendar') && (
             <motion.div
               key="calendar"
               initial={{ opacity: 0, y: 15 }}
@@ -2059,7 +2099,7 @@ export default function App() {
           )}
 
           {/* TAB: TEAM MEMBERS DIRECTORY ROSTERS (Admin Only) */}
-          {currentTab === 'users' && hasPermission(currentUser.role, 'users') && (
+          {currentTab === 'users' && isUserAuthorized(currentUser, 'users') && (
             <motion.div
               key="users"
               initial={{ opacity: 0, y: 15 }}
@@ -2078,7 +2118,7 @@ export default function App() {
           )}
 
           {/* TAB: CARPENTER REPORTS VIEW (Admin Only) */}
-          {currentTab === 'carpenter-reports' && hasPermission(currentUser.role, 'carpenter-reports') && (
+          {currentTab === 'carpenter-reports' && isUserAuthorized(currentUser, 'carpenter-reports') && (
             <motion.div
               key="carpenter-reports"
               initial={{ opacity: 0, y: 15 }}
@@ -2091,7 +2131,7 @@ export default function App() {
           )}
 
           {/* TAB: SETTINGS & PARAMETERS (Simulated, Admin Only) */}
-          {currentTab === 'settings' && hasPermission(currentUser.role, 'settings') && (
+          {currentTab === 'settings' && isUserAuthorized(currentUser, 'settings') && (
             <motion.div
               key="settings"
               initial={{ opacity: 0, y: 15 }}
@@ -2142,7 +2182,7 @@ export default function App() {
           )}
 
           {/* TAB: DETAIL ORDER FORM (Admin & Manager) */}
-          {currentTab === 'detail_order_form' && hasPermission(currentUser.role, 'detail_order_form') && (
+          {currentTab === 'detail_order_form' && isUserAuthorized(currentUser, 'detail_order_form') && (
             <motion.div
               key="detail_order_form"
               initial={{ opacity: 0, y: 15 }}
@@ -2167,8 +2207,8 @@ export default function App() {
             </motion.div>
           )}
 
-          {/* TAB: MATERIAL REQUIREMENT PLANNING (MRP) (Admin Only) */}
-          {currentTab === 'mrp' && hasPermission(currentUser.role, 'mrp') && (
+          {/* TAB: MATERIAL REQUIREMENT PLANNING (MRP) (Admin & authorized Wood MRP Operators) */}
+          {currentTab === 'mrp' && isUserAuthorized(currentUser, 'mrp') && (
             <motion.div
               key="mrp"
               initial={{ opacity: 0, y: 15 }}
@@ -2207,7 +2247,7 @@ export default function App() {
           )}
 
           {/* TAB: WORKER ASSIGNED WORKBENCH (Carpenter, Polish Person, QC Staff) */}
-          {currentTab === 'my_orders' && hasPermission(currentUser.role, 'my_orders') && (
+          {currentTab === 'my_orders' && isUserAuthorized(currentUser, 'my_orders') && (
             <motion.div
               key="my_orders"
               initial={{ opacity: 0, y: 15 }}
@@ -2228,7 +2268,7 @@ export default function App() {
           )}
 
           {/* TAB: PROFILE PAGE (Carpenter / Worker Profile Dashboard) */}
-          {currentTab === 'profile' && hasPermission(currentUser.role, 'profile') && (
+          {currentTab === 'profile' && isUserAuthorized(currentUser, 'profile') && (
             <motion.div
               key="profile"
               initial={{ opacity: 0, y: 15 }}
@@ -2253,7 +2293,7 @@ export default function App() {
           )}
 
           {/* SUB-VIEW TAB: FULL SPEC SHEET & DETAILS */}
-          {currentTab === 'order_details' && selectedOrderId && hasPermission(currentUser.role, 'order_details') && (
+          {currentTab === 'order_details' && selectedOrderId && isUserAuthorized(currentUser, 'order_details') && (
             <motion.div
               key="order_details"
               initial={{ opacity: 0, y: 15 }}

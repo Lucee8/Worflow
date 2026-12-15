@@ -994,33 +994,35 @@ service cloud.firestore {
 
     function isValidPurchaseRequisition(data, reqId) {
       return data.keys().hasAll([
-          'id', 'req_number', 'scope', 'status', 'order_ids', 'article_numbers',
-          'demand_signature', 'items', 'wood_shortage_lines', 'hardware_shortage_lines',
-          'estimated_total_cost', 'has_restricted_hardware_costs',
+          'id', 'requisition_number', 'scope', 'source_order_ids', 'source_article_nos',
+          'demand_signature', 'lines', 'total_shortage_lines',
+          'total_estimated_cost', 'has_restricted_hardware_costs', 'status',
           'created_at', 'created_by', 'updated_at', 'updated_by'
         ])
         && data.keys().hasOnly([
-          'id', 'req_number', 'scope', 'status', 'order_ids', 'article_numbers',
-          'quotation_ref', 'demand_signature', 'items', 'wood_shortage_lines',
-          'hardware_shortage_lines', 'estimated_total_cost', 'has_restricted_hardware_costs',
+          'id', 'requisition_number', 'scope', 'source_order_ids', 'source_article_nos',
+          'parent_group_id', 'demand_signature', 'lines', 'total_shortage_lines',
+          'total_estimated_cost', 'has_restricted_hardware_costs', 'status',
           'notes', 'created_at', 'created_by', 'created_by_name', 'updated_at', 'updated_by'
         ])
         && data.id == reqId
-        && data.req_number is string && data.req_number.size() >= 3 && data.req_number.size() <= 60
+        && data.requisition_number is string && data.requisition_number.size() >= 3 && data.requisition_number.size() <= 60
         && data.scope in ['single_order', 'quotation_group', 'consolidated']
         && data.status in ['Draft', 'Submitted', 'Partially Ordered', 'Ordered', 'Cancelled']
-        && data.order_ids is list && data.order_ids.size() <= 200
-        && data.article_numbers is list && data.article_numbers.size() <= 200
+        && data.source_order_ids is list && data.source_order_ids.size() <= 200
+        && (data.source_order_ids.size() == 0 || data.source_order_ids[0] is string)
+        && data.source_article_nos is list && data.source_article_nos.size() <= 200
+        && (data.source_article_nos.size() == 0 || data.source_article_nos[0] is string)
         && data.demand_signature is string && data.demand_signature.size() >= 3 && data.demand_signature.size() <= 160
-        && data.items is list && data.items.size() >= 1 && data.items.size() <= 200 && data.items[0] is map
-        && data.wood_shortage_lines is number && data.wood_shortage_lines >= 0
-        && data.hardware_shortage_lines is number && data.hardware_shortage_lines >= 0
-        && data.estimated_total_cost is number && data.estimated_total_cost >= 0
+        && data.lines is list && data.lines.size() >= 1 && data.lines.size() <= 200 && data.lines[0] is map
+        && data.total_shortage_lines is number && data.total_shortage_lines >= 0
+        && (data.total_estimated_cost == null || (data.total_estimated_cost is number && data.total_estimated_cost >= 0))
         && data.has_restricted_hardware_costs is bool
-        && (!('quotation_ref' in data) || (data.quotation_ref is string && data.quotation_ref.size() <= 120))
+        && (!('parent_group_id' in data) || (data.parent_group_id is string && data.parent_group_id.size() <= 120))
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
         && (!('created_by_name' in data) || (data.created_by_name is string && data.created_by_name.size() <= 120))
         && data.created_at is string && data.created_at.size() <= 64
+        && data.created_by is string && data.created_by.size() >= 1 && data.created_by.size() <= 128
         && data.updated_at is string && data.updated_at.size() <= 64
         && isVerifiedActorUserId(data.updated_by);
     }
@@ -2269,9 +2271,13 @@ service cloud.firestore {
       allow update: if isValidId(reqId)
         && isWoodOperator()
         && isValidPurchaseRequisition(incoming(), reqId)
+        && (!(existing().status in ['Ordered', 'Cancelled']) || isAdmin())
         && incoming().created_at == existing().created_at
         && incoming().created_by == existing().created_by
-        && incoming().demand_signature == existing().demand_signature;
+        && incoming().demand_signature == existing().demand_signature
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'notes', 'updated_at', 'updated_by'
+        ]);
       allow delete: if false;
     }
 

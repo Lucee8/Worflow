@@ -2602,13 +2602,12 @@ export async function createPurchaseRequisitionTransaction(
   input: WoodActorContext & {
     req_id?: string;
     scope: PurchaseRequisitionScope;
-    order_ids: string[];
-    article_numbers: string[];
-    quotation_ref?: string;
-    items: PurchaseRequisitionLine[];
-    wood_shortage_lines: number;
-    hardware_shortage_lines: number;
-    estimated_total_cost: number;
+    source_order_ids: string[];
+    source_article_nos: string[];
+    parent_group_id?: string;
+    lines: PurchaseRequisitionLine[];
+    total_shortage_lines?: number;
+    total_estimated_cost: number | null;
     has_restricted_hardware_costs: boolean;
     demand_signature: string;
     notes?: string;
@@ -2619,7 +2618,7 @@ export async function createPurchaseRequisitionTransaction(
   const preCtx = await resolveVerifiedHardwareActorContext(firestore, input.actor);
   assertWoodOperator(preCtx, 'create purchase requisition');
 
-  if (!input.items || input.items.length === 0) {
+  if (!input.lines || input.lines.length === 0) {
     throw new Error('EMPTY_REQUISITION: Cannot save an empty Purchase Requisition.');
   }
   const sig = String(input.demand_signature || '').trim();
@@ -2641,7 +2640,7 @@ export async function createPurchaseRequisitionTransaction(
 
   if (activeDuplicate) {
     throw new Error(
-      `DUPLICATE_REQUISITION: Active Purchase Requisition "${activeDuplicate.req_number}" (${activeDuplicate.status}) already covers this exact shortage.`
+      `DUPLICATE_REQUISITION: Active Purchase Requisition "${activeDuplicate.requisition_number}" (${activeDuplicate.status}) already covers this exact shortage.`
     );
   }
 
@@ -2664,19 +2663,26 @@ export async function createPurchaseRequisitionTransaction(
         throw new Error(`DUPLICATE_REQ_ID: Purchase Requisition "${reqId}" already exists.`);
       }
 
+      const normalizedCost =
+        input.total_estimated_cost === null || input.total_estimated_cost === undefined
+          ? null
+          : roundCurrency(Math.max(0, Number(input.total_estimated_cost) || 0));
+
       const record: PurchaseRequisitionRecord = {
         id: reqId,
-        req_number: reqNumber,
+        requisition_number: reqNumber,
         scope: input.scope,
         status,
-        order_ids: Array.from(new Set(input.order_ids)),
-        article_numbers: Array.from(new Set(input.article_numbers)),
-        ...(input.quotation_ref ? { quotation_ref: input.quotation_ref } : {}),
+        source_order_ids: Array.from(new Set(input.source_order_ids)),
+        source_article_nos: Array.from(new Set(input.source_article_nos)),
+        ...(input.parent_group_id ? { parent_group_id: input.parent_group_id } : {}),
         demand_signature: sig,
-        items: input.items,
-        wood_shortage_lines: Math.max(0, Number(input.wood_shortage_lines) || 0),
-        hardware_shortage_lines: Math.max(0, Number(input.hardware_shortage_lines) || 0),
-        estimated_total_cost: roundCurrency(Math.max(0, Number(input.estimated_total_cost) || 0)),
+        lines: input.lines,
+        total_shortage_lines: Math.max(
+          input.lines.length,
+          Number(input.total_shortage_lines) || input.lines.length
+        ),
+        total_estimated_cost: normalizedCost,
         has_restricted_hardware_costs: Boolean(input.has_restricted_hardware_costs),
         ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
         created_at: nowIso,
@@ -2692,14 +2698,14 @@ export async function createPurchaseRequisitionTransaction(
         action: 'CREATE',
         entityType: 'mrp_purchase_requisition',
         entityId: reqId,
-        entityLabel: `${reqNumber} (${record.items.length} line${record.items.length === 1 ? '' : 's'})`,
-        summary: `Created Purchase Requisition ${reqNumber} (${status}) covering ${record.article_numbers.join(', ') || 'open orders'}`,
+        entityLabel: `${reqNumber} (${record.lines.length} line${record.lines.length === 1 ? '' : 's'})`,
+        summary: `Created Purchase Requisition ${reqNumber} (${status}) covering ${record.source_article_nos.join(', ') || 'open orders'}`,
         proof: { collection: WOOD_COLLECTIONS.purchaseRequisitions, documentId: reqId },
         metadata: {
-          req_number: reqNumber,
+          requisition_number: reqNumber,
           scope: record.scope,
           status: record.status,
-          line_count: record.items.length,
+          line_count: record.lines.length,
         },
         firestore,
         authOverride: ctx.session,
@@ -2766,11 +2772,11 @@ export async function updatePurchaseRequisitionStatusTransaction(
         action: 'UPDATE',
         entityType: 'mrp_purchase_requisition',
         entityId: reqId,
-        entityLabel: `${existing.req_number} (${existing.status} -> ${input.status})`,
-        summary: `Updated Purchase Requisition ${existing.req_number} status from ${existing.status} to ${input.status}`,
+        entityLabel: `${existing.requisition_number} (${existing.status} -> ${input.status})`,
+        summary: `Updated Purchase Requisition ${existing.requisition_number} status from ${existing.status} to ${input.status}`,
         proof: { collection: WOOD_COLLECTIONS.purchaseRequisitions, documentId: reqId },
         metadata: {
-          req_number: existing.req_number,
+          requisition_number: existing.requisition_number,
           prev_status: existing.status,
           next_status: input.status,
         },

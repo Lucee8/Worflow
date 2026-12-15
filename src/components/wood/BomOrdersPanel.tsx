@@ -14,6 +14,7 @@ import {
   Layers,
   Package,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -27,14 +28,18 @@ import {
   HardwareItemV2,
   HardwareJob,
   HardwareStaffMember,
+  HardwareSupplier,
   Order,
   OrderFlowProductLine,
   ProjectBOMLineItem,
   ProjectBOMRecord,
+  PurchaseRequisitionRecord,
+  PurchaseRequisitionScope,
   StatusLog,
   User,
   WoodAllocation,
   WoodItemV2,
+  WoodSupplier,
 } from '../../types';
 import {
   createHardwareJobTransaction,
@@ -43,6 +48,7 @@ import {
 } from '../../db/hardwareService';
 import {
   consumeWoodForBomTransaction,
+  createPurchaseRequisitionTransaction,
   parseFriendlyWoodError,
   releaseWoodReservationTransaction,
   reserveWoodForBomTransaction,
@@ -52,10 +58,14 @@ import {
 import { generateSafeFirestoreId } from '../../db/activityService';
 import {
   BomLineEvaluation,
-  buildCombinedPurchaseRequisition,
+  buildConsolidatedPurchaseRequisitionDraft,
+  ConsolidatedMrpDemandResult,
+  CrossOrderBomLineEvaluation,
+  CrossOrderProjectSummary,
   evaluateProjectBomSummary,
   findLinkedHardwareJobForLine,
-  formatPurchaseRequisitionCsv,
+  formatConsolidatedPurchaseRequisitionCsv,
+  ProjectBomSummary,
 } from '../mrpBomHelpers';
 import {
   computeWoodFreeStock,
@@ -79,12 +89,19 @@ interface BomOrdersPanelProps {
   activeOrderId: string;
   onSelectOrderId: (orderId: string) => void;
   bomByProjectId: ReadonlyMap<string, ProjectBOMRecord>;
+  consolidatedDemand?: ConsolidatedMrpDemandResult;
   woodItems: WoodItemV2[];
   woodAllocations: WoodAllocation[];
+  woodSuppliers?: WoodSupplier[];
   hardwareItems: HardwareItemV2[];
   hardwareJobs: HardwareJob[];
   hardwareAllocations: HardwareIssueAllocation[];
   hardwareStaff: HardwareStaffMember[];
+  hardwareSuppliers?: HardwareSupplier[];
+  purchaseRequisitions?: PurchaseRequisitionRecord[];
+  isWoodOperator?: boolean;
+  onSyncOrderFlowBoms?: () => void;
+  syncingBoms?: boolean;
   canManageHardwareJobs: boolean;
   canIssueHardware: boolean;
   canOverrideNegativeHardware: boolean;
@@ -113,6 +130,10 @@ const LINE_STATUS_BADGE: Record<string, string> = {
   UNLINKED: 'bg-stone-100 text-stone-700 border-stone-200',
 };
 
+function getLineShortageQty(ev: BomLineEvaluation | CrossOrderBomLineEvaluation): number {
+  return 'crossOrderShortageQty' in ev ? ev.crossOrderShortageQty : ev.shortageQty;
+}
+
 export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
   orderLines,
   includeDispatched,
@@ -120,12 +141,19 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
   activeOrderId,
   onSelectOrderId,
   bomByProjectId,
+  consolidatedDemand,
   woodItems,
   woodAllocations,
+  woodSuppliers = [],
   hardwareItems,
   hardwareJobs,
   hardwareAllocations,
   hardwareStaff,
+  hardwareSuppliers = [],
+  purchaseRequisitions = [],
+  isWoodOperator = true,
+  onSyncOrderFlowBoms,
+  syncingBoms = false,
   canManageHardwareJobs,
   canIssueHardware,
   canOverrideNegativeHardware,
@@ -145,6 +173,9 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
 
   const [busyAction, setBusyAction] = useState(false);
   const [reqModalOpen, setReqModalOpen] = useState(false);
+  const [reqScope, setReqScope] = useState<PurchaseRequisitionScope>('single_order');
+  const [reqNotes, setReqNotes] = useState('');
+  const [savingReq, setSavingReq] = useState(false);
 
   // Action modal for Reserve / Release / Consume / Return Wood / Issue HW / Return HW / Earmark HW / Edit Qty
   const [actionModal, setActionModal] = useState<{
@@ -186,8 +217,13 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
   }, [orderLines, selectedLine]);
 
   const activeLineSummaries = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof evaluateProjectBomSummary>>();
+    const map = new Map<string, ProjectBomSummary | CrossOrderProjectSummary>();
     for (const line of orderLines) {
+      const cross = consolidatedDemand?.orderSummariesByOrderId.get(line.order_id);
+      if (cross) {
+        map.set(line.order_id, cross);
+        continue;
+      }
       const bomRec = bomByProjectId.get(line.order_id);
       const linkedJob = findLinkedHardwareJobForLine(line, hardwareJobs);
       map.set(
@@ -205,7 +241,16 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
       );
     }
     return map;
-  }, [orderLines, bomByProjectId, woodItems, hardwareItems, woodAllocations, hardwareAllocations, hardwareJobs]);
+  }, [
+    orderLines,
+    consolidatedDemand,
+    bomByProjectId,
+    woodItems,
+    hardwareItems,
+    woodAllocations,
+    hardwareAllocations,
+    hardwareJobs,
+  ]);
 
   const filteredOrderLines = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -225,13 +270,83 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
     : null;
   const selectedSummary = selectedLine ? activeLineSummaries.get(selectedLine.order_id) || null : null;
 
-  const requisitionRows = useMemo(
-    () =>
-      selectedSummary
-        ? buildCombinedPurchaseRequisition(selectedSummary, { canSeeHardwareValuation })
-        : [],
-    [selectedSummary, canSeeHardwareValuation]
-  );
+  const effectiveReqScope: PurchaseRequisitionScope =
+    reqScope === 'quotation_group' && siblingLines.length <= 1 ? 'single_order' : reqScope;
+
+  const selectedOrderReqDraft = useMemo(() => {
+    if (!selectedLine) return null;
+    return buildConsolidatedPurchaseRequisitionDraft({
+      scope: 'single_order',
+      targetOrderId: selectedLine.order_id,
+      allOrderLines: orderLines,
+      bomByProjectId,
+      woodInventory: woodItems,
+      hardwareInventory: hardwareItems,
+      woodAllocations,
+      hardwareAllocations,
+      hardwareJobs,
+      woodSuppliers,
+      hardwareSuppliers,
+      canSeeHardwareValuation,
+    });
+  }, [
+    selectedLine,
+    orderLines,
+    bomByProjectId,
+    woodItems,
+    hardwareItems,
+    woodAllocations,
+    hardwareAllocations,
+    hardwareJobs,
+    woodSuppliers,
+    hardwareSuppliers,
+    canSeeHardwareValuation,
+  ]);
+
+  const requisitionDraft = useMemo(() => {
+    if (!selectedLine && effectiveReqScope !== 'consolidated') return null;
+    return buildConsolidatedPurchaseRequisitionDraft({
+      scope: effectiveReqScope,
+      targetOrderId: selectedLine?.order_id,
+      parentGroupId: selectedLine?.parent_group_id,
+      quotationRef: selectedLine?.quotation_ref,
+      allOrderLines: orderLines,
+      bomByProjectId,
+      woodInventory: woodItems,
+      hardwareInventory: hardwareItems,
+      woodAllocations,
+      hardwareAllocations,
+      hardwareJobs,
+      woodSuppliers,
+      hardwareSuppliers,
+      canSeeHardwareValuation,
+    });
+  }, [
+    effectiveReqScope,
+    selectedLine,
+    orderLines,
+    bomByProjectId,
+    woodItems,
+    hardwareItems,
+    woodAllocations,
+    hardwareAllocations,
+    hardwareJobs,
+    woodSuppliers,
+    hardwareSuppliers,
+    canSeeHardwareValuation,
+  ]);
+
+  const matchingActivePr = useMemo(() => {
+    if (!requisitionDraft) return null;
+    return (
+      purchaseRequisitions.find(
+        (pr) =>
+          pr.demand_signature === requisitionDraft.demand_signature &&
+          pr.status !== 'Cancelled' &&
+          pr.status !== 'Ordered'
+      ) || null
+    );
+  }, [purchaseRequisitions, requisitionDraft]);
 
   const handleAddBomLine = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -281,6 +396,8 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
       issued_qty: 0,
       returned_qty: 0,
       unit: resolvedUnit,
+      is_auto_generated: false,
+      is_manually_edited: true,
       ...(addNotes.trim() ? { notes: addNotes.trim() } : {}),
       updated_at: new Date().toISOString(),
     };
@@ -521,32 +638,13 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
           item_id: evalRow.masterId!,
           quantity: qtyNum,
           job_id: targetJob.id,
+          bom_project_id: selectedLine.order_id,
+          bom_line_id: evalRow.bomItem.id,
           staff_id: chosenStaff?.id,
           staff_name: chosenStaff?.name,
           override_reason: modalOverrideReason.trim() || undefined,
           notes: `BOM Issue · ${selectedLine.article_no}`,
         });
-        // Sync BOM planned issued counter without ever touching mrp_hardware.reserved_stock
-        if (selectedBomRecord) {
-          const nextItems = selectedBomRecord.items.map((l) =>
-            l.id === evalRow.bomItem.id
-              ? {
-                  ...l,
-                  issued_qty: roundQty((Number(l.issued_qty) || 0) + qtyNum),
-                  reserved_qty: roundQty(Math.max(0, (Number(l.reserved_qty) || 0) - qtyNum)),
-                  updated_at: new Date().toISOString(),
-                }
-              : l
-          );
-          await saveProjectBomTransaction({
-            actor: currentUser,
-            projectId: selectedLine.order_id,
-            order_id: selectedLine.order_id,
-            order_line_id: selectedLine.order_line_id,
-            article_no: selectedLine.article_no,
-            items: nextItems,
-          });
-        }
         onNotify('success', `Issued ${qtyNum} ${evalRow.bomItem.unit} via Hardware V2 (${targetJob.job_number}).`);
       } else if (kind === 'return_hw') {
         if (!modalAllocId) throw new Error('Select a Hardware issue allocation to return against.');
@@ -555,27 +653,10 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
           original_issue_tx_id: modalAllocId,
           quantity: qtyNum,
           reason: modalReason,
+          bom_project_id: selectedLine.order_id,
+          bom_line_id: evalRow.bomItem.id,
           notes: `BOM Return · ${selectedLine.article_no}`,
         });
-        if (selectedBomRecord) {
-          const nextItems = selectedBomRecord.items.map((l) =>
-            l.id === evalRow.bomItem.id
-              ? {
-                  ...l,
-                  returned_qty: roundQty((Number(l.returned_qty) || 0) + qtyNum),
-                  updated_at: new Date().toISOString(),
-                }
-              : l
-          );
-          await saveProjectBomTransaction({
-            actor: currentUser,
-            projectId: selectedLine.order_id,
-            order_id: selectedLine.order_id,
-            order_line_id: selectedLine.order_line_id,
-            article_no: selectedLine.article_no,
-            items: nextItems,
-          });
-        }
         onNotify('success', `Returned ${qtyNum} ${evalRow.bomItem.unit} via Hardware V2.`);
       } else if (kind === 'earmark_hw' && selectedBomRecord) {
         const nextItems = selectedBomRecord.items.map((l) =>
@@ -596,7 +677,12 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
         if (qtyNum <= 0) throw new Error('Required quantity must be positive.');
         const nextItems = selectedBomRecord.items.map((l) =>
           l.id === evalRow.bomItem.id
-            ? { ...l, required_qty: qtyNum, updated_at: new Date().toISOString() }
+            ? {
+                ...l,
+                required_qty: qtyNum,
+                is_manually_edited: true,
+                updated_at: new Date().toISOString(),
+              }
             : l
         );
         await saveProjectBomTransaction({
@@ -647,15 +733,52 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
   };
 
   const handleExportRequisition = () => {
-    if (!selectedLine || requisitionRows.length === 0) return;
-    const csv = formatPurchaseRequisitionCsv(selectedLine.article_no, requisitionRows);
+    if (!requisitionDraft || requisitionDraft.lines.length === 0) return;
+    const label =
+      effectiveReqScope === 'single_order'
+        ? selectedLine?.article_no || 'Single Order'
+        : effectiveReqScope === 'quotation_group'
+        ? selectedLine?.quotation_ref || selectedLine?.parent_group_id || 'Quotation Group'
+        : 'Consolidated Active Orders';
+    const csv = formatConsolidatedPurchaseRequisitionCsv(label, requisitionDraft.lines);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `purchase_req_${selectedLine.article_no.replace(/[^a-zA-Z0-9_-]/g, '_')}_${todayISTDateString()}.csv`;
+    a.download = `purchase_req_${label.replace(/[^a-zA-Z0-9_-]/g, '_')}_${todayISTDateString()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handlePersistPurchaseRequisition = async (initialStatus: 'Draft' | 'Submitted') => {
+    if (!requisitionDraft || requisitionDraft.lines.length === 0) return;
+    setSavingReq(true);
+    try {
+      const created = await createPurchaseRequisitionTransaction({
+        actor: currentUser,
+        scope: requisitionDraft.scope,
+        source_order_ids: requisitionDraft.source_order_ids,
+        source_article_nos: requisitionDraft.source_article_nos,
+        parent_group_id: requisitionDraft.parent_group_id,
+        lines: requisitionDraft.lines,
+        total_shortage_lines: requisitionDraft.total_shortage_lines,
+        total_estimated_cost: requisitionDraft.total_estimated_cost,
+        has_restricted_hardware_costs: requisitionDraft.has_restricted_hardware_costs,
+        demand_signature: requisitionDraft.demand_signature,
+        notes: reqNotes.trim() || undefined,
+        initial_status: initialStatus,
+      });
+      onNotify(
+        'success',
+        `Saved Purchase Requisition ${created.requisition_number} (${created.status}).`
+      );
+      setReqNotes('');
+      setReqModalOpen(false);
+    } catch (err) {
+      onNotify('error', parseFriendlyWoodError(err));
+    } finally {
+      setSavingReq(false);
+    }
   };
 
   return (
@@ -848,124 +971,144 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
 
             {/* Add Material Requirement Bar */}
             <form onSubmit={handleAddBomLine} className="bg-white border border-stone-200 rounded-xl p-4 space-y-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <h4 className="font-bold text-stone-900">Add BOM Requirement (Wood or Hardware)</h4>
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-bold text-stone-900">
+                  {isWoodOperator ? 'Add BOM Requirement (Wood or Hardware)' : 'BOM Workflow Actions'}
+                </h4>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isWoodOperator && onSyncOrderFlowBoms && (
+                    <button
+                      type="button"
+                      disabled={syncingBoms || busyAction}
+                      onClick={onSyncOrderFlowBoms}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-stone-700 font-semibold hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw size={13} className={syncingBoms ? 'animate-spin' : ''} />
+                      {syncingBoms ? 'Syncing...' : 'Sync Auto-BOMs'}
+                    </button>
+                  )}
+                  {isWoodOperator && (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={handleReserveAllAvailableWood}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 font-semibold hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Bookmark size={13} /> Reserve Available Wood
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={busyAction}
-                    onClick={handleReserveAllAvailableWood}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 font-semibold hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
-                  >
-                    <Bookmark size={13} /> Reserve Available Wood
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setReqModalOpen(true)}
+                    onClick={() => {
+                      setReqScope('single_order');
+                      setReqModalOpen(true);
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-stone-800 font-semibold hover:bg-stone-50 cursor-pointer"
                   >
-                    <ShoppingCart size={13} /> Purchase Requisition ({requisitionRows.length})
+                    <ShoppingCart size={13} /> Purchase Requisition ({selectedOrderReqDraft?.total_shortage_lines || 0})
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
-                <label className="md:col-span-2 block">
-                  <span className="font-semibold text-stone-700">Type</span>
-                  <select
-                    value={addType}
-                    onChange={(e) => {
-                      const nextT = e.target.value as 'wood' | 'hardware';
-                      setAddType(nextT);
-                      setAddMasterId('');
-                      setAddUnit(nextT === 'wood' ? 'sheets' : 'pcs');
-                    }}
-                    className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
-                  >
-                    <option value="wood">Wood & Boards</option>
-                    <option value="hardware">Hardware</option>
-                  </select>
-                </label>
+              {isWoodOperator && (
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                  <label className="md:col-span-2 block">
+                    <span className="font-semibold text-stone-700">Type</span>
+                    <select
+                      value={addType}
+                      onChange={(e) => {
+                        const nextT = e.target.value as 'wood' | 'hardware';
+                        setAddType(nextT);
+                        setAddMasterId('');
+                        setAddUnit(nextT === 'wood' ? 'sheets' : 'pcs');
+                      }}
+                      className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
+                    >
+                      <option value="wood">Wood & Boards</option>
+                      <option value="hardware">Hardware</option>
+                    </select>
+                  </label>
 
-                <label className="md:col-span-5 block">
-                  <span className="font-semibold text-stone-700">Master Material</span>
-                  <select
-                    value={addMasterId}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      setAddMasterId(id);
-                      if (addType === 'wood') {
-                        const w = activeWoodOptions.find((x) => x.id === id);
-                        if (w) setAddUnit(w.unit);
-                      } else {
-                        const h = activeHwOptions.find((x) => x.id === id);
-                        if (h) setAddUnit(h.unit);
-                      }
-                    }}
-                    className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
-                  >
-                    <option value="">-- Custom / Unlinked Material Name --</option>
-                    {addType === 'wood'
-                      ? activeWoodOptions.map((w) => (
-                          <option key={w.id} value={w.id}>
-                            {w.item_code || w.id} · {w.name} (Free: {formatQtyNum(computeWoodFreeStock(w))} {w.unit})
-                          </option>
-                        ))
-                      : activeHwOptions.map((h) => (
-                          <option key={h.id} value={h.id}>
-                            {h.item_code || h.id} · {h.name} (Stock: {formatQtyNum(h.available_stock)} {h.unit})
-                          </option>
-                        ))}
-                  </select>
-                </label>
+                  <label className="md:col-span-5 block">
+                    <span className="font-semibold text-stone-700">Master Material</span>
+                    <select
+                      value={addMasterId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setAddMasterId(id);
+                        if (addType === 'wood') {
+                          const w = activeWoodOptions.find((x) => x.id === id);
+                          if (w) setAddUnit(w.unit);
+                        } else {
+                          const h = activeHwOptions.find((x) => x.id === id);
+                          if (h) setAddUnit(h.unit);
+                        }
+                      }}
+                      className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg bg-white"
+                    >
+                      <option value="">-- Custom / Unlinked Material Name --</option>
+                      {addType === 'wood'
+                        ? activeWoodOptions.map((w) => (
+                            <option key={w.id} value={w.id}>
+                              {w.item_code || w.id} · {w.name} (Free: {formatQtyNum(computeWoodFreeStock(w))} {w.unit})
+                            </option>
+                          ))
+                        : activeHwOptions.map((h) => (
+                            <option key={h.id} value={h.id}>
+                              {h.item_code || h.id} · {h.name} (Stock: {formatQtyNum(h.available_stock)} {h.unit})
+                            </option>
+                          ))}
+                    </select>
+                  </label>
 
-                {!addMasterId ? (
-                  <label className="md:col-span-3 block">
-                    <span className="font-semibold text-stone-700">Custom Material Name *</span>
+                  {!addMasterId ? (
+                    <label className="md:col-span-3 block">
+                      <span className="font-semibold text-stone-700">Custom Material Name *</span>
+                      <input
+                        type="text"
+                        value={addCustomName}
+                        onChange={(e) => setAddCustomName(e.target.value)}
+                        placeholder="e.g. Custom 12mm Veneer Ply"
+                        className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg"
+                      />
+                    </label>
+                  ) : (
+                    <label className="md:col-span-3 block">
+                      <span className="font-semibold text-stone-700">Cutting / Fitting Note</span>
+                      <input
+                        type="text"
+                        value={addNotes}
+                        onChange={(e) => setAddNotes(e.target.value)}
+                        placeholder="e.g. Carcass sides / Doors"
+                        className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg"
+                      />
+                    </label>
+                  )}
+
+                  <label className="md:col-span-1 block">
+                    <span className="font-semibold text-stone-700">Qty *</span>
                     <input
-                      type="text"
-                      value={addCustomName}
-                      onChange={(e) => setAddCustomName(e.target.value)}
-                      placeholder="e.g. Custom 12mm Veneer Ply"
-                      className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg"
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      value={addQty}
+                      onChange={(e) => setAddQty(e.target.value)}
+                      className="mt-1 w-full px-2 py-2 border border-stone-200 rounded-lg tabular-nums"
                     />
                   </label>
-                ) : (
-                  <label className="md:col-span-3 block">
-                    <span className="font-semibold text-stone-700">Cutting / Fitting Note</span>
-                    <input
-                      type="text"
-                      value={addNotes}
-                      onChange={(e) => setAddNotes(e.target.value)}
-                      placeholder="e.g. Carcass sides / Doors"
-                      className="mt-1 w-full px-2.5 py-2 border border-stone-200 rounded-lg"
-                    />
-                  </label>
-                )}
 
-                <label className="md:col-span-1 block">
-                  <span className="font-semibold text-stone-700">Qty *</span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    required
-                    value={addQty}
-                    onChange={(e) => setAddQty(e.target.value)}
-                    className="mt-1 w-full px-2 py-2 border border-stone-200 rounded-lg tabular-nums"
-                  />
-                </label>
-
-                <div className="md:col-span-1">
-                  <button
-                    type="submit"
-                    disabled={busyAction}
-                    className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-[#7c2d12] text-white font-semibold hover:bg-[#5c1f0a] disabled:opacity-50 cursor-pointer"
-                  >
-                    <Plus size={14} /> Add
-                  </button>
+                  <div className="md:col-span-1">
+                    <button
+                      type="submit"
+                      disabled={busyAction}
+                      className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-[#7c2d12] text-white font-semibold hover:bg-[#5c1f0a] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Plus size={14} /> Add
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </form>
 
             {/* Unified BOM Table */}
@@ -995,10 +1138,14 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
                       {selectedSummary.evaluations.map((ev) => {
                         const isWood = ev.bomItem.type === 'wood';
                         const hasLinkedMaster = Boolean(ev.masterId);
+                        const lineShortage = getLineShortageQty(ev);
+                        const hasCrossOrderDelta =
+                          'crossOrderShortageQty' in ev &&
+                          ev.crossOrderShortageQty !== ev.shortageQty;
                         return (
                           <tr key={ev.bomItem.id} className="hover:bg-[#faf7f4]/50">
                             <td className="py-2.5 px-3.5">
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
                                     isWood
@@ -1008,6 +1155,11 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
                                 >
                                   {isWood ? 'Wood' : 'HW'}
                                 </span>
+                                {ev.bomItem.is_auto_generated && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-stone-100 text-stone-600 border border-stone-200">
+                                    Auto
+                                  </span>
+                                )}
                                 {ev.masterCode && (
                                   <span className="font-mono text-[10px] text-stone-500">{ev.masterCode}</span>
                                 )}
@@ -1028,14 +1180,18 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
                               )}
                             </td>
                             <td className="py-2.5 px-3 text-right font-semibold tabular-nums">
-                              <button
-                                type="button"
-                                onClick={() => openModal('edit_qty', ev)}
-                                className="underline decoration-dotted underline-offset-2 hover:text-[#7c2d12] cursor-pointer"
-                                title="Edit required qty"
-                              >
-                                {formatQtyNum(ev.bomItem.required_qty)}
-                              </button>
+                              {isWoodOperator ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openModal('edit_qty', ev)}
+                                  className="underline decoration-dotted underline-offset-2 hover:text-[#7c2d12] cursor-pointer"
+                                  title="Edit required qty"
+                                >
+                                  {formatQtyNum(ev.bomItem.required_qty)}
+                                </button>
+                              ) : (
+                                <span>{formatQtyNum(ev.bomItem.required_qty)}</span>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 text-right text-amber-800 font-semibold tabular-nums">
                               {formatQtyNum(ev.projectReservedQty)}
@@ -1044,8 +1200,18 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
                               {formatQtyNum(ev.projectNetIssuedQty)}
                             </td>
                             <td className="py-2.5 px-3 text-right tabular-nums">
-                              {ev.shortageQty > 0 ? (
-                                <span className="font-bold text-red-700">{formatQtyNum(ev.shortageQty)}</span>
+                              {lineShortage > 0 ? (
+                                <div>
+                                  <span className="font-bold text-red-700">{formatQtyNum(lineShortage)}</span>
+                                  {hasCrossOrderDelta && (
+                                    <span
+                                      className="block text-[9px] text-stone-500"
+                                      title="Cross-order allocation reserved earlier orders' share of unreserved stock"
+                                    >
+                                      Shared pool ({formatQtyNum(ev.shortageQty)} iso.)
+                                    </span>
+                                  )}
+                                </div>
                               ) : (
                                 <span className="text-stone-400">0</span>
                               )}
@@ -1061,7 +1227,7 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
                             </td>
                             <td className="py-2.5 px-3.5 text-right">
                               <div className="inline-flex flex-wrap justify-end gap-1">
-                                {isWood && hasLinkedMaster && (
+                                {isWood && hasLinkedMaster && isWoodOperator && (
                                   <>
                                     {ev.reservableMoreQty > 0 && (
                                       <button
@@ -1105,14 +1271,16 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
 
                                 {!isWood && hasLinkedMaster && (
                                   <>
-                                    <button
-                                      type="button"
-                                      onClick={() => openModal('earmark_hw', ev)}
-                                      className="px-2 py-1 rounded border border-stone-200 text-stone-700 text-[11px] font-semibold hover:bg-stone-100 cursor-pointer"
-                                      title="BOM-level planned quantity earmark (does not mutate mrp_hardware.reserved_stock)"
-                                    >
-                                      Earmark
-                                    </button>
+                                    {isWoodOperator && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openModal('earmark_hw', ev)}
+                                        className="px-2 py-1 rounded border border-stone-200 text-stone-700 text-[11px] font-semibold hover:bg-stone-100 cursor-pointer"
+                                        title="BOM-level planned quantity earmark (does not mutate mrp_hardware.reserved_stock)"
+                                      >
+                                        Earmark
+                                      </button>
+                                    )}
                                     {canIssueHardware && (selectedLinkedJob || canManageHardwareJobs) && (
                                       <button
                                         type="button"
@@ -1136,7 +1304,7 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
                                   </>
                                 )}
 
-                                {ev.projectReservedQty <= 0 && ev.projectNetIssuedQty <= 0 && (
+                                {isWoodOperator && ev.projectReservedQty <= 0 && ev.projectNetIssuedQty <= 0 && (
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteBomLine(ev)}
@@ -1309,63 +1477,169 @@ export const BomOrdersPanel: React.FC<BomOrdersPanelProps> = ({
         )}
       </HardwareModal>
 
-      {/* Combined Purchase Requisition Modal */}
+      {/* Combined Purchase Requisition Modal (Cross-Order & Persistable) */}
       <HardwareModal
         open={reqModalOpen}
         title="Combined Wood & Hardware Purchase Requisition"
-        subtitle={selectedLine ? `Shortages for ${selectedLine.article_no} · ${selectedLine.customer_name}` : undefined}
+        subtitle={selectedLine ? `Cross-order shortages evaluated for ${selectedLine.article_no} · ${selectedLine.customer_name}` : undefined}
         onClose={() => setReqModalOpen(false)}
-        maxWidthClass="max-w-3xl"
+        maxWidthClass="max-w-4xl"
       >
         <div className="space-y-3 text-xs">
-          {requisitionRows.length === 0 ? (
+          {/* Scope Selector */}
+          <div className="flex flex-wrap items-center gap-2 bg-[#faf7f4] border border-stone-200 rounded-lg p-2">
+            <span className="font-semibold text-stone-600 px-1">Requisition Scope:</span>
+            <button
+              type="button"
+              onClick={() => setReqScope('single_order')}
+              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                effectiveReqScope === 'single_order'
+                  ? 'bg-[#7c2d12] text-white'
+                  : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-50'
+              }`}
+            >
+              This Order ({selectedLine?.article_no || '—'})
+            </button>
+            {siblingLines.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setReqScope('quotation_group')}
+                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                  effectiveReqScope === 'quotation_group'
+                    ? 'bg-[#7c2d12] text-white'
+                    : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-50'
+                }`}
+              >
+                Quotation Group ({siblingLines.length} lines)
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setReqScope('consolidated')}
+              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                effectiveReqScope === 'consolidated'
+                  ? 'bg-[#7c2d12] text-white'
+                  : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-50'
+              }`}
+            >
+              All Active Orders
+            </button>
+          </div>
+
+          {!requisitionDraft || requisitionDraft.lines.length === 0 ? (
             <div className="py-8 text-center text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl">
               <CheckCircle2 size={24} className="mx-auto mb-2" />
               <p className="font-bold">Zero Shortages</p>
-              <p className="text-emerald-700 mt-0.5">All Wood and Hardware BOM requirements are covered by current inventory or active reservations.</p>
+              <p className="text-emerald-700 mt-0.5">
+                All Wood and Hardware BOM requirements in this scope are covered by current physical stock or reservations.
+              </p>
             </div>
           ) : (
             <>
-              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-center justify-between gap-2 text-amber-950">
-                <div className="flex items-center gap-2">
-                  <AlertTriangle size={15} />
-                  <span>
-                    <strong>{requisitionRows.length}</strong> material line(s) short of requirement.
-                  </span>
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-amber-950">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle size={15} />
+                    <span>
+                      <strong>{requisitionDraft.wood_shortage_lines}</strong> Wood +{' '}
+                      <strong>{requisitionDraft.hardware_shortage_lines}</strong> Hardware shortage line(s) across{' '}
+                      <strong>{requisitionDraft.source_article_nos.length}</strong> order(s).
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-800 mt-0.5 ml-6">
+                    Est. Total:{' '}
+                    {requisitionDraft.total_estimated_cost === null
+                      ? 'Restricted (Hardware valuation hidden)'
+                      : formatINR(requisitionDraft.total_estimated_cost)}
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleExportRequisition}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#7c2d12] text-white font-semibold hover:bg-[#5c1f0a] cursor-pointer"
-                >
-                  <Download size={13} /> Export CSV
-                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {isWoodOperator && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={savingReq || Boolean(matchingActivePr)}
+                        onClick={() => void handlePersistPurchaseRequisition('Draft')}
+                        className="px-3 py-1.5 rounded-lg border border-[#7c2d12] text-[#7c2d12] bg-white font-semibold hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        Save Draft PR
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingReq || Boolean(matchingActivePr)}
+                        onClick={() => void handlePersistPurchaseRequisition('Submitted')}
+                        className="px-3 py-1.5 rounded-lg bg-[#7c2d12] text-white font-semibold hover:bg-[#5c1f0a] disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingReq ? 'Saving...' : 'Submit PR'}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleExportRequisition}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white text-stone-700 font-semibold hover:bg-stone-50 cursor-pointer"
+                  >
+                    <Download size={13} /> Export CSV
+                  </button>
+                </div>
               </div>
-              <div className="overflow-x-auto border border-stone-200 rounded-xl">
+
+              {matchingActivePr && (
+                <div className="bg-sky-50 border border-sky-200 rounded-lg p-2.5 text-sky-900">
+                  Active Purchase Requisition <strong>{matchingActivePr.requisition_number}</strong> ({matchingActivePr.status}) already exists for this exact demand signature. Duplicate requisitions are blocked until status changes or BOM demand changes.
+                </div>
+              )}
+
+              {isWoodOperator && !matchingActivePr && (
+                <label className="block">
+                  <span className="font-semibold text-stone-700">Procurement Notes (Optional)</span>
+                  <input
+                    type="text"
+                    value={reqNotes}
+                    onChange={(e) => setReqNotes(e.target.value)}
+                    placeholder="Supplier lead time, delivery batch, or workshop urgency notes..."
+                    className="mt-1 w-full px-3 py-2 border border-stone-200 rounded-lg"
+                  />
+                </label>
+              )}
+
+              <div className="overflow-x-auto border border-stone-200 rounded-xl max-h-[340px]">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-[#faf7f4] border-b border-stone-200 text-[11px] text-stone-600 uppercase">
                       <th className="py-2 px-3">Material</th>
-                      <th className="py-2 px-3">Type</th>
+                      <th className="py-2 px-3">Articles</th>
                       <th className="py-2 px-3 text-right">Shortage</th>
-                      <th className="py-2 px-3">Supplier Hint</th>
+                      <th className="py-2 px-3">Supplier &amp; Contact</th>
                       <th className="py-2 px-3 text-right">Est. Cost</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100">
-                    {requisitionRows.map((r) => (
-                      <tr key={r.bomLineId}>
+                    {requisitionDraft.lines.map((r) => (
+                      <tr key={r.line_key}>
                         <td className="py-2 px-3">
-                          <p className="font-semibold text-stone-900">{r.name}</p>
-                          <p className="text-[10px] font-mono text-stone-500">{r.materialCode || 'UNLINKED'}</p>
+                          <p className="font-semibold text-stone-900">{r.material_name}</p>
+                          <p className="text-[10px] font-mono text-stone-500">
+                            {r.type === 'wood' ? 'Wood & Boards' : 'Hardware'} · {r.material_code || 'UNLINKED'}
+                          </p>
                         </td>
-                        <td className="py-2 px-3">{r.type === 'wood' ? 'Wood & Boards' : 'Hardware'}</td>
-                        <td className="py-2 px-3 text-right font-bold text-red-700 tabular-nums">
-                          {formatQtyNum(r.shortageQty)} {r.unit}
+                        <td className="py-2 px-3 text-[11px] text-stone-600">
+                          {r.source_article_nos.join(', ')}
                         </td>
-                        <td className="py-2 px-3 text-stone-600">{r.supplierHint}</td>
+                        <td className="py-2 px-3 text-right font-bold text-red-700 tabular-nums whitespace-nowrap">
+                          {formatQtyNum(r.shortage_qty)} {r.unit}
+                        </td>
+                        <td className="py-2 px-3 text-stone-600">
+                          <span className="font-medium text-stone-800 block">{r.supplier_name}</span>
+                          {(r.supplier_phone || r.supplier_gst) && (
+                            <span className="text-[10px] text-stone-500">
+                              {[r.supplier_phone, r.supplier_gst].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                        </td>
                         <td className="py-2 px-3 text-right font-semibold tabular-nums">
-                          {r.estimatedCost === null ? 'Restricted' : formatINR(r.estimatedCost)}
+                          {r.estimated_cost === null ? 'Restricted' : formatINR(r.estimated_cost)}
                         </td>
                       </tr>
                     ))}
