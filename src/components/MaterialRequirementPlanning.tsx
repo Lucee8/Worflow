@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -25,15 +25,18 @@ import {
   TrendingUp,
   Wrench,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   collection,
+  doc,
   DocumentReference,
   onSnapshot,
   orderBy,
   query,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../db/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../db/firebase';
+import { syncUserAuthMapToFirebase } from '../db/firebaseService';
 import { fetchHardwareDashboardProjection, HARDWARE_COLLECTIONS } from '../db/hardwareService';
 import {
   createPurchaseRequisitionTransaction,
@@ -43,6 +46,13 @@ import {
   WOOD_COLLECTIONS,
 } from '../db/woodService';
 import { isWoodMrpOperator } from '../permissions';
+import {
+  AuthMapIdentitySnapshot,
+  evaluateWoodProtectedFeedSubscription,
+  isBootstrapOwnerFirebaseSession,
+  pruneWoodProtectedCollectionErrors,
+  shouldAttemptAuthMapSyncForOperator,
+} from './mrpSubscriptionGating';
 import {
   Customer,
   HardwareDashboardProjection,
@@ -186,6 +196,28 @@ export default function MaterialRequirementPlanning({
     message: string;
   } | null>(null);
 
+  const [authSessionState, setAuthSessionState] = useState<{
+    uid: string | null;
+    email: string | null;
+    emailVerified: boolean;
+  }>(() => ({
+    uid: auth.currentUser?.uid ?? null,
+    email: auth.currentUser?.email ?? null,
+    emailVerified: Boolean(auth.currentUser?.emailVerified),
+  }));
+
+  const [woodAuthMapState, setWoodAuthMapState] = useState<{
+    uid: string | null;
+    loaded: boolean;
+    map: AuthMapIdentitySnapshot | null;
+  }>({
+    uid: null,
+    loaded: false,
+    map: null,
+  });
+
+  const attemptedAuthMapSyncKeyRef = useRef<string | null>(null);
+
   const effectiveHwPerms = hardwarePermissions ?? createEmptyHardwarePermissions();
   const isWoodAdmin = useMemo(() => {
     if (hardwareIsSuperAdmin) return true;
@@ -193,6 +225,114 @@ export default function MaterialRequirementPlanning({
     return role === 'super_admin' || role === 'admin';
   }, [currentUser?.role, hardwareIsSuperAdmin]);
   const isWoodOperatorUser = useMemo(() => isWoodMrpOperator(currentUser), [currentUser]);
+
+  // Reactive Firebase Auth session state for Firestore listener gating
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      const nextUid = fbUser?.uid ?? null;
+      const nextEmail = fbUser?.email ?? null;
+      const nextVerified = Boolean(fbUser?.emailVerified);
+      setAuthSessionState((prev) =>
+        prev.uid === nextUid &&
+        prev.email === nextEmail &&
+        prev.emailVerified === nextVerified
+          ? prev
+          : { uid: nextUid, email: nextEmail, emailVerified: nextVerified }
+      );
+    });
+    return () => unsub();
+  }, []);
+
+  const hasFirebaseCurrentUser = Boolean(
+    auth.currentUser && authSessionState.uid && auth.currentUser.uid === authSessionState.uid
+  );
+
+  // Observe /userAuthMap/{uid} for non-owner Wood MRP operators so protected listeners
+  // only start once Firestore security identity binding is active and aligned.
+  useEffect(() => {
+    const firebaseUid = authSessionState.uid;
+    if (
+      !isWoodOperatorUser ||
+      !hasFirebaseCurrentUser ||
+      !firebaseUid ||
+      isBootstrapOwnerFirebaseSession(authSessionState)
+    ) {
+      setWoodAuthMapState({ uid: null, loaded: false, map: null });
+      return;
+    }
+
+    let cancelled = false;
+    setWoodAuthMapState({ uid: firebaseUid, loaded: false, map: null });
+
+    const unsub = onSnapshot(
+      doc(db, 'userAuthMap', firebaseUid),
+      (snap) => {
+        if (cancelled) return;
+        const mapData = snap.exists() ? (snap.data() as AuthMapIdentitySnapshot) : null;
+        setWoodAuthMapState({ uid: firebaseUid, loaded: true, map: mapData });
+
+        if (
+          currentUser &&
+          shouldAttemptAuthMapSyncForOperator({
+            firebaseAuthUid: firebaseUid,
+            firebaseAuthEmail: authSessionState.email,
+            currentUser,
+            authMapLoaded: true,
+            authMap: mapData,
+          })
+        ) {
+          const syncKey = `${firebaseUid}|${currentUser.id}|${currentUser.role}|${currentUser.status || ''}`;
+          if (attemptedAuthMapSyncKeyRef.current !== syncKey) {
+            attemptedAuthMapSyncKeyRef.current = syncKey;
+            void syncUserAuthMapToFirebase(firebaseUid, currentUser).catch(() => {
+              // Fail closed: keep protected feeds blocked when /userAuthMap sync is rejected
+            });
+          }
+        }
+      },
+      () => {
+        if (cancelled) return;
+        setWoodAuthMapState({ uid: firebaseUid, loaded: true, map: null });
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [
+    authSessionState,
+    currentUser,
+    hasFirebaseCurrentUser,
+    isWoodOperatorUser,
+  ]);
+
+  const woodAuthMapLoadedForUid =
+    woodAuthMapState.loaded && woodAuthMapState.uid === authSessionState.uid;
+  const woodAuthMapForUid =
+    woodAuthMapState.uid === authSessionState.uid ? woodAuthMapState.map : null;
+
+  const woodProtectedFeedGate = useMemo(
+    () =>
+      evaluateWoodProtectedFeedSubscription({
+        isWoodOperatorUser,
+        hasFirebaseCurrentUser,
+        firebaseSession: authSessionState,
+        currentUser,
+        authMapLoaded: woodAuthMapLoadedForUid,
+        authMap: woodAuthMapForUid,
+      }),
+    [
+      authSessionState,
+      currentUser,
+      hasFirebaseCurrentUser,
+      isWoodOperatorUser,
+      woodAuthMapForUid,
+      woodAuthMapLoadedForUid,
+    ]
+  );
+
+  const canSubscribeWoodProtectedFeeds = woodProtectedFeedGate.canSubscribeWoodProtectedFeeds;
 
   const canReadHardwareMaster =
     hardwareIsSuperAdmin ||
@@ -264,32 +404,29 @@ export default function MaterialRequirementPlanning({
     }
   }, [activeTab, canAccessHardwareTab]);
 
-  // Real-time Firestore subscriptions (Wood V2, BOMs, and capability-scoped Hardware)
+  // Real-time Firestore subscriptions for Wood-operator-protected collections:
+  // - mrp_wood_suppliers
+  // - mrp_wood_ledger
+  // - mrp_wood_allocations
+  // - mrp_purchase_requisitions
   useEffect(() => {
-    try {
-      localStorage.removeItem('mrp_hardware_v2');
-      localStorage.removeItem('mrp_wood_v2');
-      localStorage.removeItem('mrp_consumption_logs');
-    } catch {
-      // Ignore storage unavailability
+    if (!canSubscribeWoodProtectedFeeds || !auth.currentUser) {
+      setWoodSuppliers([]);
+      setWoodLedger([]);
+      setWoodAllocations([]);
+      setPurchaseRequisitions([]);
+      setCollectionErrors((prev) => pruneWoodProtectedCollectionErrors(prev));
+      return;
     }
 
-    const purgeSeededDocs = async (refs: DocumentReference[], pathLabel: string) => {
-      if (refs.length === 0) return;
-      try {
-        const batch = writeBatch(db);
-        refs.forEach((ref) => batch.delete(ref));
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, pathLabel);
-      }
-    };
-
+    let cancelled = false;
     const setErr = (key: string, err: unknown, op: OperationType, path: string) => {
+      if (cancelled) return;
       const info = handleFirestoreError(err, op, path);
       setCollectionErrors((prev) => ({ ...prev, [key]: info.error }));
     };
     const clearErr = (key: string) => {
+      if (cancelled) return;
       setCollectionErrors((prev) => {
         if (!(key in prev)) return prev;
         const next = { ...prev };
@@ -300,37 +437,12 @@ export default function MaterialRequirementPlanning({
 
     const unsubs: Array<() => void> = [];
 
-    // 1. Wood Master
-    unsubs.push(
-      onSnapshot(
-        collection(db, WOOD_COLLECTIONS.items),
-        (snapshot) => {
-          clearErr('wood');
-          const seededRefs: DocumentReference[] = [];
-          const items: WoodItemV2[] = [];
-          snapshot.docs.forEach((docSnap) => {
-            const raw = { ...(docSnap.data() as WoodItem), id: docSnap.id };
-            if (isConfirmedSeededWoodDoc(docSnap.id, raw)) {
-              seededRefs.push(docSnap.ref);
-            } else {
-              items.push(normalizeWoodItemForUI(raw));
-            }
-          });
-          items.sort((a, b) => a.name.localeCompare(b.name));
-          setWoodItems(items);
-          if (seededRefs.length > 0 && isWoodAdmin) {
-            void purgeSeededDocs(seededRefs, WOOD_COLLECTIONS.items);
-          }
-        },
-        (error) => setErr('wood', error, OperationType.LIST, WOOD_COLLECTIONS.items)
-      )
-    );
-
-    // 2. Wood Suppliers
+    // 1. Wood Suppliers (Wood MRP operators only)
     unsubs.push(
       onSnapshot(
         collection(db, WOOD_COLLECTIONS.suppliers),
         (snapshot) => {
+          if (cancelled) return;
           clearErr('woodSuppliers');
           const list = snapshot.docs
             .map((d) => ({ ...(d.data() as WoodSupplier), id: d.id }))
@@ -341,11 +453,12 @@ export default function MaterialRequirementPlanning({
       )
     );
 
-    // 3. Wood Immutable Ledger
+    // 2. Wood Immutable Ledger (Wood MRP operators only)
     unsubs.push(
       onSnapshot(
         query(collection(db, WOOD_COLLECTIONS.ledger), orderBy('created_at', 'desc')),
         (snapshot) => {
+          if (cancelled) return;
           clearErr('woodLedger');
           const list = snapshot.docs
             .map((d) => ({ ...(d.data() as WoodLedgerTransaction), id: d.id }))
@@ -360,11 +473,12 @@ export default function MaterialRequirementPlanning({
       )
     );
 
-    // 4. Wood Allocations
+    // 3. Wood Allocations (Wood MRP operators only)
     unsubs.push(
       onSnapshot(
         collection(db, WOOD_COLLECTIONS.allocations),
         (snapshot) => {
+          if (cancelled) return;
           clearErr('woodAllocations');
           const list = snapshot.docs
             .map((d) => ({ ...(d.data() as WoodAllocation), id: d.id }))
@@ -376,56 +490,166 @@ export default function MaterialRequirementPlanning({
       )
     );
 
-    // 5. Legacy Consumption Logs (preserved & combined)
+    // 4. Persistent Purchase Requisitions (Wood MRP operators only)
     unsubs.push(
       onSnapshot(
-        collection(db, WOOD_COLLECTIONS.consumptionLogs),
+        query(
+          collection(db, WOOD_COLLECTIONS.purchaseRequisitions),
+          orderBy('created_at', 'desc')
+        ),
         (snapshot) => {
-          clearErr('consumptionLogs');
-          const seededRefs: DocumentReference[] = [];
-          const logs: ConsumptionLog[] = [];
-          snapshot.docs.forEach((docSnap) => {
-            const raw = { ...(docSnap.data() as ConsumptionLog), id: docSnap.id };
-            if (isConfirmedSeededConsumptionLogDoc(docSnap.id, raw)) {
-              seededRefs.push(docSnap.ref);
-            } else {
-              logs.push(raw);
-            }
-          });
-          logs.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
-          setConsumptionLogs(logs);
-          if (seededRefs.length > 0 && isWoodAdmin) {
-            void purgeSeededDocs(seededRefs, WOOD_COLLECTIONS.consumptionLogs);
-          }
+          if (cancelled) return;
+          clearErr('purchaseRequisitions');
+          const list = snapshot.docs.map((d) => ({
+            ...(d.data() as PurchaseRequisitionRecord),
+            id: d.id,
+          }));
+          setPurchaseRequisitions(list);
         },
         (error) =>
-          setErr('consumptionLogs', error, OperationType.LIST, WOOD_COLLECTIONS.consumptionLogs)
+          setErr(
+            'purchaseRequisitions',
+            error,
+            OperationType.LIST,
+            WOOD_COLLECTIONS.purchaseRequisitions
+          )
       )
     );
 
-    // 6. Project BOMs
-    unsubs.push(
-      onSnapshot(
-        collection(db, WOOD_COLLECTIONS.boms),
-        (snapshot) => {
-          clearErr('boms');
-          const map = new Map<string, ProjectBOMRecord>();
-          snapshot.docs.forEach((d) => {
-            const raw = d.data() as ProjectBOMRecord;
-            map.set(d.id, {
-              ...raw,
-              projectId: raw.projectId || d.id,
-              items: Array.isArray(raw.items) ? raw.items : [],
+    return () => {
+      cancelled = true;
+      unsubs.forEach((fn) => fn());
+    };
+  }, [canSubscribeWoodProtectedFeeds, authSessionState.uid]);
+
+  // Real-time Firestore subscriptions (Staff-readable Wood Master/BOMs & capability-scoped Hardware)
+  useEffect(() => {
+    try {
+      localStorage.removeItem('mrp_hardware_v2');
+      localStorage.removeItem('mrp_wood_v2');
+      localStorage.removeItem('mrp_consumption_logs');
+    } catch {
+      // Ignore storage unavailability
+    }
+
+    let cancelled = false;
+
+    const purgeSeededDocs = async (refs: DocumentReference[], pathLabel: string) => {
+      if (refs.length === 0) return;
+      try {
+        const batch = writeBatch(db);
+        refs.forEach((ref) => batch.delete(ref));
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, pathLabel);
+      }
+    };
+
+    const setErr = (key: string, err: unknown, op: OperationType, path: string) => {
+      if (cancelled) return;
+      const info = handleFirestoreError(err, op, path);
+      setCollectionErrors((prev) => ({ ...prev, [key]: info.error }));
+    };
+    const clearErr = (key: string) => {
+      if (cancelled) return;
+      setCollectionErrors((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    };
+
+    const unsubs: Array<() => void> = [];
+
+    if (hasFirebaseCurrentUser) {
+      // 1. Wood Master (verified staff & Wood operators)
+      unsubs.push(
+        onSnapshot(
+          collection(db, WOOD_COLLECTIONS.items),
+          (snapshot) => {
+            if (cancelled) return;
+            clearErr('wood');
+            const seededRefs: DocumentReference[] = [];
+            const items: WoodItemV2[] = [];
+            snapshot.docs.forEach((docSnap) => {
+              const raw = { ...(docSnap.data() as WoodItem), id: docSnap.id };
+              if (isConfirmedSeededWoodDoc(docSnap.id, raw)) {
+                seededRefs.push(docSnap.ref);
+              } else {
+                items.push(normalizeWoodItemForUI(raw));
+              }
             });
-          });
-          setBomByProjectId(map);
-        },
-        (error) => setErr('boms', error, OperationType.LIST, WOOD_COLLECTIONS.boms)
-      )
-    );
+            items.sort((a, b) => a.name.localeCompare(b.name));
+            setWoodItems(items);
+            if (seededRefs.length > 0 && isWoodAdmin) {
+              void purgeSeededDocs(seededRefs, WOOD_COLLECTIONS.items);
+            }
+          },
+          (error) => setErr('wood', error, OperationType.LIST, WOOD_COLLECTIONS.items)
+        )
+      );
 
-    // 7. Hardware Items (strictly capability-gated)
-    if (canReadHardwareMaster) {
+      // 2. Legacy Consumption Logs (preserved & combined)
+      unsubs.push(
+        onSnapshot(
+          collection(db, WOOD_COLLECTIONS.consumptionLogs),
+          (snapshot) => {
+            if (cancelled) return;
+            clearErr('consumptionLogs');
+            const seededRefs: DocumentReference[] = [];
+            const logs: ConsumptionLog[] = [];
+            snapshot.docs.forEach((docSnap) => {
+              const raw = { ...(docSnap.data() as ConsumptionLog), id: docSnap.id };
+              if (isConfirmedSeededConsumptionLogDoc(docSnap.id, raw)) {
+                seededRefs.push(docSnap.ref);
+              } else {
+                logs.push(raw);
+              }
+            });
+            logs.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+            setConsumptionLogs(logs);
+            if (seededRefs.length > 0 && isWoodAdmin) {
+              void purgeSeededDocs(seededRefs, WOOD_COLLECTIONS.consumptionLogs);
+            }
+          },
+          (error) =>
+            setErr('consumptionLogs', error, OperationType.LIST, WOOD_COLLECTIONS.consumptionLogs)
+        )
+      );
+
+      // 3. Project BOMs
+      unsubs.push(
+        onSnapshot(
+          collection(db, WOOD_COLLECTIONS.boms),
+          (snapshot) => {
+            if (cancelled) return;
+            clearErr('boms');
+            const map = new Map<string, ProjectBOMRecord>();
+            snapshot.docs.forEach((d) => {
+              const raw = d.data() as ProjectBOMRecord;
+              map.set(d.id, {
+                ...raw,
+                projectId: raw.projectId || d.id,
+                items: Array.isArray(raw.items) ? raw.items : [],
+              });
+            });
+            setBomByProjectId(map);
+          },
+          (error) => setErr('boms', error, OperationType.LIST, WOOD_COLLECTIONS.boms)
+        )
+      );
+    } else {
+      setWoodItems([]);
+      setConsumptionLogs([]);
+      setBomByProjectId(new Map());
+      setCollectionErrors((prev) =>
+        pruneWoodProtectedCollectionErrors(prev, ['wood', 'consumptionLogs', 'boms'])
+      );
+    }
+
+    // 4. Hardware Items (strictly capability-gated)
+    if (hasFirebaseCurrentUser && canReadHardwareMaster) {
       const canSeeRates =
         canSeeHardwareValuation ||
         hardwareIsSuperAdmin ||
@@ -434,6 +658,7 @@ export default function MaterialRequirementPlanning({
         onSnapshot(
           collection(db, HARDWARE_COLLECTIONS.items),
           (snapshot) => {
+            if (cancelled) return;
             clearErr('hardware');
             const seededRefs: DocumentReference[] = [];
             const list: HardwareItemV2[] = [];
@@ -469,14 +694,16 @@ export default function MaterialRequirementPlanning({
       );
     } else {
       setHardwareItems([]);
+      clearErr('hardware');
     }
 
-    // 8. Hardware Jobs (strictly capability-gated)
-    if (canViewHardwareJobs) {
+    // 5. Hardware Jobs (strictly capability-gated)
+    if (hasFirebaseCurrentUser && canViewHardwareJobs) {
       unsubs.push(
         onSnapshot(
           collection(db, HARDWARE_COLLECTIONS.jobs),
           (snapshot) => {
+            if (cancelled) return;
             clearErr('hardwareJobs');
             const list = snapshot.docs
               .map((d) => ({ ...(d.data() as HardwareJob), id: d.id }))
@@ -490,14 +717,16 @@ export default function MaterialRequirementPlanning({
       );
     } else {
       setHardwareJobs([]);
+      clearErr('hardwareJobs');
     }
 
-    // 9. Hardware Issue Allocations (strictly capability-gated)
-    if (canViewHardwareAllocations) {
+    // 6. Hardware Issue Allocations (strictly capability-gated)
+    if (hasFirebaseCurrentUser && canViewHardwareAllocations) {
       unsubs.push(
         onSnapshot(
           collection(db, HARDWARE_COLLECTIONS.allocations),
           (snapshot) => {
+            if (cancelled) return;
             clearErr('hardwareAllocations');
             const list = snapshot.docs
               .map((d) => ({ ...(d.data() as HardwareIssueAllocation), id: d.id }))
@@ -517,14 +746,16 @@ export default function MaterialRequirementPlanning({
       );
     } else {
       setHardwareAllocations([]);
+      clearErr('hardwareAllocations');
     }
 
-    // 10. Hardware Staff (strictly capability-gated)
-    if (canViewHardwareStaff) {
+    // 7. Hardware Staff (strictly capability-gated)
+    if (hasFirebaseCurrentUser && canViewHardwareStaff) {
       unsubs.push(
         onSnapshot(
           collection(db, HARDWARE_COLLECTIONS.staff),
           (snapshot) => {
+            if (cancelled) return;
             clearErr('hardwareStaff');
             const list = snapshot.docs
               .map((d) => ({ ...(d.data() as HardwareStaffMember), id: d.id }))
@@ -536,26 +767,30 @@ export default function MaterialRequirementPlanning({
       );
     } else {
       setHardwareStaff([]);
+      clearErr('hardwareStaff');
     }
 
-    // 11. Hardware Server Dashboard Projection (fallback when user has dashboard.view only)
-    if (canViewHardwareDashboard && !canReadHardwareMaster) {
+    // 8. Hardware Server Dashboard Projection (fallback when user has dashboard.view only)
+    if (hasFirebaseCurrentUser && canViewHardwareDashboard && !canReadHardwareMaster) {
       void fetchHardwareDashboardProjection(db)
-        .then((proj) => setHwDashboardProjection(proj))
+        .then((proj) => {
+          if (!cancelled) setHwDashboardProjection(proj);
+        })
         .catch(() => {
           // Non-fatal: dashboard Cloud Function may not be deployed yet in local/dev
-          setHwDashboardProjection(null);
+          if (!cancelled) setHwDashboardProjection(null);
         });
     } else {
       setHwDashboardProjection(null);
     }
 
-    // 12. Hardware Suppliers (strictly capability-gated for purchase requisition contact/GST enrichment)
-    if (canReadHardwareSuppliers) {
+    // 9. Hardware Suppliers (strictly capability-gated for purchase requisition contact/GST enrichment)
+    if (hasFirebaseCurrentUser && canReadHardwareSuppliers) {
       unsubs.push(
         onSnapshot(
           collection(db, HARDWARE_COLLECTIONS.suppliers),
           (snapshot) => {
+            if (cancelled) return;
             clearErr('hardwareSuppliers');
             const list = snapshot.docs
               .map((d) => ({ ...(d.data() as HardwareSupplier), id: d.id }))
@@ -568,41 +803,15 @@ export default function MaterialRequirementPlanning({
       );
     } else {
       setHardwareSuppliers([]);
-    }
-
-    // 13. Persistent Purchase Requisitions (gated to Wood MRP operators)
-    if (isWoodOperatorUser) {
-      unsubs.push(
-        onSnapshot(
-          query(
-            collection(db, WOOD_COLLECTIONS.purchaseRequisitions),
-            orderBy('created_at', 'desc')
-          ),
-          (snapshot) => {
-            clearErr('purchaseRequisitions');
-            const list = snapshot.docs.map((d) => ({
-              ...(d.data() as PurchaseRequisitionRecord),
-              id: d.id,
-            }));
-            setPurchaseRequisitions(list);
-          },
-          (error) =>
-            setErr(
-              'purchaseRequisitions',
-              error,
-              OperationType.LIST,
-              WOOD_COLLECTIONS.purchaseRequisitions
-            )
-        )
-      );
-    } else {
-      setPurchaseRequisitions([]);
+      clearErr('hardwareSuppliers');
     }
 
     return () => {
+      cancelled = true;
       unsubs.forEach((fn) => fn());
     };
   }, [
+    authSessionState.uid,
     canReadHardwareMaster,
     canReadHardwareSuppliers,
     canSeeHardwareValuation,
@@ -612,8 +821,8 @@ export default function MaterialRequirementPlanning({
     canViewHardwareStaff,
     effectiveHwPerms,
     hardwareIsSuperAdmin,
+    hasFirebaseCurrentUser,
     isWoodAdmin,
-    isWoodOperatorUser,
   ]);
 
   // Extract Confirmed OrderFlow Product Lines

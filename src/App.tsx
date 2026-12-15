@@ -51,6 +51,7 @@ import {
   saveCNCToolToFirebase,
   deleteCNCToolFromFirebase,
   syncUserAuthMapToFirebase,
+  ensureUserAuthMapCompatibilityInFirebase,
   syncOperatorInviteToFirebase,
   deleteOperatorInviteFromFirebase,
   saveUserWithActivityToFirebase,
@@ -352,6 +353,13 @@ export default function App() {
           setCurrentUser(restoredUser);
           setAuthNotice(null);
           setAuthStatus('authenticated');
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            void ensureUserAuthMapCompatibilityInFirebase(
+              firebaseUser.uid,
+              restoredUser,
+              firebaseUser.email
+            );
+          }
         } else {
           clearVerifiedSessionHint();
           if (outcome.shouldSignOut) {

@@ -27,6 +27,10 @@ import { User, Customer, Order, StatusLog, Material, Payment, CRMCustomer, CRMQu
 import { sha256Hex, isOperatorRole, sanitizeCNCJobForFirestore, buildOperatorCNCJobUpdatePatch } from '../components/cncHelpers';
 import { canMoveModuleRecordToTrash, canSoftDeleteCRMQuotation } from '../permissions';
 import {
+  AuthMapIdentitySnapshot,
+  shouldAttemptAuthMapSyncForOperator,
+} from '../components/mrpSubscriptionGating';
+import {
   FirestoreSyncScopeKey,
   getRequiredSyncCollections,
   diffSyncCollections,
@@ -2178,6 +2182,44 @@ export async function syncUserAuthMapToFirebase(authUid: string, user: User): Pr
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
+  }
+}
+
+/**
+ * Ensures an active signed-in staff user's `/userAuthMap/{authUid}` identity binding exists
+ * and reflects their current `/users/{userId}` role/userId without overriding inactive mappings
+ * or bypassing Firestore rules.
+ */
+export async function ensureUserAuthMapCompatibilityInFirebase(
+  authUid: string,
+  user: User,
+  authEmail?: string | null
+): Promise<boolean> {
+  if (!authUid || !user?.id) return false;
+  if (auth.currentUser && auth.currentUser.uid !== authUid) return false;
+  try {
+    const mapSnap = await getDoc(doc(db, 'userAuthMap', authUid));
+    const authMap = mapSnap.exists()
+      ? (mapSnap.data() as AuthMapIdentitySnapshot)
+      : null;
+
+    const needsSync = shouldAttemptAuthMapSyncForOperator({
+      firebaseAuthUid: authUid,
+      firebaseAuthEmail: authEmail ?? auth.currentUser?.email ?? null,
+      currentUser: user,
+      authMapLoaded: true,
+      authMap,
+    });
+
+    if (!needsSync) {
+      return Boolean(authMap && authMap.status === 'ACTIVE');
+    }
+
+    await syncUserAuthMapToFirebase(authUid, user);
+    return true;
+  } catch (err) {
+    console.warn('userAuthMap compatibility check notice:', err);
+    return false;
   }
 }
 

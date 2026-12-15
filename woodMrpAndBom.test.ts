@@ -45,6 +45,14 @@ import {
   isWoodMrpOperator,
 } from './src/permissions';
 import {
+  doesAuthMapSatisfyWoodOperatorRules,
+  evaluateWoodProtectedFeedSubscription,
+  isBootstrapOwnerFirebaseSession,
+  pruneWoodProtectedCollectionErrors,
+  shouldAttemptAuthMapSyncForOperator,
+  WOOD_PROTECTED_FEED_KEYS,
+} from './src/components/mrpSubscriptionGating';
+import {
   Customer,
   HardwareIssueAllocation,
   HardwareItemV2,
@@ -53,6 +61,7 @@ import {
   Order,
   ProjectBOMLineItem,
   ProjectBOMRecord,
+  User,
   WoodAllocation,
   WoodItemV2,
   WoodLedgerTransaction,
@@ -1144,3 +1153,311 @@ describe('OrderFlow Multi-Line BOM & Combined Wood + Hardware Integration', () =
     assert.equal(canAutoInitializeBom(suspendedWoodMgr), false);
   });
 });
+
+describe('MRP Wood Protected Feed Subscription Gating & /userAuthMap Compatibility', () => {
+  const makeStaffUser = (overrides: Partial<User> = {}): User => ({
+    id: 'user_wd_1',
+    name: 'Wood Manager',
+    email: 'woodmgr@bhisesworkshop.com',
+    role: 'wood_tab_manager',
+    initials: 'WM',
+    status: 'ACTIVE',
+    is_active: true,
+    created_at: '2026-12-01T10:00:00Z',
+    auth_uid: 'uid_wd_1',
+    ...overrides,
+  });
+
+  it('blocks all four protected feed keys for unauthorized users and missing Firebase Auth sessions', () => {
+    assert.deepEqual([...WOOD_PROTECTED_FEED_KEYS], [
+      'woodSuppliers',
+      'woodLedger',
+      'woodAllocations',
+      'purchaseRequisitions',
+    ]);
+
+    const plainManager = makeStaffUser({ id: 'u_mgr', role: 'manager', permissions: [] });
+    const carpenter = makeStaffUser({ id: 'u_carp', role: 'carpenter', permissions: [] });
+
+    for (const user of [null, plainManager, carpenter]) {
+      const gate = evaluateWoodProtectedFeedSubscription({
+        isWoodOperatorUser: isWoodMrpOperator(user),
+        hasFirebaseCurrentUser: true,
+        firebaseSession: { uid: 'uid_other', email: user?.email || null, emailVerified: true },
+        currentUser: user,
+        authMapLoaded: true,
+        authMap: {
+          auth_uid: 'uid_other',
+          userId: user?.id || 'u_x',
+          role: user?.role || 'carpenter',
+          status: 'ACTIVE',
+        },
+      });
+      assert.equal(gate.canSubscribeWoodProtectedFeeds, false);
+      assert.equal(gate.shouldObserveAuthMap, false);
+      assert.equal(gate.reason, 'unauthorized_role');
+    }
+
+    const woodMgr = makeStaffUser();
+    const unauthGate = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: isWoodMrpOperator(woodMgr),
+      hasFirebaseCurrentUser: false,
+      firebaseSession: { uid: null, email: null, emailVerified: false },
+      currentUser: woodMgr,
+      authMapLoaded: false,
+      authMap: null,
+    });
+    assert.equal(unauthGate.canSubscribeWoodProtectedFeeds, false);
+    assert.equal(unauthGate.shouldObserveAuthMap, false);
+    assert.equal(unauthGate.reason, 'missing_firebase_auth');
+  });
+
+  it('requires valid ACTIVE /userAuthMap/{uid} for non-owner Wood operators (wood_tab_manager, custom-mrp manager, admin)', () => {
+    const woodMgr = makeStaffUser();
+
+    // 1. Still awaiting /userAuthMap/{uid} load -> fail closed
+    const awaiting = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: true,
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_wd_1', email: woodMgr.email, emailVerified: true },
+      currentUser: woodMgr,
+      authMapLoaded: false,
+      authMap: null,
+    });
+    assert.equal(awaiting.canSubscribeWoodProtectedFeeds, false);
+    assert.equal(awaiting.shouldObserveAuthMap, true);
+    assert.equal(awaiting.reason, 'awaiting_auth_map');
+
+    // 2. Missing /userAuthMap/{uid} -> blocked
+    const missingMap = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: true,
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_wd_1', email: woodMgr.email, emailVerified: true },
+      currentUser: woodMgr,
+      authMapLoaded: true,
+      authMap: null,
+    });
+    assert.equal(missingMap.canSubscribeWoodProtectedFeeds, false);
+    assert.equal(missingMap.reason, 'invalid_or_stale_auth_map');
+
+    // 3. Stale role on /userAuthMap/{uid} (e.g., carpenter before sync) -> blocked
+    const staleMap = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: true,
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_wd_1', email: woodMgr.email, emailVerified: true },
+      currentUser: woodMgr,
+      authMapLoaded: true,
+      authMap: {
+        auth_uid: 'uid_wd_1',
+        userId: 'user_wd_1',
+        email: woodMgr.email,
+        role: 'carpenter',
+        status: 'ACTIVE',
+      },
+    });
+    assert.equal(staleMap.canSubscribeWoodProtectedFeeds, false);
+    assert.equal(staleMap.reason, 'invalid_or_stale_auth_map');
+
+    // 4. Suspended /userAuthMap/{uid} -> blocked
+    const suspendedMap = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: true,
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_wd_1', email: woodMgr.email, emailVerified: true },
+      currentUser: woodMgr,
+      authMapLoaded: true,
+      authMap: {
+        auth_uid: 'uid_wd_1',
+        userId: 'user_wd_1',
+        email: woodMgr.email,
+        role: 'wood_tab_manager',
+        status: 'SUSPENDED',
+      },
+    });
+    assert.equal(suspendedMap.canSubscribeWoodProtectedFeeds, false);
+    assert.equal(suspendedMap.reason, 'invalid_or_stale_auth_map');
+
+    // 5. Aligned ACTIVE /userAuthMap/{uid} for wood_tab_manager -> allowed
+    const validWoodMgr = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: true,
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_wd_1', email: woodMgr.email, emailVerified: true },
+      currentUser: woodMgr,
+      authMapLoaded: true,
+      authMap: {
+        auth_uid: 'uid_wd_1',
+        userId: 'user_wd_1',
+        email: woodMgr.email,
+        role: 'wood_tab_manager',
+        status: 'ACTIVE',
+      },
+    });
+    assert.equal(validWoodMgr.canSubscribeWoodProtectedFeeds, true);
+    assert.equal(validWoodMgr.reason, 'authorized_mapped_wood_operator');
+
+    // 6. Manager with custom 'mrp' permission and ACTIVE /userAuthMap/{uid} -> allowed
+    const customMrpMgr = makeStaffUser({
+      id: 'user_mgr_mrp',
+      email: 'mgr@bhisesworkshop.com',
+      role: 'manager',
+      permissions: ['mrp'],
+      auth_uid: 'uid_mgr_mrp',
+    });
+    const validCustomMgr = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: isWoodMrpOperator(customMrpMgr),
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_mgr_mrp', email: customMrpMgr.email, emailVerified: true },
+      currentUser: customMrpMgr,
+      authMapLoaded: true,
+      authMap: {
+        auth_uid: 'uid_mgr_mrp',
+        userId: 'user_mgr_mrp',
+        email: customMrpMgr.email,
+        role: 'manager',
+        status: 'ACTIVE',
+      },
+    });
+    assert.equal(validCustomMgr.canSubscribeWoodProtectedFeeds, true);
+    assert.equal(validCustomMgr.reason, 'authorized_mapped_wood_operator');
+
+    // 7. Non-bootstrap admin with ACTIVE /userAuthMap/{uid} -> allowed
+    const stdAdmin = makeStaffUser({
+      id: 'user_admin_2',
+      email: 'admin2@bhisesworkshop.com',
+      role: 'admin',
+      auth_uid: 'uid_admin_2',
+    });
+    assert.equal(
+      doesAuthMapSatisfyWoodOperatorRules({
+        firebaseAuthUid: 'uid_admin_2',
+        firebaseAuthEmail: stdAdmin.email,
+        currentUser: stdAdmin,
+        authMap: {
+          auth_uid: 'uid_admin_2',
+          userId: 'user_admin_2',
+          email: stdAdmin.email,
+          role: 'admin',
+          status: 'ACTIVE',
+        },
+      }),
+      true
+    );
+  });
+
+  it('permits verified bootstrap owner session and handles /userAuthMap sync eligibility safely', () => {
+    const ownerUser = makeStaffUser({
+      id: 'user_lucee_gmail',
+      email: 'luceecode@gmail.com',
+      role: 'admin',
+      auth_uid: 'uid_owner',
+    });
+
+    assert.equal(
+      isBootstrapOwnerFirebaseSession({
+        uid: 'uid_owner',
+        email: 'LuceeCode@gmail.com',
+        emailVerified: true,
+      }),
+      true
+    );
+    assert.equal(
+      isBootstrapOwnerFirebaseSession({
+        uid: 'uid_owner',
+        email: 'luceecode@gmail.com',
+        emailVerified: false,
+      }),
+      false
+    );
+
+    const ownerGate = evaluateWoodProtectedFeedSubscription({
+      isWoodOperatorUser: true,
+      hasFirebaseCurrentUser: true,
+      firebaseSession: { uid: 'uid_owner', email: 'luceecode@gmail.com', emailVerified: true },
+      currentUser: ownerUser,
+      authMapLoaded: false,
+      authMap: null,
+    });
+    assert.equal(ownerGate.canSubscribeWoodProtectedFeeds, true);
+    assert.equal(ownerGate.reason, 'authorized_bootstrap_owner');
+
+    const woodMgr = makeStaffUser();
+    // Missing authMap -> safe to sync
+    assert.equal(
+      shouldAttemptAuthMapSyncForOperator({
+        firebaseAuthUid: 'uid_wd_1',
+        firebaseAuthEmail: woodMgr.email,
+        currentUser: woodMgr,
+        authMapLoaded: true,
+        authMap: null,
+      }),
+      true
+    );
+    // Stale ACTIVE authMap -> safe to reconcile
+    assert.equal(
+      shouldAttemptAuthMapSyncForOperator({
+        firebaseAuthUid: 'uid_wd_1',
+        firebaseAuthEmail: woodMgr.email,
+        currentUser: woodMgr,
+        authMapLoaded: true,
+        authMap: {
+          auth_uid: 'uid_wd_1',
+          userId: 'user_wd_1',
+          email: woodMgr.email,
+          role: 'manager',
+          status: 'ACTIVE',
+        },
+      }),
+      true
+    );
+    // Already aligned ACTIVE authMap -> no redundant sync
+    assert.equal(
+      shouldAttemptAuthMapSyncForOperator({
+        firebaseAuthUid: 'uid_wd_1',
+        firebaseAuthEmail: woodMgr.email,
+        currentUser: woodMgr,
+        authMapLoaded: true,
+        authMap: {
+          auth_uid: 'uid_wd_1',
+          userId: 'user_wd_1',
+          email: woodMgr.email,
+          role: 'wood_tab_manager',
+          status: 'ACTIVE',
+        },
+      }),
+      false
+    );
+    // Suspended authMap -> NEVER overwrite/reactivate
+    assert.equal(
+      shouldAttemptAuthMapSyncForOperator({
+        firebaseAuthUid: 'uid_wd_1',
+        firebaseAuthEmail: woodMgr.email,
+        currentUser: woodMgr,
+        authMapLoaded: true,
+        authMap: {
+          auth_uid: 'uid_wd_1',
+          userId: 'user_wd_1',
+          email: woodMgr.email,
+          role: 'wood_tab_manager',
+          status: 'SUSPENDED',
+        },
+      }),
+      false
+    );
+  });
+
+  it('prunes stale Wood-protected collectionErrors on unauthorized transitions while preserving unrelated errors', () => {
+    const initialErrors: Record<string, string> = {
+      purchaseRequisitions: 'Missing or insufficient permissions.',
+      woodSuppliers: 'Missing or insufficient permissions.',
+      woodLedger: 'Missing or insufficient permissions.',
+      woodAllocations: 'Missing or insufficient permissions.',
+      hardware: 'Network timeout',
+    };
+
+    const pruned = pruneWoodProtectedCollectionErrors(initialErrors);
+    assert.deepEqual(pruned, { hardware: 'Network timeout' });
+
+    // Stable reference when no Wood-protected error keys remain
+    assert.equal(pruneWoodProtectedCollectionErrors(pruned), pruned);
+  });
+});
+
