@@ -889,7 +889,7 @@
     'operator_id', 'operator_name', 'amount', 'status', 'notes',
     'design_file', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
     'design_file_url', 'design_file_name', 'design_file_size', 'design_file_uploaded_at',
-    'program_files_count', 'image_url', 'completed_at', 'created_at', 'created_by', 'updated_at',
+    'program_files_count', 'image_url', 'job_images', 'completed_at', 'created_at', 'created_by', 'updated_at',
   ] as const;
 
   export const CNC_OPERATOR_EDITABLE_KEYS = [
@@ -900,7 +900,7 @@
     'run_time_minutes', 'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
     'status', 'notes', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
     'program_files_count', 'design_file', 'design_file_url', 'design_file_name',
-    'design_file_size', 'design_file_uploaded_at', 'completed_at', 'completion_date', 'updated_at',
+    'design_file_size', 'design_file_uploaded_at', 'image_url', 'job_images', 'completed_at', 'completion_date', 'updated_at',
   ] as const;
 
   const CNC_JOB_ALLOWED_KEY_SET: ReadonlySet<string> = new Set(CNC_JOB_ALLOWED_FIRESTORE_KEYS);
@@ -1194,6 +1194,38 @@
         out.payment_transactions = stripNullsAndUndefinedDeep(out.payment_transactions.slice(0, 100));
       } else {
         delete out.payment_transactions;
+      }
+    }
+    if ('job_images' in out) {
+      if (Array.isArray(out.job_images)) {
+        const sanitizedImages = out.job_images
+          .slice(0, 20)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((img) => {
+            const id = coerceBoundedString(img.id, 128);
+            const fileName = coerceBoundedString(img.fileName, 255);
+            const contentType = coerceBoundedString(img.contentType, 64) || 'image/jpeg';
+            const storagePath = coerceBoundedString(img.storagePath, 512);
+            const imageUrl = coerceBoundedString(img.imageUrl, 2048);
+            const size = coerceFiniteNumber(img.size, 0, 52428800) ?? 0;
+            const uploadedAt = coerceTimestampToIsoString(img.uploadedAt) || new Date().toISOString();
+            const uploadedBy = coerceBoundedString(img.uploadedBy, 120);
+            if (!id || !fileName || !storagePath || !imageUrl) return null;
+            return {
+              id,
+              fileName,
+              contentType,
+              storagePath,
+              imageUrl,
+              size,
+              uploadedAt,
+              ...(uploadedBy ? { uploadedBy } : {}),
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+        out.job_images = sanitizedImages;
+      } else {
+        delete out.job_images;
       }
     }
 

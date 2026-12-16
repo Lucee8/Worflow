@@ -1955,3 +1955,608 @@ export function detectMaterialOrderChanges(
 
   return changed;
 }
+
+// ==========================================
+// EXCEL WORKBOOK PARITY & RULE-SAFE HELPERS
+// ==========================================
+
+/**
+ * Computes Indian Financial Year label (April–March) from an IST YYYY-MM-DD date string.
+ * e.g. '2026-12-07' -> 'FY 2026-27', '2027-02-15' -> 'FY 2026-27'.
+ */
+export function getIndianFinancialYearLabel(istDate?: string): string {
+  const ymd = istDate || getISTDateString();
+  const match = /^(\d{4})-(\d{2})-\d{2}/.exec(String(ymd).trim());
+  if (!match) return 'FY 2026-27';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const startYear = month >= 4 ? year : year - 1;
+  const endTwoDigit = String((startYear + 1) % 100).padStart(2, '0');
+  return `FY ${startYear}-${endTwoDigit}`;
+}
+
+/**
+ * Rule-safe Brand + Rack/Bin serialization stored inside the existing `brand` field
+ * (avoids adding undeployed keys to `mrp_hardware` Firestore rules).
+ * Examples:
+ * - "Hettich [Rack: A1]" -> { brand: "Hettich", rackBin: "A1" }
+ * - "Rack: A1" -> { brand: "", rackBin: "A1" }
+ * - "Hettich" -> { brand: "Hettich", rackBin: "" }
+ */
+export function parseBrandAndRack(rawBrand?: string | null): { brand: string; rackBin: string } {
+  const raw = String(rawBrand || '').trim();
+  if (!raw) return { brand: '', rackBin: '' };
+  const bracketMatch = /^(.*?)\s*\[Rack:\s*([^\]]+)\]\s*$/i.exec(raw);
+  if (bracketMatch) {
+    return {
+      brand: bracketMatch[1].trim(),
+      rackBin: bracketMatch[2].trim(),
+    };
+  }
+  const prefixMatch = /^Rack:\s*(.+)$/i.exec(raw);
+  if (prefixMatch) {
+    return {
+      brand: '',
+      rackBin: prefixMatch[1].trim(),
+    };
+  }
+  return { brand: raw, rackBin: '' };
+}
+
+export function composeBrandAndRack(brand?: string, rackBin?: string): string | undefined {
+  const cleanBrand = String(brand || '').trim();
+  const cleanRack = String(rackBin || '').trim();
+  if (!cleanBrand && !cleanRack) return undefined;
+  if (!cleanRack) return cleanBrand;
+  if (!cleanBrand) return `Rack: ${cleanRack}`;
+  return `${cleanBrand} [Rack: ${cleanRack}]`;
+}
+
+/**
+ * Rule-safe encoding of Issue Slip No, Issued By, and Received By inside the existing
+ * `notes` field (max 1000 chars) on `mrp_hardware_ledger`, keeping existing deployed
+ * `firestore.rules` 100% satisfied without undeployed schema keys.
+ */
+export function formatHardwareActivityNotes(params: {
+  slipNo?: string;
+  issuedBy?: string;
+  receivedBy?: string;
+  userNotes?: string;
+}): string | undefined {
+  const parts: string[] = [];
+  const slip = String(params.slipNo || '').trim();
+  const issuedBy = String(params.issuedBy || '').trim();
+  const receivedBy = String(params.receivedBy || '').trim();
+  if (slip) parts.push(`Slip: ${slip}`);
+  if (issuedBy) parts.push(`Issued by: ${issuedBy}`);
+  if (receivedBy) parts.push(`Received by: ${receivedBy}`);
+
+  const cleanNotes = String(params.userNotes || '').trim();
+  const prefix = parts.length > 0 ? `[${parts.join(' | ')}]` : '';
+  const combined = [prefix, cleanNotes].filter(Boolean).join(' ').trim();
+  return combined ? combined.slice(0, 1000) : undefined;
+}
+
+export function parseHardwareActivityMeta(notes?: string | null): {
+  slipNo: string;
+  issuedBy: string;
+  receivedBy: string;
+  cleanNotes: string;
+} {
+  const raw = String(notes || '').trim();
+  if (!raw) {
+    return { slipNo: '', issuedBy: '', receivedBy: '', cleanNotes: '' };
+  }
+  const match = /^\[([^\]]+)\]\s*(.*)$/.exec(raw);
+  if (!match) {
+    return { slipNo: '', issuedBy: '', receivedBy: '', cleanNotes: raw };
+  }
+  let slipNo = '';
+  let issuedBy = '';
+  let receivedBy = '';
+  let recognizedTag = false;
+  for (const segment of match[1].split('|')) {
+    const seg = segment.trim();
+    if (/^Slip:\s*/i.test(seg)) {
+      slipNo = seg.replace(/^Slip:\s*/i, '').trim();
+      recognizedTag = true;
+    } else if (/^Issued by:\s*/i.test(seg)) {
+      issuedBy = seg.replace(/^Issued by:\s*/i, '').trim();
+      recognizedTag = true;
+    } else if (/^Received by:\s*/i.test(seg)) {
+      receivedBy = seg.replace(/^Received by:\s*/i, '').trim();
+      recognizedTag = true;
+    }
+  }
+  if (!recognizedTag) {
+    return { slipNo: '', issuedBy: '', receivedBy: '', cleanNotes: raw };
+  }
+  return {
+    slipNo,
+    issuedBy,
+    receivedBy,
+    cleanNotes: match[2].trim(),
+  };
+}
+
+/**
+ * Suggests the next sequential Issue Slip No (e.g. S-001, S-002...) based on
+ * previously recorded slips on ISSUE transactions.
+ */
+export function suggestNextIssueSlipNo(
+  issueLedger: ReadonlyArray<Pick<HardwareLedgerTransaction, 'tx_type' | 'notes'>>
+): string {
+  let maxNum = 0;
+  for (const tx of issueLedger) {
+    if (tx.tx_type !== 'ISSUE') continue;
+    const { slipNo } = parseHardwareActivityMeta(tx.notes);
+    const m = /^S-(\d+)$/i.exec(slipNo);
+    if (m) {
+      maxNum = Math.max(maxNum, Number(m[1]) || 0);
+    }
+  }
+  const next = maxNum + 1;
+  return `S-${String(next).padStart(3, '0')}`;
+}
+
+export interface PurchaseLineRateChange {
+  tx_id: string;
+  previous_rate: number | null;
+  diff_inr: number | null;
+  diff_pct: number | null;
+}
+
+/**
+ * Computes Excel Purchases columns L & M (`Price Change vs Previous Purchase (₹ / unit)`
+ * and `%`) chronologically per item across active non-reversed PURCHASE transactions.
+ */
+export function computePurchaseLedgerRateChanges(
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction>
+): Map<string, PurchaseLineRateChange> {
+  const reversedIds = new Set<string>();
+  for (const tx of ledgerTxs) {
+    if (tx.tx_type === 'REVERSAL' && tx.reversed_tx_id) {
+      reversedIds.add(tx.reversed_tx_id);
+    }
+  }
+
+  const activePurchases = ledgerTxs
+    .filter((tx) => tx.tx_type === 'PURCHASE' && !reversedIds.has(tx.id))
+    .sort((a, b) => {
+      const dateCmp = String(a.transaction_date || '').localeCompare(String(b.transaction_date || ''));
+      if (dateCmp !== 0) return dateCmp;
+      return (a.ledger_sequence || 0) - (b.ledger_sequence || 0);
+    });
+
+  const lastRateByItem = new Map<string, number>();
+  const result = new Map<string, PurchaseLineRateChange>();
+
+  for (const tx of activePurchases) {
+    const rate = roundRate(Number(tx.unit_cost) || 0);
+    const prevRate = lastRateByItem.has(tx.item_id) ? lastRateByItem.get(tx.item_id)! : null;
+    const diffInr = prevRate !== null ? roundRate(rate - prevRate) : null;
+    const diffPct =
+      prevRate !== null && prevRate > 0 ? roundRate(((rate - prevRate) / prevRate) * 100) : null;
+
+    result.set(tx.id, {
+      tx_id: tx.id,
+      previous_rate: prevRate,
+      diff_inr: diffInr,
+      diff_pct: diffPct,
+    });
+    lastRateByItem.set(tx.item_id, rate);
+  }
+
+  return result;
+}
+
+export interface ItemWorkbookMetrics {
+  item_id: string;
+  rack_bin: string;
+  brand_clean: string;
+  opening_qty: number;
+  opening_rate: number;
+  purchased_qty: number;
+  issued_qty: number;
+  returned_qty: number;
+  current_stock: number;
+  avg_cost: number;
+  stock_value: number;
+  lowest_rate_paid: number | null;
+  highest_rate_paid: number | null;
+  purchase_count: number;
+  status: HardwareStockStatus;
+}
+
+/**
+ * Computes full Excel `Items` columns (E–Q) per item from live item docs + ledger slice.
+ */
+export function computeItemWorkbookMetrics(
+  items: ReadonlyArray<HardwareItemV2>,
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction>
+): Map<string, ItemWorkbookMetrics> {
+  const reversedIds = new Set<string>();
+  for (const tx of ledgerTxs) {
+    if (tx.tx_type === 'REVERSAL' && tx.reversed_tx_id) {
+      reversedIds.add(tx.reversed_tx_id);
+    }
+  }
+
+  const openingTxByItem = new Map<string, HardwareLedgerTransaction>();
+  const purchaseRatesByItem = new Map<string, number[]>();
+
+  for (const tx of ledgerTxs) {
+    if (tx.tx_type === 'OPENING' && !openingTxByItem.has(tx.item_id)) {
+      openingTxByItem.set(tx.item_id, tx);
+    }
+    if (tx.tx_type === 'PURCHASE' && !reversedIds.has(tx.id)) {
+      const list = purchaseRatesByItem.get(tx.item_id) || [];
+      list.push(roundRate(Number(tx.unit_cost) || 0));
+      purchaseRatesByItem.set(tx.item_id, list);
+    }
+  }
+
+  const result = new Map<string, ItemWorkbookMetrics>();
+  for (const item of items) {
+    const { brand, rackBin } = parseBrandAndRack(item.brand);
+    const openingTx = openingTxByItem.get(item.id);
+    const rates = purchaseRatesByItem.get(item.id) || [];
+    const openingRate = openingTx
+      ? roundRate(Number(openingTx.unit_cost) || 0)
+      : (Number(item.purchase_count) || 0) === 0
+      ? roundRate(Number(item.avg_unit_cost ?? item.unit_cost) || 0)
+      : roundRate(Number(item.first_purchase_rate ?? item.avg_unit_cost ?? item.unit_cost) || 0);
+
+    const lowestRate = rates.length > 0 ? Math.min(...rates) : null;
+    const highestRate = rates.length > 0 ? Math.max(...rates) : null;
+
+    result.set(item.id, {
+      item_id: item.id,
+      rack_bin: rackBin,
+      brand_clean: brand,
+      opening_qty: roundQty(Number(item.opening_qty) || 0),
+      opening_rate: openingRate,
+      purchased_qty: roundQty(Number(item.purchased_qty) || 0),
+      issued_qty: roundQty(Number(item.issued_qty) || 0),
+      returned_qty: roundQty(Number(item.returned_qty) || 0),
+      current_stock: roundQty(Number(item.available_stock) || 0),
+      avg_cost: roundRate(Number(item.avg_unit_cost ?? item.unit_cost) || 0),
+      stock_value: roundCurrency(Math.max(0, Number(item.stock_value) || 0)),
+      lowest_rate_paid: lowestRate,
+      highest_rate_paid: highestRate,
+      purchase_count: rates.length > 0 ? rates.length : Number(item.purchase_count) || 0,
+      status: computeHardwareStockStatus(item.available_stock, item.low_threshold),
+    });
+  }
+
+  return result;
+}
+
+export interface ExcelPriceTrendRow extends PriceTrendRow {
+  unit: string;
+  first_known_rate: number | null;
+  latest_purchase_date: string | null;
+  change_vs_previous_inr: number | null;
+  change_vs_first_known_inr: number | null;
+  pct_change_vs_first_known: number | null;
+  trend: 'UP' | 'DOWN' | 'FLAT' | null;
+  avg_cost_in_stock: number;
+  latest_minus_avg_cost: number | null;
+}
+
+/**
+ * Computes full Excel `Price Trend` matrix row for one item.
+ * Follows the exact Excel rule: `First Known Rate` prefers Opening Rate (>0) if present,
+ * falling back to `first_purchase_rate`, so Opening ₹38 -> Purchases ₹40 -> ₹44 yields
+ * +₹4 (+10.0%) vs previous, +₹6 (+15.8%) vs first known, Trend UP, and Latest - Avg = +₹4.57.
+ */
+export function computeExcelPriceTrendRow(
+  item: Pick<
+    HardwareItemV2,
+    | 'id'
+    | 'item_code'
+    | 'name'
+    | 'unit'
+    | 'purchase_count'
+    | 'first_purchase_rate'
+    | 'previous_purchase_rate'
+    | 'latest_unit_cost'
+    | 'latest_purchase_date'
+    | 'avg_unit_cost'
+    | 'unit_cost'
+  >,
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction> = []
+): ExcelPriceTrendRow {
+  const reversedIds = new Set<string>();
+  let openingRate: number | null = null;
+  const activePurchases: HardwareLedgerTransaction[] = [];
+
+  for (const tx of ledgerTxs) {
+    if (tx.tx_type === 'REVERSAL' && tx.reversed_tx_id) {
+      reversedIds.add(tx.reversed_tx_id);
+    }
+  }
+  for (const tx of ledgerTxs) {
+    if (tx.item_id !== item.id) continue;
+    if (tx.tx_type === 'OPENING' && openingRate === null && Number(tx.unit_cost) > 0) {
+      openingRate = roundRate(Number(tx.unit_cost));
+    } else if (tx.tx_type === 'PURCHASE' && !reversedIds.has(tx.id)) {
+      activePurchases.push(tx);
+    }
+  }
+
+  activePurchases.sort((a, b) => {
+    const dateCmp = String(a.transaction_date || '').localeCompare(String(b.transaction_date || ''));
+    if (dateCmp !== 0) return dateCmp;
+    return (a.ledger_sequence || 0) - (b.ledger_sequence || 0);
+  });
+
+  const avgCostInStock = roundRate(Number(item.avg_unit_cost ?? item.unit_cost) || 0);
+  const effectiveHist =
+    activePurchases.length > 0
+      ? recomputePurchaseRateHistory(activePurchases, avgCostInStock)
+      : {
+          first_purchase_rate: item.first_purchase_rate ?? null,
+          previous_purchase_rate: item.previous_purchase_rate ?? null,
+          latest_unit_cost: roundRate(Number(item.latest_unit_cost) || 0),
+          latest_purchase_date: item.latest_purchase_date,
+          purchase_count: Number(item.purchase_count) || 0,
+        };
+
+  const base = computePriceTrendRow({
+    id: item.id,
+    item_code: item.item_code,
+    name: item.name,
+    purchase_count: effectiveHist.purchase_count,
+    first_purchase_rate: effectiveHist.first_purchase_rate,
+    previous_purchase_rate: effectiveHist.previous_purchase_rate,
+    latest_unit_cost: effectiveHist.latest_unit_cost,
+  });
+
+  const hasPurchases = effectiveHist.purchase_count > 0;
+  const firstKnownRate =
+    openingRate !== null && openingRate > 0
+      ? openingRate
+      : effectiveHist.first_purchase_rate !== null && effectiveHist.first_purchase_rate > 0
+      ? effectiveHist.first_purchase_rate
+      : avgCostInStock > 0
+      ? avgCostInStock
+      : null;
+
+  const latestRate = hasPurchases ? base.latest_unit_cost : 0;
+  const prevRate = hasPurchases ? base.previous_purchase_rate : null;
+
+  const changeVsPreviousInr =
+    hasPurchases && prevRate !== null ? roundRate(latestRate - prevRate) : null;
+  const changeVsFirstKnownInr =
+    hasPurchases && firstKnownRate !== null ? roundRate(latestRate - firstKnownRate) : null;
+  const pctChangeVsFirstKnown =
+    hasPurchases && firstKnownRate !== null && firstKnownRate > 0
+      ? roundRate(((latestRate - firstKnownRate) / firstKnownRate) * 100)
+      : null;
+
+  let trend: 'UP' | 'DOWN' | 'FLAT' | null = null;
+  if (hasPurchases) {
+    const referenceDelta = changeVsPreviousInr ?? changeVsFirstKnownInr ?? 0;
+    if (referenceDelta > RATE_EPSILON) trend = 'UP';
+    else if (referenceDelta < -RATE_EPSILON) trend = 'DOWN';
+    else trend = 'FLAT';
+  }
+
+  const latestMinusAvgCost = hasPurchases ? roundRate(latestRate - avgCostInStock) : null;
+
+  return {
+    ...base,
+    unit: item.unit || 'pcs',
+    first_known_rate: firstKnownRate,
+    latest_purchase_date: hasPurchases ? effectiveHist.latest_purchase_date || null : null,
+    change_vs_previous_inr: changeVsPreviousInr,
+    change_vs_first_known_inr: changeVsFirstKnownInr,
+    pct_change_vs_first_known: pctChangeVsFirstKnown,
+    trend,
+    avg_cost_in_stock: avgCostInStock,
+    latest_minus_avg_cost: latestMinusAvgCost,
+  };
+}
+
+export function computeAllExcelPriceTrendRows(
+  items: ReadonlyArray<HardwareItemV2>,
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction> = []
+): ExcelPriceTrendRow[] {
+  return items
+    .filter((i) => !i.is_archived)
+    .map((item) => computeExcelPriceTrendRow(item, ledgerTxs));
+}
+
+export interface IssueRowValidationResult {
+  ok: boolean;
+  label: 'OK' | 'WARNING' | 'PROBLEM';
+  problems: string[];
+}
+
+/**
+ * Computes Excel `Issues > Check` integrity validation per issue row.
+ */
+export function validateIssueRowCheck(
+  tx: HardwareLedgerTransaction,
+  itemById: ReadonlyMap<string, Pick<HardwareItemV2, 'id' | 'name' | 'is_archived'>>,
+  jobById: ReadonlyMap<string, Pick<HardwareJob, 'id' | 'job_number'>>
+): IssueRowValidationResult {
+  const problems: string[] = [];
+  if (!tx.item_id || !itemById.has(tx.item_id)) {
+    problems.push('Unknown hardware SKU');
+  }
+  if (!tx.job_id || !jobById.has(tx.job_id)) {
+    problems.push('Missing or unlinked Hardware Job');
+  }
+  if (!Number.isFinite(Number(tx.quantity)) || Number(tx.quantity) <= 0) {
+    problems.push('Invalid quantity <= 0');
+  }
+  if (tx.negative_stock_override && !(tx.override_reason || '').trim()) {
+    problems.push('Negative stock override missing audit reason');
+  }
+  if (problems.length > 0) {
+    return { ok: false, label: 'PROBLEM', problems };
+  }
+  return { ok: true, label: 'OK', problems: [] };
+}
+
+export interface JobWorkbookSummary extends JobLatestRateComparison {
+  job_number: string;
+  date_opened?: string;
+  customer_name: string;
+  product_name: string;
+  issued_cost_total: number;
+  returned_cost_total: number;
+  selling_price: number;
+  extra_cost_pct_of_selling_price: number;
+}
+
+/**
+ * Computes full Excel `Jobs` columns (Date Opened, Issued ₹, Returned ₹, Net ₹,
+ * Selling Price ₹, Hardware % of Price, Cost at Latest Rates ₹, Extra Cost ₹, Extra Cost % of Selling Price)
+ * and aggregate totals across all jobs.
+ */
+export function computeAllJobsWorkbookSummaries(
+  jobs: ReadonlyArray<HardwareJob>,
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction>,
+  items: ReadonlyArray<Pick<HardwareItemV2, 'id' | 'latest_unit_cost' | 'avg_unit_cost' | 'unit_cost'>>
+): {
+  rows: JobWorkbookSummary[];
+  totals: {
+    total_issued: number;
+    total_returned: number;
+    total_net_cost: number;
+    total_selling_price: number;
+    total_cost_at_latest: number;
+    total_extra_cost: number;
+    overall_price_increase_pct: number;
+  };
+} {
+  const latestRateByItemId = new Map<string, number>();
+  for (const item of items) {
+    const rate =
+      typeof item.latest_unit_cost === 'number' && Number.isFinite(item.latest_unit_cost) && item.latest_unit_cost > 0
+        ? item.latest_unit_cost
+        : Number(item.avg_unit_cost ?? item.unit_cost) || 0;
+    latestRateByItemId.set(item.id, rate);
+  }
+
+  let totalIssued = 0;
+  let totalReturned = 0;
+  let totalNetCost = 0;
+  let totalSellingPrice = 0;
+  let totalCostAtLatest = 0;
+  let totalExtraCost = 0;
+
+  const rows: JobWorkbookSummary[] = jobs.map((job) => {
+    const comp = computeJobLatestRateComparison(job, ledgerTxs, latestRateByItemId);
+    const issued = roundCurrency(Math.max(0, Number(job.issued_cost_total) || 0));
+    const returned = roundCurrency(Math.max(0, Number(job.returned_cost_total) || 0));
+    const selling = roundCurrency(Math.max(0, Number(job.selling_price) || 0));
+    const extraPct =
+      selling > 0 ? roundRate((comp.extra_cost_vs_recorded / selling) * 100) : 0;
+
+    totalIssued = roundCurrency(totalIssued + issued);
+    totalReturned = roundCurrency(totalReturned + returned);
+    totalNetCost = roundCurrency(totalNetCost + comp.net_hardware_cost);
+    totalSellingPrice = roundCurrency(totalSellingPrice + selling);
+    totalCostAtLatest = roundCurrency(totalCostAtLatest + comp.cost_at_latest_rates);
+    totalExtraCost = roundCurrency(totalExtraCost + comp.extra_cost_vs_recorded);
+
+    return {
+      ...comp,
+      job_number: job.job_number,
+      date_opened: job.created_at,
+      customer_name: job.customer_name,
+      product_name: job.product_name,
+      issued_cost_total: issued,
+      returned_cost_total: returned,
+      selling_price: selling,
+      extra_cost_pct_of_selling_price: extraPct,
+    };
+  });
+
+  const overallIncreasePct =
+    totalSellingPrice > 0 ? roundToDecimals((totalExtraCost / totalSellingPrice) * 100, 2) : 0;
+
+  return {
+    rows,
+    totals: {
+      total_issued: totalIssued,
+      total_returned: totalReturned,
+      total_net_cost: totalNetCost,
+      total_selling_price: totalSellingPrice,
+      total_cost_at_latest: totalCostAtLatest,
+      total_extra_cost: totalExtraCost,
+      overall_price_increase_pct: overallIncreasePct,
+    },
+  };
+}
+
+export interface WorkbookLiveSummary {
+  hardware_items_listed: number;
+  total_stock_value: number;
+  items_to_reorder: number;
+  items_out_of_stock: number;
+  jobs_created: number;
+  net_hardware_cost_all_jobs: number;
+  issue_rows_with_problem: number;
+  items_latest_price_up: number;
+  avg_price_change_vs_previous_pct: number | null;
+  overall_price_increase_needed_pct: number;
+}
+
+/**
+ * Computes all 10 KPIs shown on the Excel `Start Here > LIVE SUMMARY` sheet.
+ */
+export function computeWorkbookLiveSummary(
+  items: ReadonlyArray<HardwareItemV2>,
+  jobs: ReadonlyArray<HardwareJob>,
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction>
+): WorkbookLiveSummary {
+  const activeItems = items.filter((i) => !i.is_archived);
+  const stats = computeHardwareDashboardStats(activeItems, jobs, ledgerTxs);
+  const trendRows = computeAllExcelPriceTrendRows(activeItems, ledgerTxs);
+  const jobsSummary = computeAllJobsWorkbookSummaries(jobs, ledgerTxs, activeItems);
+
+  const itemById = new Map(items.map((i) => [i.id, i]));
+  const jobById = new Map(jobs.map((j) => [j.id, j]));
+  const reversedIds = new Set<string>();
+  for (const tx of ledgerTxs) {
+    if (tx.tx_type === 'REVERSAL' && tx.reversed_tx_id) reversedIds.add(tx.reversed_tx_id);
+  }
+
+  let issueProblems = 0;
+  for (const tx of ledgerTxs) {
+    if (tx.tx_type !== 'ISSUE' || reversedIds.has(tx.id)) continue;
+    if (!validateIssueRowCheck(tx, itemById, jobById).ok) {
+      issueProblems += 1;
+    }
+  }
+
+  const upItemsCount = trendRows.filter(
+    (r) => r.change_vs_previous_inr !== null && r.change_vs_previous_inr > RATE_EPSILON
+  ).length;
+  const pctChanges = trendRows
+    .map((r) => r.pct_change_vs_previous)
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+  const avgPctVsPrev =
+    pctChanges.length > 0
+      ? roundToDecimals(pctChanges.reduce((s, v) => s + v, 0) / pctChanges.length, 1)
+      : null;
+
+  return {
+    hardware_items_listed: stats.total_active_items,
+    total_stock_value: stats.total_inventory_value,
+    items_to_reorder: stats.reorder_count,
+    items_out_of_stock: stats.out_of_stock_count,
+    jobs_created: jobs.length,
+    net_hardware_cost_all_jobs: jobsSummary.totals.total_net_cost,
+    issue_rows_with_problem: issueProblems,
+    items_latest_price_up: upItemsCount,
+    avg_price_change_vs_previous_pct: avgPctVsPrev,
+    overall_price_increase_needed_pct: jobsSummary.totals.overall_price_increase_pct,
+  };
+}
+

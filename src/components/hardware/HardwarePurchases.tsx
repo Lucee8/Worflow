@@ -25,6 +25,7 @@ import {
 } from './HardwareUICommon';
 import {
   buildReversedTxIdMap,
+  computePurchaseLedgerRateChanges,
   formatDateShort,
   formatINR,
   formatQtyNum,
@@ -67,6 +68,7 @@ export default function HardwarePurchases({
     isSuperAdmin ||
     hasAllHardwareCapabilities(permissions, ['purchases.reverse', 'reversals.execute']);
 
+  const [viewMode, setViewMode] = useState<'invoices' | 'lines'>('invoices');
   const [search, setSearch] = useState('');
   const [supplierFilter, setSupplierFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'Posted' | 'Partially Reversed' | 'Reversed'>('ALL');
@@ -104,6 +106,11 @@ export default function HardwarePurchases({
   const invoices = useMemo(
     () => groupPurchaseLedgerInvoices(scopedPurchaseLedger, reversedMap),
     [scopedPurchaseLedger, reversedMap]
+  );
+
+  const rateChangeByTxId = useMemo(
+    () => computePurchaseLedgerRateChanges(scopedPurchaseLedger),
+    [scopedPurchaseLedger]
   );
 
   const activeItems = useMemo(
@@ -153,6 +160,29 @@ export default function HardwarePurchases({
     const start = (page - 1) * pageSize;
     return filteredInvoices.slice(start, start + pageSize);
   }, [filteredInvoices, page, pageSize]);
+
+  const filteredPurchaseLines = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return scopedPurchaseLedger
+      .filter((tx) => tx.tx_type === 'PURCHASE')
+      .filter((tx) => {
+        const supName = tx.supplier_name || 'Direct / Unlisted Supplier';
+        if (supplierFilter !== 'ALL' && supName !== supplierFilter) return false;
+        const isRev = reversedMap.has(tx.id);
+        if (statusFilter === 'Posted' && isRev) return false;
+        if (statusFilter === 'Reversed' && !isRev) return false;
+        if (q) {
+          const hay = `${tx.invoice_no || ''} ${supName} ${tx.item_code || ''} ${tx.item_name}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+  }, [scopedPurchaseLedger, supplierFilter, statusFilter, search, reversedMap]);
+
+  const paginatedPurchaseLines = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredPurchaseLines.slice(start, start + pageSize);
+  }, [filteredPurchaseLines, page, pageSize]);
 
   const draftTotals = useMemo(() => {
     let taxable = 0;
@@ -308,21 +338,178 @@ export default function HardwarePurchases({
           </select>
         </div>
 
-        {canCreatePurchase && (
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#7c2d12] hover:bg-[#5c200b] text-white text-xs font-bold transition cursor-pointer shrink-0"
-          >
-            <Plus size={14} />
-            Record Purchase
-          </button>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('invoices');
+                setPage(1);
+              }}
+              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                viewMode === 'invoices'
+                  ? 'bg-white text-[#7c2d12] shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              Grouped Invoices
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('lines');
+                setPage(1);
+              }}
+              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                viewMode === 'lines'
+                  ? 'bg-white text-[#7c2d12] shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              All Purchase Lines
+            </button>
+          </div>
+
+          {canCreatePurchase && (
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#7c2d12] hover:bg-[#5c200b] text-white text-xs font-bold transition cursor-pointer shrink-0"
+            >
+              <Plus size={14} />
+              Record Purchase
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Purchase Invoices Table */}
+      {/* Purchase Invoices / Lines Table */}
       <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
-        {filteredInvoices.length === 0 ? (
+        {viewMode === 'lines' ? (
+          filteredPurchaseLines.length === 0 ? (
+            <HardwareEmptyState
+              icon={<Receipt size={20} />}
+              title="No purchase lines recorded"
+              description="Record supplier purchases with unit rates excluding GST to track price changes and weighted average inventory cost."
+            />
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-[#faf7f4] text-stone-500 text-[11px] font-semibold">
+                      <th className="py-2.5 px-3">Date</th>
+                      <th className="py-2.5 px-3">Bill / Inv #</th>
+                      <th className="py-2.5 px-3">Supplier</th>
+                      <th className="py-2.5 px-3">Item Code</th>
+                      <th className="py-2.5 px-3">Item Name</th>
+                      <th className="py-2.5 px-3 text-right">Qty</th>
+                      <th className="py-2.5 px-3 text-right">Rate (Excl. GST)</th>
+                      <th className="py-2.5 px-3 text-right">GST %</th>
+                      <th className="py-2.5 px-3 text-right">Excl. GST</th>
+                      <th className="py-2.5 px-3 text-right">GST Amt</th>
+                      <th className="py-2.5 px-3 text-right">Total Incl. GST</th>
+                      <th className="py-2.5 px-3 text-right">Chg vs Prev (₹)</th>
+                      <th className="py-2.5 px-3 text-right">Chg vs Prev (%)</th>
+                      <th className="py-2.5 px-3">Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {paginatedPurchaseLines.map((line) => {
+                      const rev = reversedMap.get(line.id);
+                      const rc = rateChangeByTxId.get(line.id);
+                      const gstPct = Number(line.gst_percent ?? 0);
+                      const totalIncl =
+                        typeof line.total_incl_gst === 'number'
+                          ? line.total_incl_gst
+                          : (Number(line.total_cost_excl_gst) || 0) + (Number(line.gst_amount) || 0);
+                      return (
+                        <tr key={line.id} className={rev ? 'bg-stone-50/70 opacity-60' : 'hover:bg-stone-50/70'}>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-stone-700">
+                            {formatDateShort(line.transaction_date)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono font-semibold text-[#7c2d12] whitespace-nowrap">
+                            {line.invoice_no || line.id.slice(0, 12)}
+                          </td>
+                          <td className="py-2.5 px-3 text-stone-800">{line.supplier_name || '—'}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-stone-700 whitespace-nowrap">
+                            {line.item_code || line.item_id}
+                          </td>
+                          <td className="py-2.5 px-3 font-medium text-stone-900">
+                            {line.item_name}
+                            {rev && (
+                              <span className="ml-1.5 text-[10px] font-bold text-rose-700">
+                                (Reversed)
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {formatQtyNum(line.quantity)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {formatRateINR(line.unit_cost)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {gstPct}%
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {formatINR(line.total_cost_excl_gst, 2)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap text-stone-600">
+                            {formatINR(line.gst_amount ?? 0, 2)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                            {formatINR(totalIncl, 2)}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                              (rc?.diff_inr ?? 0) > 0
+                                ? 'text-rose-700'
+                                : (rc?.diff_inr ?? 0) < 0
+                                ? 'text-emerald-700'
+                                : 'text-stone-400'
+                            }`}
+                          >
+                            {rc && rc.diff_inr !== null
+                              ? `${rc.diff_inr > 0 ? '+' : ''}${formatINR(rc.diff_inr, 2)}`
+                              : '—'}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                              (rc?.diff_pct ?? 0) > 0
+                                ? 'text-rose-700'
+                                : (rc?.diff_pct ?? 0) < 0
+                                ? 'text-emerald-700'
+                                : 'text-stone-400'
+                            }`}
+                          >
+                            {rc && rc.diff_pct !== null
+                              ? `${rc.diff_pct > 0 ? '+' : ''}${rc.diff_pct.toFixed(1)}%`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-stone-500 max-w-[180px] truncate">
+                            {line.notes || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <PaginationFooter
+                totalItems={filteredPurchaseLines.length}
+                page={page}
+                pageSize={pageSize}
+                onPageChange={setPage}
+                onPageSizeChange={(size) => {
+                  setPageSize(size);
+                  setPage(1);
+                }}
+                leftNote="Chronological per-line purchase register · GST excluded from WMA"
+              />
+            </>
+          )
+        ) : filteredInvoices.length === 0 ? (
           <HardwareEmptyState
             icon={<Receipt size={20} />}
             title="No purchase receipts recorded"
@@ -650,6 +837,23 @@ export default function HardwarePurchases({
                         <span>
                           Line Total: <strong className="font-mono text-stone-900">{formatINR(val.total_incl_gst, 2)}</strong>
                         </span>
+                        {selectedItem && selectedItem.latest_unit_cost > 0 && (
+                          <span>
+                            vs Current Rate ({formatRateINR(selectedItem.latest_unit_cost)}):{' '}
+                            <strong
+                              className={`font-mono ${
+                                Number(line.unit_rate_excl_gst) > selectedItem.latest_unit_cost
+                                  ? 'text-rose-700'
+                                  : Number(line.unit_rate_excl_gst) < selectedItem.latest_unit_cost
+                                  ? 'text-emerald-700'
+                                  : 'text-stone-700'
+                              }`}
+                            >
+                              {Number(line.unit_rate_excl_gst) >= selectedItem.latest_unit_cost ? '+' : ''}
+                              {(((Number(line.unit_rate_excl_gst) - selectedItem.latest_unit_cost) / selectedItem.latest_unit_cost) * 100).toFixed(1)}%
+                            </strong>
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -721,6 +925,7 @@ export default function HardwarePurchases({
                     <th className="py-2 px-3">Item</th>
                     <th className="py-2 px-3 text-right">Qty</th>
                     <th className="py-2 px-3 text-right">Rate (Excl. GST)</th>
+                    <th className="py-2 px-3 text-right">vs Prev</th>
                     <th className="py-2 px-3 text-right">Taxable</th>
                     <th className="py-2 px-3 text-right">GST</th>
                     <th className="py-2 px-3 text-right">Action</th>
@@ -729,6 +934,7 @@ export default function HardwarePurchases({
                 <tbody className="divide-y divide-stone-100">
                   {viewInvoice.lines.map((line) => {
                     const rev = reversedMap.get(line.id);
+                    const rc = rateChangeByTxId.get(line.id);
                     return (
                       <tr key={line.id} className={rev ? 'bg-stone-50/70 opacity-65' : ''}>
                         <td className="py-2 px-3 font-mono">#{line.ledger_sequence}</td>
@@ -742,6 +948,19 @@ export default function HardwarePurchases({
                         </td>
                         <td className="py-2 px-3 text-right font-mono">{formatQtyNum(line.quantity)}</td>
                         <td className="py-2 px-3 text-right font-mono">{formatRateINR(line.unit_cost)}</td>
+                        <td
+                          className={`py-2 px-3 text-right font-mono font-semibold whitespace-nowrap ${
+                            (rc?.diff_inr ?? 0) > 0
+                              ? 'text-rose-700'
+                              : (rc?.diff_inr ?? 0) < 0
+                              ? 'text-emerald-700'
+                              : 'text-stone-400'
+                          }`}
+                        >
+                          {rc && rc.diff_inr !== null && rc.diff_pct !== null
+                            ? `${rc.diff_inr > 0 ? '+' : ''}${formatINR(rc.diff_inr, 2)} (${rc.diff_pct > 0 ? '+' : ''}${rc.diff_pct.toFixed(1)}%)`
+                            : 'Base'}
+                        </td>
                         <td className="py-2 px-3 text-right font-mono">
                           {formatINR(line.total_cost_excl_gst, 2)}
                         </td>

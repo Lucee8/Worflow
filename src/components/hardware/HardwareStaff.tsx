@@ -99,6 +99,9 @@ export default function HardwareStaff({
   const [addOpen, setAddOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [staffForm, setStaffForm] = useState(emptyStaffForm());
+  const [quickName, setQuickName] = useState('');
+  const [quickDesignation, setQuickDesignation] = useState('Carpenter / Fitter');
+  const [quickSubmitting, setQuickSubmitting] = useState(false);
 
   // Assign / Edit Hardware Permissions Modal State
   const [permTarget, setPermTarget] = useState<HardwareStaffMemberRecord | null>(null);
@@ -129,6 +132,15 @@ export default function HardwareStaff({
     ]
   );
 
+  const nextSuggestedStaffCode = useMemo(() => {
+    let maxNum = 0;
+    for (const s of staffRecords) {
+      const m = /^STF-(\d+)$/i.exec((s.staff_code || '').trim());
+      if (m) maxNum = Math.max(maxNum, Number(m[1]) || 0);
+    }
+    return `STF-${String(maxNum + 1).padStart(3, '0')}`;
+  }, [staffRecords]);
+
   const linkedUserById = useMemo(() => {
     const map = new Map<string, (typeof workspace.linkedUsers)[number]>();
     for (const u of workspace.linkedUsers) {
@@ -153,8 +165,35 @@ export default function HardwareStaff({
 
   const openAddModal = () => {
     if (!canManageStaff) return;
-    setStaffForm(emptyStaffForm());
+    setStaffForm({
+      ...emptyStaffForm(),
+      staff_code: nextSuggestedStaffCode,
+    });
     setAddOpen(true);
+  };
+
+  const handleQuickAddRecipient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor || !canManageStaff || !quickName.trim()) return;
+    setQuickSubmitting(true);
+    try {
+      const saved = await upsertHardwareStaffBoundary({
+        actor,
+        staff_code: nextSuggestedStaffCode,
+        name: quickName.trim(),
+        designation: quickDesignation.trim() || 'Carpenter / Fitter',
+        is_active: true,
+      });
+      onFeedback({
+        type: 'success',
+        message: `Added ${saved.name} (${saved.staff_code}) to Taken By / Issued By / Returned By dropdowns.`,
+      });
+      setQuickName('');
+    } catch (err) {
+      onFeedback({ type: 'error', message: parseFriendlyHardwareError(err) });
+    } finally {
+      setQuickSubmitting(false);
+    }
   };
 
   const openEditModal = (staff: HardwareStaffMemberRecord) => {
@@ -307,20 +346,54 @@ export default function HardwareStaff({
 
   return (
     <div className="space-y-5">
-      <div className="bg-white border border-stone-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="text-xs text-stone-600">
-          Showing <strong className="text-stone-900">{staffRecords.length}</strong> OrderFlow Pro &amp; workshop staff profile{staffRecords.length === 1 ? '' : 's'}. Hardware access is assigned independently per linked user (default deny).
+      <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="text-xs text-stone-600">
+            Showing <strong className="text-stone-900">{staffRecords.length}</strong> OrderFlow Pro &amp; workshop staff profile{staffRecords.length === 1 ? '' : 's'} for <span className="font-semibold text-stone-800">Taken By / Issued By / Returned By</span> dropdowns. You can also type a new name directly in Issues or Returns if someone is missing.
+          </div>
+
+          {canManageStaff && (
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#7c2d12] hover:bg-[#5c200b] text-white text-xs font-bold transition cursor-pointer shrink-0"
+            >
+              <Plus size={14} />
+              Add Workshop Staff
+            </button>
+          )}
         </div>
 
         {canManageStaff && (
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#7c2d12] hover:bg-[#5c200b] text-white text-xs font-bold transition cursor-pointer shrink-0"
+          <form
+            onSubmit={handleQuickAddRecipient}
+            className="pt-3 border-t border-stone-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 text-xs"
           >
-            <Plus size={14} />
-            Add Workshop Staff
-          </button>
+            <span className="text-[11px] font-semibold text-stone-500 shrink-0">
+              Quick Add Recipient ({nextSuggestedStaffCode}):
+            </span>
+            <input
+              type="text"
+              placeholder="Name (e.g. Ramesh, Suresh, Ganesh)"
+              value={quickName}
+              onChange={(e) => setQuickName(e.target.value)}
+              className="flex-1 min-w-[180px] px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-lg"
+            />
+            <input
+              type="text"
+              placeholder="Role (e.g. Carpenter / Storekeeper)"
+              value={quickDesignation}
+              onChange={(e) => setQuickDesignation(e.target.value)}
+              className="sm:w-48 px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-lg"
+            />
+            <button
+              type="submit"
+              disabled={quickSubmitting || !quickName.trim()}
+              className="px-3.5 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-white font-semibold cursor-pointer disabled:opacity-45 shrink-0"
+            >
+              {quickSubmitting ? 'Adding...' : 'Quick Add'}
+            </button>
+          </form>
         )}
       </div>
 

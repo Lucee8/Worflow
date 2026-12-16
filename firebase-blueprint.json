@@ -939,6 +939,23 @@
         "design_file_uploaded_at": { "type": "string", "format": "date-time" },
         "program_files_count": { "type": "number", "description": "Total attached program files count" },
         "image_url": { "type": "string" },
+        "job_images": {
+          "type": "array",
+          "description": "Uploaded job reference/completion images (JPG, JPEG, PNG, WEBP) stored separately from CNC program files",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "fileName": { "type": "string" },
+              "contentType": { "type": "string" },
+              "storagePath": { "type": "string" },
+              "imageUrl": { "type": "string" },
+              "size": { "type": "number" },
+              "uploadedAt": { "type": "string", "format": "date-time" },
+              "uploadedBy": { "type": "string" }
+            }
+          }
+        },
         "completed_at": { "type": "string" },
         "created_at": { "type": "string" },
         "created_by": { "type": "string" },

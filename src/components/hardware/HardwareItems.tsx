@@ -35,12 +35,15 @@ import {
 } from './HardwareUICommon';
 import {
   canViewHardwareFinancials,
+  composeBrandAndRack,
+  computeItemWorkbookMetrics,
   formatINR,
   formatQtyNum,
   formatRateINR,
   HARDWARE_CATEGORY_OPTIONS,
   HARDWARE_UNIT_OPTIONS,
   HardwareWorkspaceState,
+  parseBrandAndRack,
   parseFriendlyHardwareError,
 } from './hardwareUIServiceBoundary';
 
@@ -74,6 +77,7 @@ export default function HardwareItems({
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState(initialStatusFilter || 'ALL');
   const [showArchived, setShowArchived] = useState(false);
+  const [showWorkbookCols, setShowWorkbookCols] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -90,6 +94,7 @@ export default function HardwareItems({
     item_code: '',
     category: 'Hinges',
     brand: '',
+    rack_bin: '',
     unit: 'pcs',
     opening_stock: 0,
     opening_unit_cost: 0,
@@ -105,6 +110,7 @@ export default function HardwareItems({
     item_code: '',
     category: 'Hinges',
     brand: '',
+    rack_bin: '',
     unit: 'pcs',
     low_threshold: 0,
     supplier_id: '',
@@ -146,6 +152,16 @@ export default function HardwareItems({
     return Array.from(set);
   }, [workspace.items]);
 
+  const workbookLedgerSource = useMemo(
+    () => (workspace.ledger.length > 0 ? workspace.ledger : workspace.purchaseLedger),
+    [workspace.ledger, workspace.purchaseLedger]
+  );
+
+  const metricsByItemId = useMemo(
+    () => computeItemWorkbookMetrics(workspace.items, workbookLedgerSource),
+    [workspace.items, workbookLedgerSource]
+  );
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return workspace.items.filter((item) => {
@@ -178,12 +194,13 @@ export default function HardwareItems({
     try {
       const selectedSupplier = supplierOptions.find((s) => s.id === addForm.supplier_id);
       const supplierName = selectedSupplier?.name || addForm.supplier_name.trim();
+      const combinedBrand = composeBrandAndRack(addForm.brand, addForm.rack_bin);
       const res = await createHardwareItemTransaction({
         actor,
         name: addForm.name,
         item_code: addForm.item_code,
         category: addForm.category,
-        brand: addForm.brand || undefined,
+        brand: combinedBrand,
         unit: addForm.unit,
         opening_stock: Number(addForm.opening_stock) || 0,
         opening_unit_cost: Number(addForm.opening_unit_cost) || 0,
@@ -201,6 +218,7 @@ export default function HardwareItems({
         item_code: '',
         category: 'Hinges',
         brand: '',
+        rack_bin: '',
         unit: 'pcs',
         opening_stock: 0,
         opening_unit_cost: 0,
@@ -220,11 +238,13 @@ export default function HardwareItems({
     const matchingSupplier = item.default_supplier_id
       ? supplierOptions.find((s) => s.id === item.default_supplier_id)
       : undefined;
+    const { brand, rackBin } = parseBrandAndRack(item.brand);
     setEditForm({
       name: item.name,
       item_code: item.item_code || item.id,
       category: item.category,
-      brand: item.brand || '',
+      brand,
+      rack_bin: rackBin,
       unit: item.unit,
       low_threshold: item.low_threshold,
       supplier_id: matchingSupplier ? matchingSupplier.id : '',
@@ -239,13 +259,14 @@ export default function HardwareItems({
     try {
       const selectedSupplier = supplierOptions.find((s) => s.id === editForm.supplier_id);
       const supplierName = selectedSupplier?.name || editForm.supplier_name.trim();
+      const combinedBrand = composeBrandAndRack(editForm.brand, editForm.rack_bin) || '';
       const updated = await updateHardwareItemMetadataTransaction({
         actor,
         item_id: editItem.id,
         name: editForm.name,
         item_code: editForm.item_code,
         category: editForm.category,
-        brand: editForm.brand,
+        brand: combinedBrand,
         unit: editForm.unit,
         low_threshold: Number(editForm.low_threshold) || 0,
         supplier: supplierName,
@@ -375,6 +396,18 @@ export default function HardwareItems({
             />
             Show Archived
           </label>
+
+          <button
+            type="button"
+            onClick={() => setShowWorkbookCols((v) => !v)}
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+              showWorkbookCols
+                ? 'bg-[#7c2d12] text-white border-[#7c2d12]'
+                : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
+            }`}
+          >
+            {showWorkbookCols ? 'Hide Workbook Flow Columns' : 'Show Full Workbook Columns'}
+          </button>
         </div>
 
         {canManage && (
@@ -406,10 +439,26 @@ export default function HardwareItems({
                     <th className="py-2.5 px-3">Item Name</th>
                     <th className="py-2.5 px-3">Category</th>
                     <th className="py-2.5 px-3">Unit</th>
-                    <th className="py-2.5 px-3 text-right">Available Stock</th>
+                    <th className="py-2.5 px-3">Rack / Bin</th>
                     <th className="py-2.5 px-3 text-right">Min. Stock</th>
-                    {showValuation && <th className="py-2.5 px-3 text-right">Weighted Avg. Cost</th>}
+                    {showWorkbookCols && (
+                      <>
+                        <th className="py-2.5 px-3 text-right">Opening Qty</th>
+                        {showValuation && <th className="py-2.5 px-3 text-right">Opening Rate</th>}
+                        <th className="py-2.5 px-3 text-right">Purchased</th>
+                        <th className="py-2.5 px-3 text-right">Issued</th>
+                        <th className="py-2.5 px-3 text-right">Returned</th>
+                      </>
+                    )}
+                    <th className="py-2.5 px-3 text-right">Current Stock</th>
+                    {showValuation && <th className="py-2.5 px-3 text-right">Avg Cost</th>}
                     {showValuation && <th className="py-2.5 px-3 text-right">Stock Value</th>}
+                    {showWorkbookCols && showValuation && (
+                      <>
+                        <th className="py-2.5 px-3 text-right">Lowest Rate</th>
+                        <th className="py-2.5 px-3 text-right">Highest Rate</th>
+                      </>
+                    )}
                     <th className="py-2.5 px-3">Status</th>
                     {(canViewReports || canViewLedger || canManage || canAdjust || canArchive) && (
                       <th className="py-2.5 px-3 text-right">Actions</th>
@@ -419,6 +468,7 @@ export default function HardwareItems({
                 <tbody className="divide-y divide-stone-100">
                   {paginatedItems.map((item) => {
                     const status = computeHardwareStockStatus(item.available_stock, item.low_threshold);
+                    const metrics = metricsByItemId.get(item.id);
                     return (
                       <tr
                         key={item.id}
@@ -430,6 +480,7 @@ export default function HardwareItems({
                         <td className="py-2.5 px-3">
                           <div className="font-semibold text-stone-900">{item.name}</div>
                           <div className="text-[11px] text-stone-500 flex items-center gap-2 flex-wrap">
+                            {metrics?.brand_clean && <span>{metrics.brand_clean}</span>}
                             {item.supplier && <span>{item.supplier}</span>}
                             {item.is_archived && (
                               <span className="px-1.5 py-0.5 bg-stone-200 text-stone-700 rounded text-[10px] font-semibold">
@@ -448,8 +499,35 @@ export default function HardwareItems({
                         </td>
                         <td className="py-2.5 px-3 text-stone-600 whitespace-nowrap">{item.category}</td>
                         <td className="py-2.5 px-3 text-stone-600 whitespace-nowrap">{item.unit}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-stone-700 whitespace-nowrap">
+                          {metrics?.rack_bin || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-stone-600 whitespace-nowrap tabular-nums">
+                          {formatQtyNum(item.low_threshold)}
+                        </td>
+                        {showWorkbookCols && (
+                          <>
+                            <td className="py-2.5 px-3 text-right font-mono text-stone-600 whitespace-nowrap tabular-nums">
+                              {formatQtyNum(metrics?.opening_qty ?? item.opening_qty)}
+                            </td>
+                            {showValuation && (
+                              <td className="py-2.5 px-3 text-right font-mono text-stone-700 whitespace-nowrap tabular-nums">
+                                {formatRateINR(metrics?.opening_rate ?? 0)}
+                              </td>
+                            )}
+                            <td className="py-2.5 px-3 text-right font-mono text-emerald-700 whitespace-nowrap tabular-nums">
+                              {formatQtyNum(metrics?.purchased_qty ?? item.purchased_qty)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-orange-700 whitespace-nowrap tabular-nums">
+                              {formatQtyNum(metrics?.issued_qty ?? item.issued_qty)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-sky-700 whitespace-nowrap tabular-nums">
+                              {formatQtyNum(metrics?.returned_qty ?? item.returned_qty)}
+                            </td>
+                          </>
+                        )}
                         <td
-                          className={`py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap ${
+                          className={`py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums ${
                             item.available_stock <= 0
                               ? 'text-red-700'
                               : item.available_stock <= item.low_threshold
@@ -459,18 +537,29 @@ export default function HardwareItems({
                         >
                           {formatQtyNum(item.available_stock)}
                         </td>
-                        <td className="py-2.5 px-3 text-right font-mono text-stone-600 whitespace-nowrap">
-                          {formatQtyNum(item.low_threshold)}
-                        </td>
                         {showValuation && (
-                          <td className="py-2.5 px-3 text-right font-mono text-stone-900 whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-right font-mono text-stone-900 whitespace-nowrap tabular-nums">
                             {formatRateINR(item.avg_unit_cost)}
                           </td>
                         )}
                         {showValuation && (
-                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-stone-900 whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-stone-900 whitespace-nowrap tabular-nums">
                             {formatINR(item.stock_value, 2)}
                           </td>
+                        )}
+                        {showWorkbookCols && showValuation && (
+                          <>
+                            <td className="py-2.5 px-3 text-right font-mono text-stone-700 whitespace-nowrap tabular-nums">
+                              {metrics?.lowest_rate_paid !== null && metrics?.lowest_rate_paid !== undefined
+                                ? formatRateINR(metrics.lowest_rate_paid)
+                                : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-stone-700 whitespace-nowrap tabular-nums">
+                              {metrics?.highest_rate_paid !== null && metrics?.highest_rate_paid !== undefined
+                                ? formatRateINR(metrics.highest_rate_paid)
+                                : '—'}
+                            </td>
+                          </>
                         )}
                         <td className="py-2.5 px-3">
                           <StockStatusBadge status={status} />
@@ -626,6 +715,26 @@ export default function HardwareItems({
               </select>
             </div>
             <div>
+              <label className="block font-semibold text-stone-700 mb-1">Rack / Bin</label>
+              <input
+                type="text"
+                placeholder="e.g. A1, B2"
+                value={addForm.rack_bin}
+                onChange={(e) => setAddForm({ ...addForm, rack_bin: e.target.value })}
+                className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg font-mono uppercase"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-stone-700 mb-1">Brand (Optional)</label>
+              <input
+                type="text"
+                placeholder="e.g. Hettich / Ebco"
+                value={addForm.brand}
+                onChange={(e) => setAddForm({ ...addForm, brand: e.target.value })}
+                className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
+              />
+            </div>
+            <div>
               <label className="block font-semibold text-stone-700 mb-1">Opening Stock Qty *</label>
               <input
                 type="number"
@@ -778,6 +887,26 @@ export default function HardwareItems({
                 required
                 value={editForm.unit}
                 onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })}
+                className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-stone-700 mb-1">Rack / Bin</label>
+              <input
+                type="text"
+                placeholder="e.g. A1, B2"
+                value={editForm.rack_bin}
+                onChange={(e) => setEditForm({ ...editForm, rack_bin: e.target.value })}
+                className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg font-mono uppercase"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-stone-700 mb-1">Brand</label>
+              <input
+                type="text"
+                placeholder="e.g. Hettich / Ebco"
+                value={editForm.brand}
+                onChange={(e) => setEditForm({ ...editForm, brand: e.target.value })}
                 className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
               />
             </div>

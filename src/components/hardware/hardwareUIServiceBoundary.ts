@@ -45,14 +45,31 @@ import {
   hasHardwareCapability,
 } from '../hardwarePermissions';
 import {
+  composeBrandAndRack,
+  computeAllExcelPriceTrendRows,
+  computeAllJobsWorkbookSummaries,
   computeHardwareDashboardSummary,
   computeHardwarePriceTrendAnalytics,
+  computeItemWorkbookMetrics,
+  computePurchaseLedgerRateChanges,
+  computeWorkbookLiveSummary,
+  ExcelPriceTrendRow,
+  formatHardwareActivityNotes,
+  getIndianFinancialYearLabel,
   getISTDateString,
   HardwareDashboardSummary,
+  ItemWorkbookMetrics,
+  JobWorkbookSummary,
+  parseBrandAndRack,
+  parseHardwareActivityMeta,
   PriceTrendRow,
+  PurchaseLineRateChange,
   roundCurrency,
   roundQty,
   roundRate,
+  suggestNextIssueSlipNo,
+  validateIssueRowCheck,
+  WorkbookLiveSummary,
 } from '../hardwareAccounting';
 import type { HardwareItem } from '../mrpHelpers';
 import {
@@ -642,6 +659,131 @@ export function computePriceTrendSeriesBoundary(
     sixMonthAverageRate: analytics.sixMonthAverageRate,
     sixMonthVariancePct: analytics.sixMonthVariancePct,
   };
+}
+
+export {
+  composeBrandAndRack,
+  computeAllExcelPriceTrendRows,
+  computeAllJobsWorkbookSummaries,
+  computeItemWorkbookMetrics,
+  computePurchaseLedgerRateChanges,
+  computeWorkbookLiveSummary,
+  formatHardwareActivityNotes,
+  getIndianFinancialYearLabel,
+  parseBrandAndRack,
+  parseHardwareActivityMeta,
+  suggestNextIssueSlipNo,
+  validateIssueRowCheck,
+};
+export type {
+  ExcelPriceTrendRow,
+  ItemWorkbookMetrics,
+  JobWorkbookSummary,
+  PurchaseLineRateChange,
+  WorkbookLiveSummary,
+};
+
+export interface DashboardPriceTrendSeriesItem {
+  item_id: string;
+  item_code: string;
+  item_name: string;
+  unit: string;
+  color: string;
+  latest_unit_cost: number;
+  pct_change_vs_previous: number | null;
+  purchase_count: number;
+  points: Array<{ date: string; rate: number }>;
+}
+
+const TREND_LINE_COLORS = ['#115e59', '#7c2d12', '#b45309', '#4338ca', '#be123c'];
+
+export function computeDashboardPriceTrendHighlightsBoundary(
+  items: ReadonlyArray<HardwareItemV2>,
+  ledgerTxs: ReadonlyArray<HardwareLedgerTransaction>,
+  projection?: HardwareWorkspaceState['priceTrendsProjection']
+): {
+  series: DashboardPriceTrendSeriesItem[];
+  avgChangePct: number | null;
+} {
+  const itemById = new Map(items.map((i) => [i.id, i]));
+  const candidateRows: Array<{
+    item_id: string;
+    item_code: string;
+    item_name: string;
+    unit: string;
+    latest_unit_cost: number;
+    pct_change_vs_previous: number | null;
+    purchase_count: number;
+    points: Array<{ date: string; rate: number }>;
+  }> = [];
+
+  if (projection && projection.summaries.length > 0) {
+    for (const s of projection.summaries) {
+      if (s.purchase_count <= 0) continue;
+      const item = itemById.get(s.item_id);
+      const pts = (projection.pointsByItemId[s.item_id] || []).map((p) => ({
+        date: p.transaction_date,
+        rate: p.unit_rate_excl_gst,
+      }));
+      candidateRows.push({
+        item_id: s.item_id,
+        item_code: item?.item_code || s.item_id,
+        item_name: s.item_name,
+        unit: s.unit || item?.unit || 'pcs',
+        latest_unit_cost: s.latest_unit_cost,
+        pct_change_vs_previous: s.pct_change_vs_previous,
+        purchase_count: s.purchase_count,
+        points: pts.length > 0 ? pts : [{ date: item?.latest_purchase_date || todayISTDateString(), rate: s.latest_unit_cost }],
+      });
+    }
+  } else {
+    const excelRows = computeAllExcelPriceTrendRows(items, ledgerTxs);
+    for (const r of excelRows) {
+      if (r.purchase_count <= 0) continue;
+      const item = itemById.get(r.item_id);
+      const analytics = item ? computeHardwarePriceTrendAnalytics(item, ledgerTxs) : null;
+      const pts = (analytics?.points || []).map((p) => ({
+        date: p.date,
+        rate: p.unit_rate_excl_gst,
+      }));
+      if (pts.length === 0 && r.latest_unit_cost > 0) {
+        if (r.first_known_rate && r.first_known_rate !== r.latest_unit_cost) {
+          pts.push({ date: r.latest_purchase_date || todayISTDateString(), rate: r.first_known_rate });
+        }
+        pts.push({ date: r.latest_purchase_date || todayISTDateString(), rate: r.latest_unit_cost });
+      }
+      candidateRows.push({
+        item_id: r.item_id,
+        item_code: r.item_code || r.item_id,
+        item_name: r.item_name,
+        unit: r.unit,
+        latest_unit_cost: r.latest_unit_cost,
+        pct_change_vs_previous: r.pct_change_vs_previous,
+        purchase_count: r.purchase_count,
+        points: pts,
+      });
+    }
+  }
+
+  candidateRows.sort((a, b) => {
+    const absA = Math.abs(a.pct_change_vs_previous ?? -1);
+    const absB = Math.abs(b.pct_change_vs_previous ?? -1);
+    if (absB !== absA) return absB - absA;
+    return b.purchase_count - a.purchase_count;
+  });
+
+  const series: DashboardPriceTrendSeriesItem[] = candidateRows.slice(0, 5).map((row, idx) => ({
+    ...row,
+    color: TREND_LINE_COLORS[idx % TREND_LINE_COLORS.length],
+  }));
+
+  const pcts = candidateRows
+    .map((r) => r.pct_change_vs_previous)
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+  const avgChangePct =
+    pcts.length > 0 ? roundRate(pcts.reduce((s, v) => s + v, 0) / pcts.length) : null;
+
+  return { series, avgChangePct };
 }
 
 export async function exportHardwarePriceTrendsReportBoundary(params: {

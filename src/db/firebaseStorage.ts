@@ -81,7 +81,7 @@ export function diagnoseStorageError(error: any): string {
     return 'Authentication required: An active Firebase session is required to upload files to Cloud Storage. Please sign in with your authorized workshop account (Email & Password or Google).';
   }
   if (code === 'storage/unauthorized') {
-    return 'Permission denied (storage/unauthorized): Firebase Storage security rules in Firebase Console rejected this upload. Ensure your Firebase Storage Rules allow authenticated uploads to cnc-programs/.';
+    return 'Permission denied (storage/unauthorized): Firebase Storage security rules in Firebase Console rejected this upload. Ensure your Firebase Storage Rules allow authenticated uploads to cnc-programs/ and cnc-job-images/.';
   }
   if (code === 'storage/canceled') {
     return 'Upload was canceled.';
@@ -410,4 +410,180 @@ export function uploadJobProgramFile(
       reject(new Error(diagnoseStorageError(err)));
     }
   });
+}
+
+const SUPPORTED_JOB_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'] as const;
+const SUPPORTED_JOB_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+const MAX_JOB_IMAGE_SIZE_BYTES = 15 * 1024 * 1024; // 15MB per image
+
+export function validateCNCJobImageFile(file: File): { isValid: boolean; contentType?: string; error?: string } {
+  if (!file) {
+    return { isValid: false, error: 'No image file selected.' };
+  }
+
+  const nameLower = (file.name || '').trim().toLowerCase();
+  const matchedExt = SUPPORTED_JOB_IMAGE_EXTENSIONS.find((ext) => nameLower.endsWith(ext));
+  const mimeLower = (file.type || '').trim().toLowerCase();
+
+  if (!matchedExt) {
+    return {
+      isValid: false,
+      error: `Unsupported image format "${file.name}". Please upload JPG, JPEG, PNG, or WEBP images.`,
+    };
+  }
+
+  if (mimeLower && !SUPPORTED_JOB_IMAGE_MIME_TYPES.has(mimeLower)) {
+    return {
+      isValid: false,
+      error: `Unsupported image MIME type (${file.type}) for "${file.name}". Please upload JPG, JPEG, PNG, or WEBP images.`,
+    };
+  }
+
+  if (file.size > MAX_JOB_IMAGE_SIZE_BYTES) {
+    return {
+      isValid: false,
+      error: `Image "${file.name}" exceeds the 15MB size limit.`,
+    };
+  }
+
+  const resolvedContentType =
+    mimeLower === 'image/png' || matchedExt === '.png'
+      ? 'image/png'
+      : mimeLower === 'image/webp' || matchedExt === '.webp'
+      ? 'image/webp'
+      : 'image/jpeg';
+
+  return { isValid: true, contentType: resolvedContentType };
+}
+
+export interface CNCJobImageUploadResult {
+  id: string;
+  fileName: string;
+  contentType: string;
+  storagePath: string;
+  imageUrl: string;
+  size: number;
+  uploadedAt: string;
+}
+
+/**
+ * Uploads an individual CNC job image (JPG, JPEG, PNG, WEBP) to Firebase Storage
+ * under dedicated path: cnc-job-images/{jobId}/{imageId}_{fileName}
+ * Kept completely separate from cnc-programs/.
+ */
+export function uploadCNCJobImage(
+  file: File,
+  jobId: string,
+  imageId: string,
+  options?: {
+    onProgress?: (progress: UploadProgressInfo) => void;
+    onTaskCreated?: (task: UploadTask) => void;
+  }
+): Promise<CNCJobImageUploadResult> {
+  const validation = validateCNCJobImageFile(file);
+  if (!validation.isValid) {
+    return Promise.reject(new Error(validation.error || 'Invalid image format.'));
+  }
+
+  if (!auth.currentUser) {
+    const authErr: any = new Error(
+      'Authentication required: An active Firebase Authentication session is required to upload job images to Firebase Storage.'
+    );
+    authErr.code = 'auth/not-authenticated';
+    authErr.name = 'FirebaseAuthRequiredError';
+    return Promise.reject(authErr);
+  }
+
+  const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeJobId = (jobId || 'new_job').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeImageId = (imageId || `img_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const storagePath = `cnc-job-images/${safeJobId}/${safeImageId}_${cleanName}`;
+  const storageRef = ref(storage, storagePath);
+  const contentType = validation.contentType || 'image/jpeg';
+
+  return new Promise((resolve, reject) => {
+    try {
+      const uploadTask = uploadBytesResumable(storageRef, file, {
+        contentType,
+        customMetadata: {
+          originalName: file.name,
+          jobId: safeJobId,
+          imageId: safeImageId,
+          fileSize: String(file.size),
+          uploadedAt: new Date().toISOString(),
+        },
+      });
+
+      if (options?.onTaskCreated) {
+        options.onTaskCreated(uploadTask);
+      }
+
+      uploadTask.on(
+        'state_changed',
+        (snapshot) => {
+          if (snapshot.totalBytes > 0 && options?.onProgress) {
+            const percent = Math.min(
+              100,
+              Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100)
+            );
+            options.onProgress({
+              percent,
+              bytesTransferred: snapshot.bytesTransferred,
+              totalBytes: snapshot.totalBytes,
+            });
+          }
+        },
+        (error) => {
+          const userMessage = diagnoseStorageError(error);
+          console.error('[Firebase Storage] CNC Job image upload failed:', error.code, error.message);
+          const customErr = new Error(userMessage);
+          (customErr as any).code = error.code;
+          reject(customErr);
+        },
+        async () => {
+          try {
+            const imageUrl = await getDownloadURL(uploadTask.snapshot.ref);
+            const uploadedAt = new Date().toISOString();
+            if (options?.onProgress) {
+              options.onProgress({
+                percent: 100,
+                bytesTransferred: file.size,
+                totalBytes: file.size,
+              });
+            }
+            resolve({
+              id: safeImageId,
+              fileName: file.name,
+              contentType,
+              storagePath,
+              imageUrl,
+              size: file.size,
+              uploadedAt,
+            });
+          } catch (urlErr: any) {
+            console.error('[Firebase Storage] Failed to get job image download URL:', urlErr);
+            reject(new Error(diagnoseStorageError(urlErr)));
+          }
+        }
+      );
+    } catch (err: any) {
+      console.error('[Firebase Storage] Job image upload start error:', err);
+      reject(new Error(diagnoseStorageError(err)));
+    }
+  });
+}
+
+/**
+ * Deletes an uploaded CNC job image from Firebase Storage only if its path belongs to cnc-job-images/.
+ */
+export async function deleteCNCJobImageFromStorage(storagePath?: string): Promise<boolean> {
+  if (!storagePath || !storagePath.startsWith('cnc-job-images/')) {
+    return false;
+  }
+  return deleteCNCProgramFileFromStorage(storagePath);
 }

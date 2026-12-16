@@ -804,10 +804,22 @@ export interface CNCJob {
   design_file_uploaded_at?: string; // Upload ISO timestamp
   program_files_count?: number; // Total program files attached to this CNC job
   image_url?: string;
+  job_images?: CNCJobImage[]; // Separate reference/job photos (JPG, JPEG, PNG, WEBP)
   completed_at?: string;
   updated_at?: string;
   created_at: string;
   created_by: string;
+}
+
+export interface CNCJobImage {
+  id: string; // unique image ID
+  fileName: string; // original image file name
+  contentType: string; // image/jpeg | image/png | image/webp
+  storagePath: string; // Firebase Storage path: "cnc-job-images/{jobId}/{id}_{fileName}"
+  imageUrl: string; // Firebase Storage download URL
+  size: number; // file size in bytes
+  uploadedAt: string; // ISO 8601 timestamp
+  uploadedBy?: string; // uploader display name
 }
 
 export interface CNCProgramFile {

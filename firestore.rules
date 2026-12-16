@@ -175,7 +175,7 @@ service cloud.firestore {
           'operator_id', 'operator_name', 'amount', 'status', 'notes',
           'design_file', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
           'design_file_url', 'design_file_name', 'design_file_size', 'design_file_uploaded_at',
-          'program_files_count', 'image_url', 'completed_at', 'created_at', 'created_by', 'updated_at'
+          'program_files_count', 'image_url', 'job_images', 'completed_at', 'created_at', 'created_by', 'updated_at'
         ])
         && isValidId(data.id)
         && isValidDateStr(data.job_date)
@@ -211,6 +211,7 @@ service cloud.firestore {
         && (!data.keys().hasAny(['machine_running_time']) || (data.machine_running_time is string && data.machine_running_time.size() <= 16))
         && (!data.keys().hasAny(['is_overnight']) || data.is_overnight is bool)
         && (!data.keys().hasAny(['time_sessions']) || (data.time_sessions is list && data.time_sessions.size() <= 50))
+        && (!data.keys().hasAny(['job_images']) || (data.job_images is list && data.job_images.size() <= 20 && (data.job_images.size() == 0 || data.job_images[0] is map)))
         && (!data.keys().hasAny(['amount']) || (data.amount is number && data.amount >= 0 && data.amount <= 10000000))
         && (!data.keys().hasAny(['run_time_minutes']) || (data.run_time_minutes is number && data.run_time_minutes >= 0 && data.run_time_minutes <= 100000))
         && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 2000));
@@ -1565,7 +1566,7 @@ service cloud.firestore {
               'run_time_minutes', 'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
               'status', 'notes', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
               'program_files_count', 'design_file', 'design_file_url', 'design_file_name',
-              'design_file_size', 'design_file_uploaded_at', 'completed_at', 'completion_date', 'updated_at'
+              'design_file_size', 'design_file_uploaded_at', 'image_url', 'job_images', 'completed_at', 'completion_date', 'updated_at'
             ])
           )
         );

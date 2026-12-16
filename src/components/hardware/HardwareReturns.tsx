@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import type { ActivityActorUser } from '../../db/activityService';
 import { roundCurrency, roundQty } from '../hardwareAccounting';
@@ -15,12 +15,15 @@ import {
 } from './HardwareUICommon';
 import {
   deriveHardwareStaffDirectory,
+  formatDateShort,
+  formatHardwareActivityNotes,
   formatINR,
   formatQtyNum,
   formatRateINR,
   HARDWARE_RETURN_REASONS,
   HardwareWorkspaceState,
   parseFriendlyHardwareError,
+  parseHardwareActivityMeta,
   recordReturnWithReasonBoundary,
   todayISTDateString,
 } from './hardwareUIServiceBoundary';
@@ -48,8 +51,17 @@ export default function HardwareReturns({
   const [customReason, setCustomReason] = useState('');
   const [notes, setNotes] = useState('');
   const [staffId, setStaffId] = useState('');
+  const [customReturnedBy, setCustomReturnedBy] = useState('');
+  const [receivedBy, setReceivedBy] = useState(actor?.name || '');
+  const [receivedByDirty, setReceivedByDirty] = useState(false);
   const [txDate, setTxDate] = useState(todayISTDateString());
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!receivedByDirty && actor?.name) {
+      setReceivedBy(actor.name);
+    }
+  }, [actor?.name, receivedByDirty]);
 
   const completedJobIds = useMemo(() => {
     const set = new Set<string>();
@@ -60,9 +72,9 @@ export default function HardwareReturns({
     return set;
   }, [workspace.jobs, workspace.jobPickers]);
 
-  const itemUnitById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const i of workspace.items) map.set(i.id, i.unit || 'pcs');
+  const itemById = useMemo(() => {
+    const map = new Map<string, (typeof workspace.items)[number]>();
+    for (const i of workspace.items) map.set(i.id, i);
     return map;
   }, [workspace.items]);
 
@@ -82,7 +94,21 @@ export default function HardwareReturns({
     [returnableAllocations, selectedAllocId]
   );
 
-  const selectedUnit = selectedAlloc ? itemUnitById.get(selectedAlloc.item_id) || 'pcs' : 'pcs';
+  const selectedItem = selectedAlloc ? itemById.get(selectedAlloc.item_id) || null : null;
+  const selectedUnit = selectedItem?.unit || 'pcs';
+
+  const selectedLatestRate = useMemo(() => {
+    if (!selectedAlloc) return 0;
+    if (
+      selectedItem &&
+      typeof selectedItem.latest_unit_cost === 'number' &&
+      Number.isFinite(selectedItem.latest_unit_cost) &&
+      selectedItem.latest_unit_cost > 0
+    ) {
+      return selectedItem.latest_unit_cost;
+    }
+    return selectedItem?.avg_unit_cost ?? Number(selectedAlloc.locked_unit_cost || 0);
+  }, [selectedAlloc, selectedItem]);
 
   const staffList = useMemo(() => {
     const ledgerSource =
@@ -105,13 +131,18 @@ export default function HardwareReturns({
 
   const returnHistory = useMemo(() => {
     const source = workspace.returnLedger.length > 0 ? workspace.returnLedger : workspace.ledger;
-    return source.filter((tx) => tx.tx_type === 'RETURN').slice(0, 20);
+    return source.filter((tx) => tx.tx_type === 'RETURN').slice(0, 25);
   }, [workspace.returnLedger, workspace.ledger]);
 
   const creditPreview = useMemo(() => {
     if (!selectedAlloc || !Number.isFinite(Number(returnQty)) || Number(returnQty) <= 0) return 0;
     return roundCurrency(Number(returnQty) * (Number(selectedAlloc.locked_unit_cost) || 0));
   }, [selectedAlloc, returnQty]);
+
+  const latestValuePreview = useMemo(() => {
+    if (!selectedAlloc || !Number.isFinite(Number(returnQty)) || Number(returnQty) <= 0) return 0;
+    return roundCurrency(Number(returnQty) * selectedLatestRate);
+  }, [selectedAlloc, returnQty, selectedLatestRate]);
 
   const overReturnError =
     selectedAlloc && Number(returnQty) > selectedAlloc.remaining_returnable_quantity
@@ -127,16 +158,37 @@ export default function HardwareReturns({
       reasonChoice === '__custom__' ? customReason.trim() : reasonChoice.trim();
     setSubmitting(true);
     try {
-      const staff = staffList.find((s) => s.id === staffId);
+      let resolvedStaffId: string | undefined;
+      let resolvedStaffName: string | undefined;
+      if (staffId === '__custom__') {
+        const cleanCustom = customReturnedBy.trim();
+        if (cleanCustom) {
+          const matched = staffList.find(
+            (s) => s.name.trim().toLowerCase() === cleanCustom.toLowerCase()
+          );
+          resolvedStaffId = matched?.id;
+          resolvedStaffName = matched?.name || cleanCustom;
+        }
+      } else if (staffId) {
+        const staff = staffList.find((s) => s.id === staffId);
+        resolvedStaffId = staff?.id;
+        resolvedStaffName = staff?.name;
+      }
+
+      const encodedNotes = formatHardwareActivityNotes({
+        receivedBy: receivedBy.trim() || undefined,
+        userNotes: notes.trim() || undefined,
+      });
+
       const res = await recordReturnWithReasonBoundary({
         actor,
         original_issue_tx_id: selectedAlloc.issue_tx_id,
         quantity: Number(returnQty),
         reason: effectiveReason,
-        notes: notes.trim() || undefined,
+        notes: encodedNotes,
         transaction_date: txDate,
-        staff_id: staff?.id,
-        staff_name: staff?.name,
+        staff_id: resolvedStaffId,
+        staff_name: resolvedStaffName,
       });
       onFeedback({
         type: 'success',
@@ -146,6 +198,7 @@ export default function HardwareReturns({
       setReturnQty(1);
       setCustomReason('');
       setNotes('');
+      setCustomReturnedBy('');
     } catch (err) {
       onFeedback({ type: 'error', message: parseFriendlyHardwareError(err) });
     } finally {
@@ -154,16 +207,16 @@ export default function HardwareReturns({
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-5 gap-5 items-start">
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
       {/* Left Form Panel */}
       <form
         onSubmit={handleSubmitReturn}
-        className="xl:col-span-2 bg-white border border-stone-200 rounded-xl p-5 space-y-4 text-xs"
+        className="xl:col-span-4 bg-white border border-stone-200 rounded-xl p-5 space-y-4 text-xs"
       >
         <div>
           <h4 className="text-sm font-bold text-stone-900">Record Hardware Return</h4>
           <p className="text-[11px] text-stone-500 mt-0.5">
-            Returns credit the job at the original locked issue cost and cannot exceed unreturned balance.
+            Log against the original issue &amp; job so stock and job cost stay accurate.
           </p>
         </div>
 
@@ -183,7 +236,7 @@ export default function HardwareReturns({
           >
             <option value="">-- Select returnable issue allocation --</option>
             {returnableAllocations.map((alloc) => {
-              const unit = itemUnitById.get(alloc.item_id) || 'pcs';
+              const unit = itemById.get(alloc.item_id)?.unit || 'pcs';
               return (
                 <option key={alloc.id} value={alloc.id}>
                   {alloc.issue_tx_id.slice(0, 12)} · {alloc.job_number || 'Direct'} · {alloc.item_name} ({formatQtyNum(alloc.remaining_returnable_quantity)} {unit} left)
@@ -280,6 +333,57 @@ export default function HardwareReturns({
           </div>
         )}
 
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block font-semibold text-stone-700 mb-1">Returned By</label>
+            <select
+              disabled={!canReturn}
+              value={staffId}
+              onChange={(e) => setStaffId(e.target.value)}
+              className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
+            >
+              <option value="">-- Select staff --</option>
+              {staffList.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} ({s.designation})
+                </option>
+              ))}
+              <option value="__custom__">+ Type new name...</option>
+            </select>
+          </div>
+          <div>
+            <label className="block font-semibold text-stone-700 mb-1">Received By</label>
+            <input
+              type="text"
+              disabled={!canReturn}
+              placeholder="e.g. Suresh"
+              value={receivedBy}
+              onChange={(e) => {
+                setReceivedByDirty(true);
+                setReceivedBy(e.target.value);
+              }}
+              className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
+            />
+          </div>
+        </div>
+
+        {staffId === '__custom__' && (
+          <div>
+            <label className="block font-semibold text-stone-700 mb-1">
+              Returned By Name (Custom) *
+            </label>
+            <input
+              type="text"
+              required
+              disabled={!canReturn}
+              placeholder="Type staff name returning hardware..."
+              value={customReturnedBy}
+              onChange={(e) => setCustomReturnedBy(e.target.value)}
+              className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
+            />
+          </div>
+        )}
+
         <div>
           <label className="block font-semibold text-stone-700 mb-1">Notes (Optional)</label>
           <input
@@ -292,31 +396,22 @@ export default function HardwareReturns({
           />
         </div>
 
-        <div>
-          <label className="block font-semibold text-stone-700 mb-1">Returned By Staff</label>
-          <select
-            disabled={!canReturn}
-            value={staffId}
-            onChange={(e) => setStaffId(e.target.value)}
-            className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg"
-          >
-            <option value="">-- Optional returning staff --</option>
-            {staffList.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name} ({s.designation})
-              </option>
-            ))}
-          </select>
-        </div>
-
         {selectedAlloc && (
-          <div className="p-3 rounded-lg bg-[#faf7f4] border border-stone-200 flex items-center justify-between">
-            <div>
-              <div className="font-semibold text-stone-800">Return Credit Value</div>
-              <div className="text-[11px] text-stone-500">Quantity × Original Locked Cost</div>
+          <div className="p-3 rounded-lg bg-[#faf7f4] border border-stone-200 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="font-semibold text-stone-800">Return Credit Value</div>
+                <div className="text-[11px] text-stone-500">Quantity × Original Locked Cost</div>
+              </div>
+              <div className="text-base font-mono font-bold text-emerald-700">
+                {formatINR(creditPreview, 2)}
+              </div>
             </div>
-            <div className="text-base font-mono font-bold text-emerald-700">
-              {formatINR(creditPreview, 2)}
+            <div className="flex items-center justify-between text-[11px] text-stone-600 pt-1 border-t border-stone-200/70">
+              <span>Value at Latest Rate ({formatRateINR(selectedLatestRate)}/unit)</span>
+              <span className="font-mono font-semibold text-stone-800">
+                {formatINR(latestValuePreview, 2)}
+              </span>
             </div>
           </div>
         )}
@@ -338,7 +433,7 @@ export default function HardwareReturns({
       </form>
 
       {/* Right Return History Table */}
-      <div className="xl:col-span-3 bg-white border border-stone-200 rounded-xl overflow-hidden">
+      <div className="xl:col-span-8 bg-white border border-stone-200 rounded-xl overflow-hidden">
         <div className="px-4 py-3 border-b border-stone-200 bg-[#faf7f4] flex items-center justify-between">
           <h4 className="text-xs font-bold text-stone-900">Return History</h4>
           <span className="text-[11px] text-stone-500">Credited at original locked issue cost</span>
@@ -355,37 +450,74 @@ export default function HardwareReturns({
             <table className="w-full text-left text-xs border-collapse">
               <thead>
                 <tr className="border-b border-stone-200 bg-[#faf7f4]/50 text-stone-500 text-[11px] font-semibold">
-                  <th className="py-2.5 px-3.5">Return ID</th>
-                  <th className="py-2.5 px-3">Orig. Issue</th>
+                  <th className="py-2.5 px-3">Date</th>
                   <th className="py-2.5 px-3">Hardware Item</th>
-                  <th className="py-2.5 px-3 text-right">Returned</th>
+                  <th className="py-2.5 px-3 text-right">Qty Returned</th>
+                  <th className="py-2.5 px-3">Job / Orig. Issue</th>
+                  <th className="py-2.5 px-3">Returned / Received By</th>
                   <th className="py-2.5 px-3 text-right">Credit Value</th>
+                  <th className="py-2.5 px-3 text-right">At Latest Rate</th>
                   <th className="py-2.5 px-3">Reason / Notes</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
                 {returnHistory.map((tx) => {
-                  const unit = itemUnitById.get(tx.item_id) || 'pcs';
+                  const item = itemById.get(tx.item_id);
+                  const unit = item?.unit || 'pcs';
+                  const meta = parseHardwareActivityMeta(tx.notes);
+                  const itemLatestRate = item
+                    ? typeof item.latest_unit_cost === 'number' && item.latest_unit_cost > 0
+                      ? item.latest_unit_cost
+                      : item.avg_unit_cost ?? tx.unit_cost
+                    : tx.unit_cost;
+                  const latestValue = roundCurrency((Number(tx.quantity) || 0) * itemLatestRate);
+
                   return (
                     <tr key={tx.id} className="hover:bg-stone-50/70">
-                      <td className="py-2.5 px-3.5 font-mono text-[11px] font-bold text-[#7c2d12] whitespace-nowrap">
-                        {tx.id.slice(0, 14)}
+                      <td className="py-2.5 px-3 text-stone-600 whitespace-nowrap tabular-nums">
+                        {formatDateShort(tx.transaction_date)}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-stone-600 whitespace-nowrap">
-                        {(tx.original_issue_tx_id || '—').slice(0, 12)}
-                        {tx.job_number ? ` (${tx.job_number})` : ''}
+                      <td className="py-2.5 px-3">
+                        <div className="font-medium text-stone-900">{tx.item_name}</div>
+                        <div className="text-[10px] font-mono text-stone-400">
+                          {item?.item_code || tx.item_code || tx.item_id}
+                        </div>
                       </td>
-                      <td className="py-2.5 px-3 font-medium text-stone-900">{tx.item_name}</td>
-                      <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700 whitespace-nowrap tabular-nums">
                         +{formatQtyNum(tx.quantity)} {unit}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-stone-900 whitespace-nowrap">
-                        {formatINR(tx.total_cost_excl_gst, 2)}
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-stone-700 whitespace-nowrap">
+                        <div>{tx.job_number || 'Direct'}</div>
+                        <div className="text-[10px] text-stone-400">
+                          {(tx.original_issue_tx_id || tx.id).slice(0, 12)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <div className="font-medium text-stone-800">{tx.staff_name || '—'}</div>
+                        {meta.receivedBy && (
+                          <div className="text-[10px] text-stone-500">Recv: {meta.receivedBy}</div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
+                        <div className="font-semibold text-stone-900">
+                          {formatINR(tx.total_cost_excl_gst, 2)}
+                        </div>
+                        <div className="text-[10px] text-stone-500">
+                          @ {formatRateINR(tx.unit_cost)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
+                        <div className="font-semibold text-stone-800">
+                          {formatINR(latestValue, 2)}
+                        </div>
+                        <div className="text-[10px] text-stone-500">
+                          @ {formatRateINR(itemLatestRate)}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-stone-600">
                         <div>{tx.reason || '—'}</div>
-                        {tx.notes && tx.notes !== tx.reason && (
-                          <div className="text-[11px] text-stone-400">{tx.notes}</div>
+                        {meta.cleanNotes && meta.cleanNotes !== tx.reason && (
+                          <div className="text-[11px] text-stone-400">{meta.cleanNotes}</div>
                         )}
                       </td>
                     </tr>

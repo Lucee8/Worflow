@@ -11,6 +11,7 @@ import {
   Briefcase,
   Boxes,
   Compass,
+  HelpCircle,
   LayoutDashboard,
   Lock,
   Menu,
@@ -43,13 +44,17 @@ import {
   FeedbackBanner,
   HardwareEmptyState,
   HardwareLoadingSpinner,
+  HardwareModal,
 } from './HardwareUICommon';
 import {
   createEmptyHardwareWorkspaceState,
+  formatDateShort,
+  getIndianFinancialYearLabel,
   HardwareScreenId,
   HardwareWorkspaceState,
   parseFriendlyHardwareError,
   subscribeHardwareWorkspace,
+  todayISTDateString,
 } from './hardwareUIServiceBoundary';
 import HardwareDashboard from './HardwareDashboard';
 import HardwareItems from './HardwareItems';
@@ -157,6 +162,7 @@ export default function HardwareManagementModule({
     message: string;
   } | null>(null);
   const [migratingLegacy, setMigratingLegacy] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
@@ -367,7 +373,7 @@ export default function HardwareManagementModule({
     ],
     [
       { id: 'suppliers', label: 'Suppliers', icon: Truck },
-      { id: 'staff', label: 'Staff & Permissions', icon: Users },
+      { id: 'staff', label: 'Staff', icon: Users },
     ],
   ];
 
@@ -536,11 +542,25 @@ export default function HardwareManagementModule({
                   Isolated from Wood Mgmt
                 </span>
               </div>
-              <p className="text-xs text-stone-500 mt-0.5">{meta.subtitle}</p>
+              <p className="text-xs text-stone-500 mt-0.5">
+                {meta.subtitle}
+                {activeScreen === 'dashboard' ? ` · ${formatDateShort(todayISTDateString())}` : ''}
+              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <span className="px-2.5 py-1 rounded-md border border-stone-200 bg-white text-stone-700 text-[11px] font-bold font-mono whitespace-nowrap">
+              {getIndianFinancialYearLabel(todayISTDateString())}
+            </span>
+            <button
+              type="button"
+              onClick={() => setGuideOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-stone-200 bg-white hover:bg-stone-100 text-stone-700 text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+            >
+              <HelpCircle size={13} />
+              How to Use
+            </button>
             {canMigrateLegacy && unmigratedItems.length > 0 && (
               <button
                 type="button"
@@ -699,6 +719,75 @@ export default function HardwareManagementModule({
           )}
         </main>
       </div>
+
+      {/* 6-Step Hardware Workflow Guide Modal (from Workbook Start Here) */}
+      <HardwareModal
+        open={guideOpen}
+        title="Bhisez Furniture — Hardware Stock & Cost Workflow (6 Steps)"
+        subtitle="Who took what, for which product, how much is left, and what it cost"
+        onClose={() => setGuideOpen(false)}
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-3 text-xs">
+          {[
+            {
+              step: '1. Hardware Items',
+              screen: 'items' as HardwareScreenId,
+              text: 'List every hardware item once: unique SKU code, name, category, unit, Rack / Bin, minimum reorder level, and opening stock (Opening Qty and Opening Rate excl. GST).',
+            },
+            {
+              step: '2. Purchases',
+              screen: 'purchases' as HardwareScreenId,
+              text: 'Every time hardware is bought, record one line per item from the bill using rate EXCLUDING GST. This builds price history and updates Weighted Average Cost automatically.',
+            },
+            {
+              step: '3. Hardware Jobs',
+              screen: 'jobs' as HardwareScreenId,
+              text: 'Create a Job No (e.g. HWJ-0001) for every OrderFlow product line BEFORE issuing hardware. Tracks Net Hardware Cost vs Selling Price and latest-rate impact.',
+            },
+            {
+              step: '4. Issues',
+              screen: 'issues' as HardwareScreenId,
+              text: 'Every time hardware leaves the stockroom, write an Issue Slip No (e.g. S-001) and log: item, qty, Job No, Taken By, and Issued By. No slip, no hardware.',
+            },
+            {
+              step: '5. Returns',
+              screen: 'returns' as HardwareScreenId,
+              text: 'If unused hardware comes back, log it against the original issue allocation and Job No at its locked issue cost. Review Items weekly and reconcile shelves monthly.',
+            },
+            {
+              step: '6. Price Trends',
+              screen: 'price-trends' as HardwareScreenId,
+              text: 'Fully automatic from Purchases and Opening Rates. Shows first known, previous, and latest rates, % change, and how much extra cost latest rates add to jobs.',
+            },
+          ].map((item) => {
+            const allowed = effectiveIsSuperAdmin || canAccessHardwareScreen(effectivePermissions, item.screen);
+            return (
+              <div
+                key={item.step}
+                className="p-3 rounded-lg border border-stone-200 bg-[#faf7f4]/60 flex items-start justify-between gap-3"
+              >
+                <div>
+                  <div className="font-bold text-stone-900">{item.step}</div>
+                  <p className="text-stone-600 mt-0.5 leading-relaxed">{item.text}</p>
+                </div>
+                {allowed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGuideOpen(false);
+                      navigateTo(item.screen);
+                    }}
+                    className="px-2.5 py-1 rounded border border-stone-200 bg-white hover:bg-stone-100 text-[11px] font-semibold text-[#7c2d12] shrink-0 cursor-pointer"
+                  >
+                    Open
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </HardwareModal>
     </div>
   );
 }

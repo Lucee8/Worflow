@@ -15,7 +15,8 @@ import {
   CNCToolType,
   CNCToolCondition,
   CNCDurationUnit,
-  CNCProgramFile
+  CNCProgramFile,
+  CNCJobImage
 } from '../types';
 import {
   saveCNCProgramFileMetadata,
@@ -26,10 +27,13 @@ import {
   downloadCNCProgramFile, 
   openCNCProgramFile,
   validateCNCProgramFile,
+  uploadCNCJobImage,
+  deleteCNCJobImageFromStorage,
   UploadProgressInfo
 } from '../db/firebaseStorage';
 import type { UploadTask } from 'firebase/storage';
 import { CNCProgramFiles } from './CNCProgramFiles';
+import { CNCJobImages, StagedCNCJobImage } from './CNCJobImages';
 import { TimeWheelPicker } from './TimeWheelPicker';
 import { SearchableToolSelect } from './SearchableToolSelect';
 import { CNCDateFilterBar } from './CNCDateFilterBar';
@@ -159,7 +163,8 @@ import {
   UserX,
   KeyRound,
   Eye,
-  Moon
+  Moon,
+  Image as ImageIcon
 } from 'lucide-react';
 import { generateUUID } from '../db/store';
 import { formatToDDMMYYYY } from '../utils';
@@ -446,6 +451,93 @@ export default function CNCWorkshopTab({
     fileSize?: number;
     uploadedAt?: string;
   } | null>(null);
+
+  // CNC Job Images (JPG, JPEG, PNG, WEBP) States — strictly separate from Program Files
+  const [existingJobImages, setExistingJobImages] = useState<CNCJobImage[]>([]);
+  const [pendingJobImages, setPendingJobImages] = useState<StagedCNCJobImage[]>([]);
+  const [removedJobImages, setRemovedJobImages] = useState<CNCJobImage[]>([]);
+  const [jobImageUploadError, setJobImageUploadError] = useState<string | null>(null);
+  const [isSavingJobForm, setIsSavingJobForm] = useState(false);
+  const pendingJobImagesRef = useRef<StagedCNCJobImage[]>([]);
+  const [queuePreviewImagesState, setQueuePreviewImagesState] = useState<{
+    jobTitle: string;
+    subtitle: string;
+    images: CNCJobImage[];
+  } | null>(null);
+
+  const revokePendingImageUrls = (items: StagedCNCJobImage[]) => {
+    for (const item of items) {
+      if (item.previewUrl) {
+        try {
+          URL.revokeObjectURL(item.previewUrl);
+        } catch {
+          // Ignore revoke failures in unsupported environments
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    pendingJobImagesRef.current = pendingJobImages;
+  }, [pendingJobImages]);
+
+  useEffect(() => {
+    return () => {
+      revokePendingImageUrls(pendingJobImagesRef.current);
+    };
+  }, []);
+
+  const handleCloseJobModal = () => {
+    if (isSavingJobForm) return;
+    revokePendingImageUrls(pendingJobImagesRef.current);
+    setPendingJobImages([]);
+    setRemovedJobImages([]);
+    setJobImageUploadError(null);
+    setIsJobModalOpen(false);
+  };
+
+  const handleAddPendingJobImages = (files: File[]) => {
+    if (files.length === 0) return;
+    setJobImageUploadError(null);
+    setPendingJobImages((prev) => {
+      const availableSlots = Math.max(0, 20 - (existingJobImages.length + prev.length));
+      if (availableSlots <= 0) return prev;
+      const accepted = files.slice(0, availableSlots).map((file) => ({
+        tempId: `img_stage_${generateUUID().split('-')[0]}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        fileName: file.name,
+        size: file.size,
+        contentType: file.type || 'image/jpeg',
+        status: 'pending' as const,
+      }));
+      return [...prev, ...accepted];
+    });
+  };
+
+  const handleRemoveExistingJobImage = (imageId: string) => {
+    if (isSavingJobForm) return;
+    setExistingJobImages((prev) => {
+      const target = prev.find((img) => img.id === imageId);
+      if (target) {
+        setRemovedJobImages((removed) =>
+          removed.some((r) => r.id === target.id) ? removed : [...removed, target]
+        );
+      }
+      return prev.filter((img) => img.id !== imageId);
+    });
+  };
+
+  const handleRemovePendingJobImage = (tempId: string) => {
+    if (isSavingJobForm) return;
+    setPendingJobImages((prev) => {
+      const target = prev.find((img) => img.tempId === tempId);
+      if (target) {
+        revokePendingImageUrls([target]);
+      }
+      return prev.filter((img) => img.tempId !== tempId);
+    });
+  };
 
   // Quick Files modal state for viewing/uploading files directly from Job Queue
   const [quickFilesModalJob, setQuickFilesModalJob] = useState<CNCJob | null>(null);
@@ -1236,6 +1328,12 @@ export default function CNCWorkshopTab({
     setJobFormError(null);
     setWorkshopActionBanner(null);
     setStagedProgramFiles([]);
+    revokePendingImageUrls(pendingJobImagesRef.current);
+    setExistingJobImages([]);
+    setPendingJobImages([]);
+    setRemovedJobImages([]);
+    setJobImageUploadError(null);
+    setIsSavingJobForm(false);
     setTimeSessions([createEmptyTimeSession('session_1')]);
     setStatusOverrideReason('');
 
@@ -1340,6 +1438,12 @@ export default function CNCWorkshopTab({
     setEditingJob(job);
     setJobFormError(null);
     setStagedProgramFiles([]);
+    revokePendingImageUrls(pendingJobImagesRef.current);
+    setExistingJobImages(Array.isArray(job.job_images) ? job.job_images : []);
+    setPendingJobImages([]);
+    setRemovedJobImages([]);
+    setJobImageUploadError(null);
+    setIsSavingJobForm(false);
     const linkedOrder = orders.find(o => o.id === job.order_id);
     setSelectedOrderForJob(linkedOrder || null);
     setFileUploadError(null);
@@ -1763,7 +1867,9 @@ export default function CNCWorkshopTab({
   // Submit CNC Job Form
   const handleSubmitJobForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingJobForm) return;
     setJobFormError(null);
+    setJobImageUploadError(null);
 
     const trimmedJobName = (jobFormData.jobName ?? '').trim();
     const hasLegacyCustomerFallback = Boolean(
@@ -1960,6 +2066,79 @@ export default function CNCWorkshopTab({
         ? editingJob?.completion_date || toISTDateYMD(resolvedCompletedAt) || istToday
         : undefined;
 
+    setIsSavingJobForm(true);
+
+    // Upload any newly staged Job Images to Firebase Storage under cnc-job-images/{jobId}/
+    let finalJobImages: CNCJobImage[] = [...existingJobImages];
+    if (pendingJobImages.length > 0) {
+      if (!auth.currentUser) {
+        const authMsg =
+          'Authentication required: Please sign in with an active Firebase session to upload job images.';
+        setJobImageUploadError(authMsg);
+        setJobFormError(authMsg);
+        setIsSavingJobForm(false);
+        return;
+      }
+
+      const stagedSnapshot = [...pendingJobImages];
+      for (const staged of stagedSnapshot) {
+        const imageId = `img_${generateUUID().split('-')[0]}`;
+        setPendingJobImages((prev) =>
+          prev.map((item) =>
+            item.tempId === staged.tempId
+              ? { ...item, status: 'uploading', progress: 0, error: undefined }
+              : item
+          )
+        );
+
+        try {
+          const uploaded = await uploadCNCJobImage(staged.file, jobId, imageId, {
+            onProgress: (info) => {
+              setPendingJobImages((prev) =>
+                prev.map((item) =>
+                  item.tempId === staged.tempId
+                    ? { ...item, status: 'uploading', progress: info.percent }
+                    : item
+                )
+              );
+            },
+          });
+
+          const newRecord: CNCJobImage = {
+            id: uploaded.id,
+            fileName: uploaded.fileName,
+            contentType: uploaded.contentType,
+            storagePath: uploaded.storagePath,
+            imageUrl: uploaded.imageUrl,
+            size: uploaded.size,
+            uploadedAt: uploaded.uploadedAt,
+            uploadedBy: currentUser.name || currentUser.id,
+          };
+
+          finalJobImages = [...finalJobImages, newRecord];
+          setExistingJobImages((prev) => [...prev, newRecord]);
+          revokePendingImageUrls([staged]);
+          setPendingJobImages((prev) => prev.filter((item) => item.tempId !== staged.tempId));
+        } catch (imgErr: any) {
+          const errMsg = imgErr?.message || `Failed to upload image "${staged.fileName}".`;
+          setPendingJobImages((prev) =>
+            prev.map((item) =>
+              item.tempId === staged.tempId
+                ? { ...item, status: 'error', error: errMsg }
+                : item
+            )
+          );
+          setJobImageUploadError(errMsg);
+          setJobFormError(errMsg);
+          setIsSavingJobForm(false);
+          return;
+        }
+      }
+    }
+
+    const shouldPersistJobImages =
+      finalJobImages.length > 0 || Boolean(editingJob && Array.isArray(editingJob.job_images));
+
     // Preserve ALL existing fields on historical jobs before applying form updates
     const jobToSave: CNCJob = {
       ...(editingJob || {}),
@@ -2011,6 +2190,7 @@ export default function CNCWorkshopTab({
           : jobFormData.fileUrl
           ? 1
           : 0,
+      ...(shouldPersistJobImages ? { job_images: finalJobImages } : {}),
       design_file: jobFormData.fileName || jobFormData.design_file_name || jobFormData.design_file || '',
       design_file_url: jobFormData.fileUrl || jobFormData.design_file_url || undefined,
       design_file_name: jobFormData.fileName || jobFormData.design_file_name || jobFormData.design_file || undefined,
@@ -2039,54 +2219,64 @@ export default function CNCWorkshopTab({
         await updateCNCJobFilesCount(jobToSave.id, activeStaged.length).catch(() => {});
         setStagedProgramFiles([]);
       }
+
+      // Clean up any removed job images from Storage only after Firestore job save succeeds
+      if (removedJobImages.length > 0) {
+        const toDelete = [...removedJobImages];
+        setRemovedJobImages([]);
+        Promise.allSettled(
+          toDelete.map((img) => deleteCNCJobImageFromStorage(img.storagePath))
+        ).catch(() => {});
+      }
+
+      // Synchronize back to linked order if present (Admin / CNC Manager only)
+      if (!isOperator && jobToSave.order_id) {
+        const targetOrder = orders.find(o => o.id === jobToSave.order_id);
+        if (targetOrder) {
+          let updatedOrder: Order = {
+            ...targetOrder,
+            requires_cnc: true,
+            cnc_job_id: jobToSave.id,
+            cnc_job_type: jobToSave.job_type,
+            cnc_tool_used: jobToSave.tool_name,
+            cnc_amount: jobToSave.amount,
+            cnc_duration_minutes: jobToSave.run_time_minutes,
+            cnc_notes: jobToSave.notes,
+            ...(jobToSave.design_file_url ? { cnc_file_url: jobToSave.design_file_url } : {}),
+          };
+
+          if (jobToSave.status === 'Completed') {
+            updatedOrder.cnc_status = 'completed';
+          } else if (jobToSave.status === 'In Progress') {
+            updatedOrder.cnc_status = 'in_progress';
+          } else {
+            updatedOrder.cnc_status = 'pending';
+          }
+
+          const log: StatusLog = {
+            id: 'log_' + generateUUID().split('-')[0],
+            order_id: targetOrder.id,
+            stage: targetOrder.current_status,
+            changed_by: currentUser.id,
+            changed_by_name: currentUser.name || 'CNC Workshop Manager',
+            changed_by_role: currentUser.role,
+            timestamp: nowIso,
+            note: `CNC Workshop log recorded: [${jobToSave.job_type}] on ${jobToSave.machine_name}. Status: ${jobToSave.status}. Operator: ${jobToSave.operator_name}. Running Time: ${jobToSave.machine_running_time || '—'}.`,
+          };
+
+          await onUpdateOrder(updatedOrder, log);
+        }
+      }
+
+      setIsJobModalOpen(false);
     } catch (saveErr: any) {
       console.error('Failed saving CNC job or program file metadata:', saveErr);
       setJobFormError(
         saveErr?.message || 'Unable to save CNC job or program file metadata. Please check your permissions and retry.'
       );
-      return;
+    } finally {
+      setIsSavingJobForm(false);
     }
-
-    // Synchronize back to linked order if present (Admin / CNC Manager only)
-    if (!isOperator && jobToSave.order_id) {
-      const targetOrder = orders.find(o => o.id === jobToSave.order_id);
-      if (targetOrder) {
-        let updatedOrder: Order = {
-          ...targetOrder,
-          requires_cnc: true,
-          cnc_job_id: jobToSave.id,
-          cnc_job_type: jobToSave.job_type,
-          cnc_tool_used: jobToSave.tool_name,
-          cnc_amount: jobToSave.amount,
-          cnc_duration_minutes: jobToSave.run_time_minutes,
-          cnc_notes: jobToSave.notes,
-          ...(jobToSave.design_file_url ? { cnc_file_url: jobToSave.design_file_url } : {}),
-        };
-
-        if (jobToSave.status === 'Completed') {
-          updatedOrder.cnc_status = 'completed';
-        } else if (jobToSave.status === 'In Progress') {
-          updatedOrder.cnc_status = 'in_progress';
-        } else {
-          updatedOrder.cnc_status = 'pending';
-        }
-
-        const log: StatusLog = {
-          id: 'log_' + generateUUID().split('-')[0],
-          order_id: targetOrder.id,
-          stage: targetOrder.current_status,
-          changed_by: currentUser.id,
-          changed_by_name: currentUser.name || 'CNC Workshop Manager',
-          changed_by_role: currentUser.role,
-          timestamp: nowIso,
-          note: `CNC Workshop log recorded: [${jobToSave.job_type}] on ${jobToSave.machine_name}. Status: ${jobToSave.status}. Operator: ${jobToSave.operator_name}. Running Time: ${jobToSave.machine_running_time || '—'}.`,
-        };
-
-        await onUpdateOrder(updatedOrder, log);
-      }
-    }
-
-    setIsJobModalOpen(false);
   };
 
   // Start CNC Working on an order (deduped + excludes soft-deleted jobs)
@@ -4133,6 +4323,31 @@ export default function CNCWorkshopTab({
                               </span>
                             </button>
                           )}
+                          {item.rawJob && (item.rawJob.job_images?.length ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setQueuePreviewImagesState({
+                                  jobTitle:
+                                    item.jobName ||
+                                    item.customer_name ||
+                                    item.article_no ||
+                                    item.rawJob?.job_number ||
+                                    'CNC Job',
+                                  subtitle: `${item.rawJob?.job_type || 'Carving'} • ${item.rawJob?.machine_name || 'Small'}`,
+                                  images: item.rawJob?.job_images || [],
+                                })
+                              }
+                              className="px-1.5 py-0.5 rounded-md text-[10px] font-sans font-bold bg-stone-100 text-stone-700 hover:bg-teal-50 hover:text-teal-900 border border-stone-200/90 inline-flex items-center gap-1 transition cursor-pointer"
+                              title="Click to preview attached Job Images"
+                            >
+                              <ImageIcon size={11} className="text-teal-700" />
+                              <span>
+                                {item.rawJob.job_images!.length}{' '}
+                                {item.rawJob.job_images!.length === 1 ? 'img' : 'imgs'}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-3 text-stone-600 whitespace-nowrap">
@@ -4572,6 +4787,21 @@ export default function CNCWorkshopTab({
                           </div>
                         </div>
                       </div>
+
+                      {/* Section 3B: Job Images (JPG, JPEG, PNG, WEBP) */}
+                      {job && (job.job_images?.length ?? 0) > 0 && (
+                        <div className="bg-white p-2.5 rounded-lg border border-stone-200/80">
+                          <CNCJobImages
+                            existingImages={job.job_images || []}
+                            pendingImages={[]}
+                            currentUser={currentUser}
+                            readOnly
+                            onAddFiles={() => {}}
+                            onRemoveExistingImage={() => {}}
+                            onRemovePendingImage={() => {}}
+                          />
+                        </div>
+                      )}
 
                       {/* Section 4: Job Description */}
                       <div className="bg-white p-2.5 rounded-lg border border-stone-200/80 space-y-1">
@@ -5914,8 +6144,9 @@ export default function CNCWorkshopTab({
               </div>
               <button
                 type="button"
-                onClick={() => setIsJobModalOpen(false)}
-                className="p-1.5 rounded-lg text-teal-200 hover:text-white hover:bg-teal-800/50 transition cursor-pointer"
+                disabled={isSavingJobForm}
+                onClick={handleCloseJobModal}
+                className="p-1.5 rounded-lg text-teal-200 hover:text-white hover:bg-teal-800/50 disabled:opacity-50 transition cursor-pointer"
               >
                 <X size={18} />
               </button>
@@ -6488,6 +6719,21 @@ export default function CNCWorkshopTab({
                   />
                 </div>
 
+                {/* Field 11B: Job Images (JPG, JPEG, PNG, WEBP) - Strictly separate from Program Files */}
+                <div className="col-span-1 md:col-span-2 bg-stone-50/70 p-3.5 rounded-2xl border border-stone-200">
+                  <CNCJobImages
+                    existingImages={existingJobImages}
+                    pendingImages={pendingJobImages}
+                    currentUser={currentUser}
+                    isSaving={isSavingJobForm}
+                    uploadError={jobImageUploadError}
+                    onAddFiles={handleAddPendingJobImages}
+                    onRemoveExistingImage={handleRemoveExistingJobImage}
+                    onRemovePendingImage={handleRemovePendingJobImage}
+                    onClearError={() => setJobImageUploadError(null)}
+                  />
+                </div>
+
                 {/* Telemetry status badge */}
                 <div className="col-span-1 md:col-span-2 flex items-center justify-between px-3.5 py-2.5 bg-emerald-50/70 border border-emerald-200/80 rounded-xl text-xs h-[42px]">
                   <div className="flex items-center gap-1.5 font-bold text-emerald-800">
@@ -6565,17 +6811,28 @@ export default function CNCWorkshopTab({
               <div className="pt-4 border-t border-stone-100 flex items-center justify-between md:justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setIsJobModalOpen(false)}
-                  className="px-4 py-2 border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 rounded-xl text-xs font-semibold transition cursor-pointer"
+                  disabled={isSavingJobForm}
+                  onClick={handleCloseJobModal}
+                  className="px-4 py-2 border border-stone-200 bg-white hover:bg-stone-50 disabled:opacity-50 text-stone-700 rounded-xl text-xs font-semibold transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-xl text-xs font-bold transition inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                  disabled={isSavingJobForm}
+                  className="px-5 py-2 bg-[#115e59] hover:bg-[#0f4c4a] disabled:opacity-70 text-white rounded-xl text-xs font-bold transition inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
                 >
-                  <Save size={14} />
-                  <span>Save CNC Entry</span>
+                  {isSavingJobForm ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      <span>{pendingJobImages.length > 0 ? 'Uploading & Saving...' : 'Saving...'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Save size={14} />
+                      <span>Save CNC Entry</span>
+                    </>
+                  )}
                 </button>
               </div>
             </form>
@@ -7061,6 +7318,59 @@ export default function CNCWorkshopTab({
                 className="px-4 py-1.5 bg-[#115e59] hover:bg-[#0f4c4a] text-white text-xs font-bold rounded-xl transition cursor-pointer shadow-xs"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Read-only Queue Job Images Viewer Modal */}
+      {queuePreviewImagesState && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden border border-stone-200">
+            <div className="px-5 py-3.5 bg-gradient-to-r from-teal-900 to-[#115e59] text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center text-teal-200">
+                  <ImageIcon size={18} />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm leading-tight">
+                    Job Images — {queuePreviewImagesState.jobTitle}
+                  </h3>
+                  <p className="text-[11px] text-teal-200/90 mt-0.5">
+                    {queuePreviewImagesState.subtitle}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQueuePreviewImagesState(null)}
+                className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition cursor-pointer"
+                aria-label="Close job images modal"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto flex-1 bg-stone-50/50">
+              <CNCJobImages
+                existingImages={queuePreviewImagesState.images}
+                pendingImages={[]}
+                currentUser={currentUser}
+                readOnly
+                onAddFiles={() => {}}
+                onRemoveExistingImage={() => {}}
+                onRemovePendingImage={() => {}}
+              />
+            </div>
+
+            <div className="px-5 py-3 bg-stone-100 border-t border-stone-200 flex items-center justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => setQueuePreviewImagesState(null)}
+                className="px-4 py-1.5 bg-[#115e59] hover:bg-[#0f4c4a] text-white text-xs font-bold rounded-xl transition cursor-pointer shadow-xs"
+              >
+                Close
               </button>
             </div>
           </div>

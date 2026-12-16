@@ -10,9 +10,11 @@ import { HardwarePermissionsMap } from '../../types';
 import { roundRate } from '../hardwareAccounting';
 import { HardwareEmptyState } from './HardwareUICommon';
 import {
+  computeAllExcelPriceTrendRows,
   computePriceTrendSeriesBoundary,
   exportHardwarePriceTrendsReportBoundary,
   formatDateShort,
+  formatINR,
   formatQtyNum,
   formatRateINR,
   HardwareWorkspaceState,
@@ -65,6 +67,28 @@ export default function HardwarePriceTrends({
       workspace.purchaseLedger.length > 0 ? workspace.purchaseLedger : workspace.ledger,
     [workspace.purchaseLedger, workspace.ledger]
   );
+
+  const fullLedgerForMatrix = useMemo(
+    () => (workspace.ledger.length > 0 ? workspace.ledger : scopedLedgerSource),
+    [workspace.ledger, scopedLedgerSource]
+  );
+
+  const allItemsMatrix = useMemo(
+    () => computeAllExcelPriceTrendRows(activeItems, fullLedgerForMatrix),
+    [activeItems, fullLedgerForMatrix]
+  );
+
+  const matrixStats = useMemo(() => {
+    const upCount = allItemsMatrix.filter(
+      (r) => r.change_vs_previous_inr !== null && r.change_vs_previous_inr > 0.0001
+    ).length;
+    const pctList = allItemsMatrix
+      .map((r) => r.pct_change_vs_previous)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const avgPct =
+      pctList.length > 0 ? pctList.reduce((s, v) => s + v, 0) / pctList.length : null;
+    return { upCount, avgPct };
+  }, [allItemsMatrix]);
 
   const trend = useMemo(() => {
     if (!selectedItem) return null;
@@ -126,6 +150,11 @@ export default function HardwarePriceTrends({
 
     return computePriceTrendSeriesBoundary(selectedItem, scopedLedgerSource);
   }, [selectedItem, workspace.priceTrendsProjection, scopedLedgerSource]);
+
+  const selectedMatrixRow = useMemo(
+    () => allItemsMatrix.find((r) => r.item_id === selectedItem?.id) || null,
+    [allItemsMatrix, selectedItem]
+  );
 
   const chartSvg = useMemo(() => {
     if (!trend || trend.points.length === 0) return null;
@@ -234,10 +263,10 @@ export default function HardwarePriceTrends({
       </div>
 
       {/* KPI Row */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-stone-200 rounded-xl p-4">
           <div className="text-xs font-semibold text-stone-600">Latest Unit Rate (Excl. GST)</div>
-          <div className="text-2xl font-bold text-[#7c2d12] font-mono mt-1.5">
+          <div className="text-2xl font-bold text-[#7c2d12] font-mono mt-1.5 tabular-nums">
             {formatRateINR(trend.summary.latest_unit_cost)} / {selectedItem.unit}
           </div>
           <div className="text-[11px] text-stone-500 mt-1">
@@ -247,44 +276,68 @@ export default function HardwarePriceTrends({
 
         <div className="bg-white border border-stone-200 rounded-xl p-4">
           <div className="text-xs font-semibold text-stone-600">6-Month Average Rate</div>
-          <div className="text-2xl font-bold text-stone-900 font-mono mt-1.5">
+          <div className="text-2xl font-bold text-stone-900 font-mono mt-1.5 tabular-nums">
             {trend.sixMonthAverageRate !== null
               ? `${formatRateINR(trend.sixMonthAverageRate)} / ${selectedItem.unit}`
               : '—'}
           </div>
           <div className="text-[11px] text-stone-500 mt-1">
-            First purchase rate:{' '}
-            {trend.summary.first_purchase_rate !== null
+            First known rate:{' '}
+            {selectedMatrixRow?.first_known_rate !== null && selectedMatrixRow?.first_known_rate !== undefined
+              ? formatRateINR(selectedMatrixRow.first_known_rate)
+              : trend.summary.first_purchase_rate !== null
               ? formatRateINR(trend.summary.first_purchase_rate)
               : '—'}
           </div>
         </div>
 
         <div className="bg-white border border-stone-200 rounded-xl p-4">
-          <div className="text-xs font-semibold text-stone-600">6-Month Rate Variance</div>
+          <div className="text-xs font-semibold text-stone-600">Change vs Previous Purchase</div>
           <div
-            className={`text-2xl font-bold font-mono mt-1.5 ${
-              (trend.sixMonthVariancePct ?? 0) > 0
+            className={`text-2xl font-bold font-mono mt-1.5 tabular-nums ${
+              (trend.summary.pct_change_vs_previous ?? 0) > 0
                 ? 'text-rose-700'
-                : (trend.sixMonthVariancePct ?? 0) < 0
+                : (trend.summary.pct_change_vs_previous ?? 0) < 0
                 ? 'text-emerald-700'
                 : 'text-stone-900'
             }`}
           >
-            {trend.sixMonthVariancePct !== null
-              ? `${trend.sixMonthVariancePct > 0 ? '+' : ''}${trend.sixMonthVariancePct.toFixed(1)}%`
+            {trend.summary.pct_change_vs_previous !== null
+              ? `${trend.summary.pct_change_vs_previous > 0 ? '+' : ''}${trend.summary.pct_change_vs_previous.toFixed(1)}%`
               : '—'}
           </div>
           <div className="text-[11px] text-stone-500 mt-1">
-            Vs previous purchase:{' '}
-            {trend.summary.pct_change_vs_previous !== null
-              ? `${trend.summary.pct_change_vs_previous > 0 ? '+' : ''}${trend.summary.pct_change_vs_previous.toFixed(1)}%`
-              : 'No prior purchase'}
+            Vs first known:{' '}
+            {selectedMatrixRow?.pct_change_vs_first_known !== null &&
+            selectedMatrixRow?.pct_change_vs_first_known !== undefined
+              ? `${selectedMatrixRow.pct_change_vs_first_known > 0 ? '+' : ''}${selectedMatrixRow.pct_change_vs_first_known.toFixed(1)}%`
+              : '—'}
+          </div>
+        </div>
+
+        <div className="bg-white border border-stone-200 rounded-xl p-4">
+          <div className="text-xs font-semibold text-stone-600">Latest Rate Minus Avg Cost</div>
+          <div
+            className={`text-2xl font-bold font-mono mt-1.5 tabular-nums ${
+              (selectedMatrixRow?.latest_minus_avg_cost ?? 0) > 0
+                ? 'text-rose-700'
+                : (selectedMatrixRow?.latest_minus_avg_cost ?? 0) < 0
+                ? 'text-emerald-700'
+                : 'text-stone-900'
+            }`}
+          >
+            {selectedMatrixRow?.latest_minus_avg_cost !== null &&
+            selectedMatrixRow?.latest_minus_avg_cost !== undefined
+              ? `${selectedMatrixRow.latest_minus_avg_cost > 0 ? '+' : ''}${formatINR(selectedMatrixRow.latest_minus_avg_cost, 2)}`
+              : '—'}
+          </div>
+          <div className="text-[11px] text-stone-500 mt-1">
+            Avg cost in stock: {formatRateINR(selectedItem.avg_unit_cost)}
           </div>
         </div>
       </div>
 
-      {/* Chart + Table */}
+      {/* Selected Item Chart + Historical Purchase Table */}
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
         <div className="xl:col-span-2 bg-white border border-stone-200 rounded-xl p-4 flex flex-col justify-between">
           <div>
@@ -381,14 +434,14 @@ export default function HardwarePriceTrends({
                     <tr key={pt.tx_id} className="hover:bg-stone-50/70">
                       <td className="py-2.5 px-3.5 whitespace-nowrap text-stone-700">{pt.date_label}</td>
                       <td className="py-2.5 px-3 font-medium text-stone-900">{pt.supplier_name}</td>
-                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
                         {formatQtyNum(pt.quantity)} {selectedItem.unit}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900 whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900 whitespace-nowrap tabular-nums">
                         {formatRateINR(pt.unit_rate_excl_gst)}
                       </td>
                       <td
-                        className={`py-2.5 px-3 text-right font-mono font-semibold whitespace-nowrap ${
+                        className={`py-2.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
                           (pt.pct_change_vs_prev ?? 0) > 0
                             ? 'text-rose-700'
                             : (pt.pct_change_vs_prev ?? 0) < 0
@@ -406,6 +459,143 @@ export default function HardwarePriceTrends({
               </table>
             </div>
           )}
+        </div>
+      </div>
+
+      {/* All Items Price Trend Comparison Matrix (Workbook Price Trend Sheet) */}
+      <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-stone-200 bg-[#faf7f4] flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-bold text-stone-900">
+              All Items Price Trend Matrix (How Hardware Prices Have Moved)
+            </h4>
+            <p className="text-[11px] text-stone-500">
+              Automatic from Items opening rates and Purchases · Click any row to inspect rate chart above
+            </p>
+          </div>
+          <div className="flex items-center gap-4 text-[11px] text-stone-600 tabular-nums">
+            <span>
+              Items Price UP: <strong className="font-mono text-rose-700">{matrixStats.upCount}</strong>
+            </span>
+            <span>
+              Avg vs Previous:{' '}
+              <strong className="font-mono text-stone-900">
+                {matrixStats.avgPct !== null
+                  ? `${matrixStats.avgPct > 0 ? '+' : ''}${matrixStats.avgPct.toFixed(1)}%`
+                  : '—'}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr className="border-b border-stone-200 bg-[#faf7f4]/60 text-stone-500 text-[11px] font-semibold">
+                <th className="py-2 px-3">Item Code</th>
+                <th className="py-2 px-3">Item Name</th>
+                <th className="py-2 px-3 text-right">First Known Rate</th>
+                <th className="py-2 px-3 text-right">Prev Rate</th>
+                <th className="py-2 px-3 text-right">Latest Rate</th>
+                <th className="py-2 px-3">Latest Date</th>
+                <th className="py-2 px-3 text-right">Chg vs Prev (₹ / %)</th>
+                <th className="py-2 px-3 text-right">Chg vs First (₹ / %)</th>
+                <th className="py-2 px-3">Trend</th>
+                <th className="py-2 px-3 text-right">Avg Cost</th>
+                <th className="py-2 px-3 text-right">Latest − Avg</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-stone-100">
+              {allItemsMatrix.map((row) => {
+                const isSelected = row.item_id === selectedItem.id;
+                return (
+                  <tr
+                    key={row.item_id}
+                    onClick={() => setSelectedItemId(row.item_id)}
+                    className={`cursor-pointer transition ${
+                      isSelected ? 'bg-[#faf7f4]' : 'hover:bg-stone-50/70'
+                    }`}
+                  >
+                    <td className="py-2 px-3 font-mono text-[11px] font-bold text-[#7c2d12] whitespace-nowrap">
+                      {row.item_code || row.item_id}
+                    </td>
+                    <td className="py-2 px-3 font-medium text-stone-900">{row.item_name}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                      {row.first_known_rate !== null ? formatRateINR(row.first_known_rate) : '—'}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                      {row.previous_purchase_rate !== null ? formatRateINR(row.previous_purchase_rate) : '—'}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono font-bold text-stone-900 tabular-nums whitespace-nowrap">
+                      {row.purchase_count > 0 ? formatRateINR(row.latest_unit_cost) : '—'}
+                    </td>
+                    <td className="py-2 px-3 text-stone-600 whitespace-nowrap">
+                      {row.latest_purchase_date ? formatDateShort(row.latest_purchase_date) : '—'}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                        (row.change_vs_previous_inr ?? 0) > 0
+                          ? 'text-rose-700'
+                          : (row.change_vs_previous_inr ?? 0) < 0
+                          ? 'text-emerald-700'
+                          : 'text-stone-500'
+                      }`}
+                    >
+                      {row.change_vs_previous_inr !== null && row.pct_change_vs_previous !== null
+                        ? `${row.change_vs_previous_inr > 0 ? '+' : ''}${formatINR(row.change_vs_previous_inr, 2)} (${row.pct_change_vs_previous > 0 ? '+' : ''}${row.pct_change_vs_previous.toFixed(1)}%)`
+                        : '—'}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                        (row.change_vs_first_known_inr ?? 0) > 0
+                          ? 'text-rose-700'
+                          : (row.change_vs_first_known_inr ?? 0) < 0
+                          ? 'text-emerald-700'
+                          : 'text-stone-500'
+                      }`}
+                    >
+                      {row.change_vs_first_known_inr !== null && row.pct_change_vs_first_known !== null
+                        ? `${row.change_vs_first_known_inr > 0 ? '+' : ''}${formatINR(row.change_vs_first_known_inr, 2)} (${row.pct_change_vs_first_known > 0 ? '+' : ''}${row.pct_change_vs_first_known.toFixed(1)}%)`
+                        : '—'}
+                    </td>
+                    <td className="py-2 px-3 whitespace-nowrap">
+                      {row.trend ? (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            row.trend === 'UP'
+                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                              : row.trend === 'DOWN'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-stone-100 text-stone-700 border border-stone-200'
+                          }`}
+                        >
+                          {row.trend}
+                        </span>
+                      ) : (
+                        <span className="text-stone-400">—</span>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                      {formatRateINR(row.avg_cost_in_stock)}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                        (row.latest_minus_avg_cost ?? 0) > 0
+                          ? 'text-rose-700'
+                          : (row.latest_minus_avg_cost ?? 0) < 0
+                          ? 'text-emerald-700'
+                          : 'text-stone-500'
+                      }`}
+                    >
+                      {row.latest_minus_avg_cost !== null
+                        ? `${row.latest_minus_avg_cost > 0 ? '+' : ''}${formatINR(row.latest_minus_avg_cost, 2)}`
+                        : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

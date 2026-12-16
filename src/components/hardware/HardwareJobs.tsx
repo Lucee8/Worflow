@@ -37,6 +37,7 @@ import {
 } from './HardwareUICommon';
 import {
   canViewHardwareFinancials,
+  computeAllJobsWorkbookSummaries,
   createHardwareJobBoundary,
   deriveHardwareJobPresentationStatus,
   detectDuplicateOrderCandidatesBoundary,
@@ -47,6 +48,7 @@ import {
   formatRateINR,
   HardwareJobPresentationStatus,
   HardwareWorkspaceState,
+  JobWorkbookSummary,
   parseFriendlyHardwareError,
 } from './hardwareUIServiceBoundary';
 
@@ -166,6 +168,14 @@ export default function HardwareJobs({
     return map;
   }, [workspace.items]);
 
+  const ledgerSource = useMemo(() => {
+    if (workspace.ledger.length > 0) return workspace.ledger;
+    const byId = new Map<string, HardwareLedgerTransaction>();
+    for (const tx of workspace.issueLedger) byId.set(tx.id, tx);
+    for (const tx of workspace.returnLedger) byId.set(tx.id, tx);
+    return Array.from(byId.values());
+  }, [workspace.ledger, workspace.issueLedger, workspace.returnLedger]);
+
   const orderCountByParentOrder = useMemo(() => {
     const map = new Map<string, number>();
     for (const j of workspace.jobs) {
@@ -187,6 +197,24 @@ export default function HardwareJobs({
       return true;
     });
   }, [workspace.jobs, statusFilter, search]);
+
+  const filteredWorkbookSummaries = useMemo(
+    () => computeAllJobsWorkbookSummaries(filteredJobs, ledgerSource, workspace.items),
+    [filteredJobs, ledgerSource, workspace.items]
+  );
+
+  const summaryByJobId = useMemo(() => {
+    const map = new Map<string, JobWorkbookSummary>();
+    for (const row of filteredWorkbookSummaries.rows) {
+      map.set(row.job_id, row);
+    }
+    return map;
+  }, [filteredWorkbookSummaries]);
+
+  const allJobsWorkbookTotals = useMemo(
+    () => computeAllJobsWorkbookSummaries(workspace.jobs, ledgerSource, workspace.items).totals,
+    [workspace.jobs, ledgerSource, workspace.items]
+  );
 
   const paginatedJobs = useMemo(() => {
     const start = (page - 1) * pageSize;
@@ -354,6 +382,78 @@ export default function HardwareJobs({
         )}
       </div>
 
+      {/* Workbook Cost Summary Strip */}
+      {workspace.jobs.length > 0 && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="bg-white border border-stone-200 rounded-xl px-4 py-3">
+            <div className="text-[11px] font-semibold text-stone-500">Net Hardware Cost (All Jobs)</div>
+            <div className="text-lg font-mono font-bold text-stone-900 mt-0.5 tabular-nums">
+              {formatINR(allJobsWorkbookTotals.total_net_cost, 2)}
+            </div>
+            <div className="text-[11px] text-stone-500 mt-0.5 tabular-nums">
+              Issued {formatINR(allJobsWorkbookTotals.total_issued, 0)} · Returned {formatINR(allJobsWorkbookTotals.total_returned, 0)}
+            </div>
+          </div>
+
+          <div className="bg-white border border-stone-200 rounded-xl px-4 py-3">
+            <div className="text-[11px] font-semibold text-stone-500">Total Job Selling Price</div>
+            <div className="text-lg font-mono font-bold text-stone-900 mt-0.5 tabular-nums">
+              {formatINR(allJobsWorkbookTotals.total_selling_price, 0)}
+            </div>
+            <div className="text-[11px] text-stone-500 mt-0.5 tabular-nums">
+              {workspace.jobs.length} job{workspace.jobs.length === 1 ? '' : 's'} ·{' '}
+              {allJobsWorkbookTotals.total_selling_price > 0
+                ? `${((allJobsWorkbookTotals.total_net_cost / allJobsWorkbookTotals.total_selling_price) * 100).toFixed(1)}% avg hw share`
+                : 'No selling price'}
+            </div>
+          </div>
+
+          {showLatestRates ? (
+            <>
+              <div className="bg-white border border-stone-200 rounded-xl px-4 py-3">
+                <div className="text-[11px] font-semibold text-stone-500">Cost at Latest Rates</div>
+                <div className="text-lg font-mono font-bold text-stone-900 mt-0.5 tabular-nums">
+                  {formatINR(allJobsWorkbookTotals.total_cost_at_latest, 2)}
+                </div>
+                <div
+                  className={`text-[11px] font-semibold mt-0.5 tabular-nums ${
+                    allJobsWorkbookTotals.total_extra_cost > 0
+                      ? 'text-rose-700'
+                      : allJobsWorkbookTotals.total_extra_cost < 0
+                      ? 'text-emerald-700'
+                      : 'text-stone-500'
+                  }`}
+                >
+                  Extra vs recorded: {allJobsWorkbookTotals.total_extra_cost >= 0 ? '+' : ''}
+                  {formatINR(allJobsWorkbookTotals.total_extra_cost, 2)}
+                </div>
+              </div>
+
+              <div className="bg-[#faf7f4] border border-stone-200 rounded-xl px-4 py-3">
+                <div className="text-[11px] font-semibold text-stone-500">Overall Price Rise Needed</div>
+                <div
+                  className={`text-lg font-mono font-bold mt-0.5 tabular-nums ${
+                    allJobsWorkbookTotals.overall_price_increase_pct > 0
+                      ? 'text-[#7c2d12]'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {allJobsWorkbookTotals.overall_price_increase_pct >= 0 ? '+' : ''}
+                  {allJobsWorkbookTotals.overall_price_increase_pct.toFixed(2)}%
+                </div>
+                <div className="text-[11px] text-stone-500 mt-0.5">
+                  Of selling price to cover hardware rise
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="col-span-2 bg-stone-50 border border-stone-200 rounded-xl px-4 py-3 flex items-center text-[11px] text-stone-500">
+              Latest-rate cost impact requires reports, purchases, or ledger view permissions.
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Table */}
       <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
         {filteredJobs.length === 0 ? (
@@ -368,12 +468,22 @@ export default function HardwareJobs({
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 bg-[#faf7f4] text-stone-500 text-[11px] font-semibold">
-                    <th className="py-2.5 px-3.5">Job #</th>
-                    <th className="py-2.5 px-3">Order Ref</th>
-                    <th className="py-2.5 px-3">Product Line</th>
+                    <th className="py-2.5 px-3.5">Job No / Order</th>
+                    <th className="py-2.5 px-3">Date Opened</th>
                     <th className="py-2.5 px-3">Customer</th>
+                    <th className="py-2.5 px-3">Product</th>
+                    <th className="py-2.5 px-3 text-right">Issued (₹)</th>
+                    <th className="py-2.5 px-3 text-right">Returned (₹)</th>
+                    <th className="py-2.5 px-3 text-right">NET Cost (₹)</th>
                     <th className="py-2.5 px-3 text-right">Selling Price</th>
-                    <th className="py-2.5 px-3 text-right">Net Hardware Cost</th>
+                    <th className="py-2.5 px-3 text-right">Hw %</th>
+                    {showLatestRates && (
+                      <>
+                        <th className="py-2.5 px-3 text-right">At Latest Rates</th>
+                        <th className="py-2.5 px-3 text-right">Extra Cost</th>
+                        <th className="py-2.5 px-3 text-right">Extra % Price</th>
+                      </>
+                    )}
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
@@ -384,20 +494,26 @@ export default function HardwareJobs({
                     const linkedOrder = orders.find((o) => o.id === job.order_id);
                     const parentKey = linkedOrder?.parent_order_id || job.order_id;
                     const siblingCount = orderCountByParentOrder.get(parentKey) || 1;
+                    const wb = summaryByJobId.get(job.id);
+                    const issuedCost = wb?.issued_cost_total ?? Number(job.issued_cost_total ?? 0);
+                    const returnedCost = wb?.returned_cost_total ?? Number(job.returned_cost_total ?? 0);
+                    const hwPct = wb?.pct_of_selling_price ?? (job.selling_price > 0 ? (job.net_hardware_cost / job.selling_price) * 100 : 0);
+                    const extraCost = wb?.extra_cost_vs_recorded ?? 0;
+                    const extraPct = wb?.extra_cost_pct_of_selling_price ?? 0;
 
                     return (
                       <tr key={job.id} className="hover:bg-stone-50/70">
-                        <td className="py-2.5 px-3.5 font-mono font-bold text-[#7c2d12] whitespace-nowrap">
-                          {job.job_number}
+                        <td className="py-2.5 px-3.5 whitespace-nowrap">
+                          <div className="font-mono font-bold text-[#7c2d12]">{job.job_number}</div>
+                          <div className="font-mono text-[10px] text-stone-500">
+                            {job.article_no || job.order_id}
+                            {siblingCount > 1 ? ` · ${siblingCount} lines` : ''}
+                          </div>
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-stone-700 whitespace-nowrap">
-                          <div>{job.article_no || job.order_id}</div>
-                          {siblingCount > 1 && (
-                            <div className="text-[10px] text-stone-400">
-                              {siblingCount} line jobs
-                            </div>
-                          )}
+                        <td className="py-2.5 px-3 whitespace-nowrap text-stone-600 tabular-nums">
+                          {formatDateShort(job.created_at)}
                         </td>
+                        <td className="py-2.5 px-3 text-stone-700">{job.customer_name}</td>
                         <td className="py-2.5 px-3 font-semibold text-stone-900">
                           {job.product_name}
                           {job.review_required && (
@@ -406,13 +522,51 @@ export default function HardwareJobs({
                             </span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 text-stone-700">{job.customer_name}</td>
-                        <td className="py-2.5 px-3 text-right font-mono text-stone-900 whitespace-nowrap">
+                        <td className="py-2.5 px-3 text-right font-mono text-stone-700 whitespace-nowrap tabular-nums">
+                          {formatINR(issuedCost, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-emerald-700 whitespace-nowrap tabular-nums">
+                          {formatINR(returnedCost, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900 whitespace-nowrap tabular-nums">
+                          {formatINR(job.net_hardware_cost, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-stone-900 whitespace-nowrap tabular-nums">
                           {formatINR(job.selling_price, 0)}
                         </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900 whitespace-nowrap">
-                          {formatINR(job.net_hardware_cost, 0)}
+                        <td className="py-2.5 px-3 text-right font-mono text-stone-700 whitespace-nowrap tabular-nums">
+                          {hwPct.toFixed(1)}%
                         </td>
+                        {showLatestRates && (
+                          <>
+                            <td className="py-2.5 px-3 text-right font-mono text-stone-800 whitespace-nowrap tabular-nums">
+                              {formatINR(wb?.cost_at_latest_rates ?? 0, 2)}
+                            </td>
+                            <td
+                              className={`py-2.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
+                                extraCost > 0.005
+                                  ? 'text-rose-700'
+                                  : extraCost < -0.005
+                                  ? 'text-emerald-700'
+                                  : 'text-stone-600'
+                              }`}
+                            >
+                              {extraCost >= 0 ? '+' : ''}
+                              {formatINR(extraCost, 2)}
+                            </td>
+                            <td
+                              className={`py-2.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
+                                extraPct > 0.005
+                                  ? 'text-[#7c2d12]'
+                                  : extraPct < -0.005
+                                  ? 'text-emerald-700'
+                                  : 'text-stone-600'
+                              }`}
+                            >
+                              {extraPct.toFixed(2)}%
+                            </td>
+                          </>
+                        )}
                         <td className="py-2.5 px-3">
                           <JobPresentationStatusBadge status={presStatus} />
                         </td>
@@ -433,6 +587,55 @@ export default function HardwareJobs({
                     );
                   })}
                 </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-stone-200 bg-[#faf7f4] font-semibold text-stone-900 text-xs">
+                    <td colSpan={4} className="py-2.5 px-3.5 text-stone-700">
+                      Totals ({filteredJobs.length} filtered job{filteredJobs.length === 1 ? '' : 's'})
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
+                      {formatINR(filteredWorkbookSummaries.totals.total_issued, 2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono text-emerald-700 whitespace-nowrap tabular-nums">
+                      {formatINR(filteredWorkbookSummaries.totals.total_returned, 2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold text-[#7c2d12] whitespace-nowrap tabular-nums">
+                      {formatINR(filteredWorkbookSummaries.totals.total_net_cost, 2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
+                      {formatINR(filteredWorkbookSummaries.totals.total_selling_price, 0)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
+                      {filteredWorkbookSummaries.totals.total_selling_price > 0
+                        ? `${(
+                            (filteredWorkbookSummaries.totals.total_net_cost /
+                              filteredWorkbookSummaries.totals.total_selling_price) *
+                            100
+                          ).toFixed(1)}%`
+                        : '0.0%'}
+                    </td>
+                    {showLatestRates && (
+                      <>
+                        <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
+                          {formatINR(filteredWorkbookSummaries.totals.total_cost_at_latest, 2)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums ${
+                            filteredWorkbookSummaries.totals.total_extra_cost > 0
+                              ? 'text-rose-700'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          {filteredWorkbookSummaries.totals.total_extra_cost >= 0 ? '+' : ''}
+                          {formatINR(filteredWorkbookSummaries.totals.total_extra_cost, 2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-[#7c2d12] whitespace-nowrap tabular-nums">
+                          {filteredWorkbookSummaries.totals.overall_price_increase_pct.toFixed(2)}%
+                        </td>
+                      </>
+                    )}
+                    <td colSpan={2} className="py-2.5 px-3" />
+                  </tr>
+                </tfoot>
               </table>
             </div>
 
@@ -617,7 +820,7 @@ export default function HardwareJobs({
                   {formatINR(viewJob.net_hardware_cost, 2)}
                 </div>
                 <div className="text-[10px] text-stone-500">
-                  {viewJobDetails.rateComparison.pct_of_selling_price.toFixed(1)}% of selling price
+                  Issued {formatINR(viewJob.issued_cost_total, 2)} · Ret {formatINR(viewJob.returned_cost_total, 2)} ({viewJobDetails.rateComparison.pct_of_selling_price.toFixed(1)}%)
                 </div>
               </div>
               <div>
@@ -625,6 +828,9 @@ export default function HardwareJobs({
                 <div className="font-mono font-semibold text-stone-900">
                   {formatQtyNum(viewJob.issued_qty_total)} / {formatQtyNum(viewJob.returned_qty_total)} /{' '}
                   {formatQtyNum(viewJob.net_qty_total)}
+                </div>
+                <div className="text-[10px] text-stone-500">
+                  Opened {formatDateShort(viewJob.created_at)}
                 </div>
               </div>
               <div>
@@ -634,9 +840,12 @@ export default function HardwareJobs({
                     <div className="font-mono font-semibold text-stone-900">
                       {formatINR(viewJobDetails.rateComparison.cost_at_latest_rates, 2)}
                     </div>
-                    <div className="text-[10px] text-stone-500">
+                    <div className="text-[10px] text-stone-600">
                       Diff: {viewJobDetails.rateComparison.extra_cost_vs_recorded >= 0 ? '+' : ''}
                       {formatINR(viewJobDetails.rateComparison.extra_cost_vs_recorded, 2)}
+                      {viewJob.selling_price > 0
+                        ? ` (${((viewJobDetails.rateComparison.extra_cost_vs_recorded / viewJob.selling_price) * 100).toFixed(2)}% of price)`
+                        : ''}
                     </div>
                   </>
                 ) : (

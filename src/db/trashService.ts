@@ -1396,6 +1396,15 @@ export async function verifyNoStoragePathReferences(
     recordMatch(d.storagePath, 'cncJobs', jobPath);
     recordMatch(d.fileUrl, 'cncJobs', jobPath);
     recordMatch(d.design_file_url, 'cncJobs', jobPath);
+    if (Array.isArray(d.job_images)) {
+      for (const img of d.job_images) {
+        if (img && typeof img === 'object') {
+          const imgObj = img as Record<string, unknown>;
+          recordMatch(imgObj.storagePath, 'cncJobs', jobPath);
+          recordMatch(imgObj.imageUrl, 'cncJobs', jobPath);
+        }
+      }
+    }
 
     subFilePromises.push(
       getDocs(collection(firestore, 'cncJobs', jobDoc.id, 'programFiles')).then((pfSnap) => {
