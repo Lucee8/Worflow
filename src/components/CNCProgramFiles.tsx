@@ -809,7 +809,7 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                           type="button"
                           onClick={() => {
                             navigator.clipboard?.writeText(
-                              "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /cnc-programs/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /{allPaths=**} {\n      allow read, write: if false;\n    }\n  }\n}"
+                              "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /cnc-programs/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /cnc-job-images/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /{allPaths=**} {\n      allow read, write: if false;\n    }\n  }\n}"
                             );
                             setCopiedRules(true);
                             setTimeout(() => setCopiedRules(false), 2500);

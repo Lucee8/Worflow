@@ -5,9 +5,11 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { CNCJobImage, User } from '../types';
+import { auth } from '../db/firebase';
 import { validateCNCJobImageFile } from '../db/firebaseStorage';
 import {
   AlertCircle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
@@ -92,6 +94,7 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const [copiedRules, setCopiedRules] = useState(false);
 
   const isRoleAuthorized = Boolean(
     currentUser &&
@@ -254,22 +257,72 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
 
       {/* Inline Validation / Upload Error */}
       {activeError && (
-        <div className="flex items-start justify-between gap-2 text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-2">
-          <div className="flex items-start gap-1.5">
-            <AlertCircle size={13} className="text-rose-600 shrink-0 mt-0.5" />
-            <span className="leading-snug">{activeError}</span>
+        <div className="space-y-2 text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-1.5">
+              <AlertCircle size={13} className="text-rose-600 shrink-0 mt-0.5" />
+              <span className="leading-snug">{activeError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setValidationError(null);
+                onClearError?.();
+              }}
+              className="text-rose-400 hover:text-rose-700 p-0.5 rounded cursor-pointer shrink-0"
+              aria-label="Dismiss image error"
+            >
+              <X size={12} />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setValidationError(null);
-              onClearError?.();
-            }}
-            className="text-rose-400 hover:text-rose-700 p-0.5 rounded cursor-pointer shrink-0"
-            aria-label="Dismiss image error"
-          >
-            <X size={12} />
-          </button>
+
+          {activeError.includes('storage/unauthorized') && auth.currentUser && (
+            <div className="space-y-1.5 text-[10px] text-stone-700 font-normal pt-1.5 border-t border-rose-200/80">
+              <p className="font-semibold text-rose-900 leading-tight">
+                Signed in as{' '}
+                <span className="font-mono font-bold text-stone-900">
+                  {auth.currentUser.email || auth.currentUser.uid}
+                </span>
+                , but Firebase Storage Rules for bucket{' '}
+                <code className="bg-stone-100 px-1 py-0.5 rounded font-mono text-rose-900">
+                  myworkshop-orderflow.firebasestorage.app
+                </code>{' '}
+                must be published to permit uploads to{' '}
+                <code className="bg-stone-100 px-1 py-0.5 rounded font-mono text-rose-900">
+                  cnc-job-images/
+                </code>
+                .
+              </p>
+              <div className="flex items-center gap-2 flex-wrap pt-0.5">
+                <a
+                  href="https://console.firebase.google.com/project/myworkshop-orderflow/storage/rules"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-lg text-[10px] font-bold shadow-2xs transition"
+                >
+                  <ExternalLink size={10} />
+                  <span>Open Firebase Storage Rules</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(
+                      "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /cnc-programs/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /cnc-job-images/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /{allPaths=**} {\n      allow read, write: if false;\n    }\n  }\n}"
+                    );
+                    setCopiedRules(true);
+                    setTimeout(() => setCopiedRules(false), 2500);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 bg-white hover:bg-stone-100 border border-stone-300 text-stone-700 rounded-lg text-[10px] font-bold transition shadow-2xs cursor-pointer"
+                >
+                  <CheckCircle2
+                    size={10}
+                    className={copiedRules ? 'text-emerald-600' : 'text-stone-400'}
+                  />
+                  <span>{copiedRules ? 'Rules Copied!' : 'Copy Storage Rules'}</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
