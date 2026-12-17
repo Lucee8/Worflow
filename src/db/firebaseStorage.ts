@@ -9,6 +9,8 @@ import {
   uploadBytesResumable,
   getDownloadURL,
   deleteObject,
+  listAll,
+  getMetadata,
   UploadTask,
 } from 'firebase/storage';
 
@@ -576,6 +578,82 @@ export function uploadCNCJobImage(
       reject(new Error(diagnoseStorageError(err)));
     }
   });
+}
+
+/**
+ * Lists CNC job images already uploaded to Firebase Storage under cnc-job-images/{jobId}/
+ * (used to recover/display images if an earlier upload succeeded before Firestore saved).
+ */
+export async function listCNCJobImagesFromStorage(
+  jobId: string
+): Promise<CNCJobImageUploadResult[]> {
+  if (!auth.currentUser || !jobId) return [];
+  const safeJobId = jobId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const folderRef = ref(storage, `cnc-job-images/${safeJobId}`);
+
+  try {
+    const listed = await listAll(folderRef);
+    const items = listed.items.slice(0, 20);
+    const resolved = await Promise.all(
+      items.map(async (itemRef, idx): Promise<CNCJobImageUploadResult | null> => {
+        try {
+          const [imageUrl, meta] = await Promise.all([
+            getDownloadURL(itemRef),
+            getMetadata(itemRef).catch(() => null),
+          ]);
+          const rawName = itemRef.name || '';
+          const matchPrefix = rawName.match(/^(img_[a-zA-Z0-9_-]+)_(.+)$/);
+          const fileName =
+            meta?.customMetadata?.originalName ||
+            (matchPrefix ? matchPrefix[2] : rawName) ||
+            `job_image_${idx + 1}.jpg`;
+          const lower = fileName.toLowerCase();
+          if (!SUPPORTED_JOB_IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+            return null;
+          }
+          const imageId =
+            meta?.customMetadata?.imageId ||
+            (matchPrefix ? matchPrefix[1] : `img_rec_${idx}`);
+          const sizeFromMeta = meta?.customMetadata?.fileSize
+            ? Number(meta.customMetadata.fileSize)
+            : undefined;
+          const size = Number.isFinite(sizeFromMeta)
+            ? Number(sizeFromMeta)
+            : Number(meta?.size || 0);
+          const contentType =
+            meta?.contentType ||
+            (lower.endsWith('.png')
+              ? 'image/png'
+              : lower.endsWith('.webp')
+              ? 'image/webp'
+              : 'image/jpeg');
+          const uploadedAt =
+            meta?.customMetadata?.uploadedAt ||
+            meta?.timeCreated ||
+            new Date().toISOString();
+
+          return {
+            id: imageId,
+            fileName,
+            contentType,
+            storagePath: itemRef.fullPath,
+            imageUrl,
+            size,
+            uploadedAt,
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    return resolved
+      .filter((item): item is CNCJobImageUploadResult => item !== null)
+      .sort((a, b) => a.uploadedAt.localeCompare(b.uploadedAt));
+  } catch (err) {
+    console.warn('[Firebase Storage] Could not list cnc-job-images folder:', err);
+    return [];
+  }
 }
 
 /**

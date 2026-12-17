@@ -29,6 +29,7 @@ import {
   validateCNCProgramFile,
   uploadCNCJobImage,
   deleteCNCJobImageFromStorage,
+  listCNCJobImagesFromStorage,
   UploadProgressInfo
 } from '../db/firebaseStorage';
 import type { UploadTask } from 'firebase/storage';
@@ -459,6 +460,7 @@ export default function CNCWorkshopTab({
   const [jobImageUploadError, setJobImageUploadError] = useState<string | null>(null);
   const [isSavingJobForm, setIsSavingJobForm] = useState(false);
   const pendingJobImagesRef = useRef<StagedCNCJobImage[]>([]);
+  const activeEditJobIdRef = useRef<string | null>(null);
   const [queuePreviewImagesState, setQueuePreviewImagesState] = useState<{
     jobTitle: string;
     subtitle: string;
@@ -489,6 +491,7 @@ export default function CNCWorkshopTab({
 
   const handleCloseJobModal = () => {
     if (isSavingJobForm) return;
+    activeEditJobIdRef.current = null;
     revokePendingImageUrls(pendingJobImagesRef.current);
     setPendingJobImages([]);
     setRemovedJobImages([]);
@@ -1328,6 +1331,7 @@ export default function CNCWorkshopTab({
     setJobFormError(null);
     setWorkshopActionBanner(null);
     setStagedProgramFiles([]);
+    activeEditJobIdRef.current = null;
     revokePendingImageUrls(pendingJobImagesRef.current);
     setExistingJobImages([]);
     setPendingJobImages([]);
@@ -1438,12 +1442,37 @@ export default function CNCWorkshopTab({
     setEditingJob(job);
     setJobFormError(null);
     setStagedProgramFiles([]);
+    activeEditJobIdRef.current = job.id;
     revokePendingImageUrls(pendingJobImagesRef.current);
-    setExistingJobImages(Array.isArray(job.job_images) ? job.job_images : []);
+    const savedImages = Array.isArray(job.job_images) ? job.job_images : [];
+    setExistingJobImages(savedImages);
     setPendingJobImages([]);
     setRemovedJobImages([]);
     setJobImageUploadError(null);
     setIsSavingJobForm(false);
+
+    if (!Array.isArray(job.job_images)) {
+      listCNCJobImagesFromStorage(job.id)
+        .then((recovered) => {
+          if (activeEditJobIdRef.current !== job.id || recovered.length === 0) return;
+          setExistingJobImages((prev) => {
+            const seenPaths = new Set(prev.map((p) => p.storagePath));
+            const additions: CNCJobImage[] = recovered
+              .filter((img) => !seenPaths.has(img.storagePath))
+              .map((img) => ({
+                id: img.id,
+                fileName: img.fileName,
+                contentType: img.contentType,
+                storagePath: img.storagePath,
+                imageUrl: img.imageUrl,
+                size: img.size,
+                uploadedAt: img.uploadedAt,
+              }));
+            return additions.length > 0 ? [...prev, ...additions] : prev;
+          });
+        })
+        .catch(() => {});
+    }
     const linkedOrder = orders.find(o => o.id === job.order_id);
     setSelectedOrderForJob(linkedOrder || null);
     setFileUploadError(null);
