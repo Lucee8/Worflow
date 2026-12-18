@@ -4,27 +4,204 @@
  */
 
 import { httpsCallable } from 'firebase/functions';
-import { functions } from './firebase';
+import {
+  signInWithCustomToken,
+  signInWithEmailAndPassword,
+  type UserCredential,
+} from 'firebase/auth';
+import { auth, authPersistenceReady, functions } from './firebase';
+import { normalizeLoginId, toInternalStaffAuthEmail } from './loginIdUtils';
 
 export interface SetStaffLoginPasswordResponse {
   ok: true;
   userId: string;
   uid: string;
   email: string;
+  loginId?: string;
   action: 'updated_existing_uid' | 'created_new_uid';
   preservedGoogleProvider: boolean;
 }
 
+export interface AuthenticateWithLoginIdResponse {
+  ok: true;
+  customToken: string;
+  uid: string;
+  userId: string;
+}
+
 export async function setStaffLoginPasswordRemote(params: {
   userId: string;
-  newPassword: string;
+  loginId?: string;
+  newPassword?: string;
 }): Promise<SetStaffLoginPasswordResponse> {
   const fn = httpsCallable<
-    { userId: string; newPassword: string },
+    { userId: string; loginId?: string; newPassword?: string },
     SetStaffLoginPasswordResponse
   >(functions, 'setStaffLoginPassword');
   const res = await fn(params);
   return res.data;
+}
+
+export async function authenticateWithLoginIdRemote(params: {
+  loginId: string;
+  password: string;
+}): Promise<AuthenticateWithLoginIdResponse> {
+  const fn = httpsCallable<
+    { loginId: string; password: string },
+    AuthenticateWithLoginIdResponse
+  >(functions, 'authenticateWithLoginId');
+  const res = await fn(params);
+  return res.data;
+}
+
+function isUndeployedFunctionError(error: unknown): boolean {
+  const rawCode =
+    typeof (error as { code?: unknown })?.code === 'string'
+      ? (error as { code: string }).code.trim().toLowerCase()
+      : '';
+  const code = rawCode.startsWith('functions/') ? rawCode.slice('functions/'.length) : rawCode;
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+
+  if (code === 'not-found' || code === 'unimplemented') return true;
+  if (
+    code === 'internal' &&
+    (!msg || msg === 'internal' || msg.includes('cors') || msg.includes('404') || msg.includes('not found'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Authenticates a user strictly via User ID + Password using Firebase Authentication.
+ * - Primary path: resolves User ID on the server via `authenticateWithLoginId` (no email exposure)
+ *   and signs in with the returned Firebase Custom Token while preserving UID and persistence.
+ * - Pre-deployment fallback: if `authenticateWithLoginId` Cloud Function is not yet deployed,
+ *   attempts Firebase Email/Password using deterministic internal staff identifier (or legacy
+ *   email during migration) without querying Firestore or exposing user emails.
+ */
+export async function signInWithUserIdAndPassword(
+  rawLoginId: string,
+  password: string
+): Promise<UserCredential> {
+  const cleanLoginId = normalizeLoginId(rawLoginId);
+  if (!cleanLoginId) {
+    const err = new Error('Please enter your assigned User ID.') as Error & { code: string };
+    err.code = 'auth/invalid-login-id';
+    throw err;
+  }
+  if (!password) {
+    const err = new Error('Please enter your password.') as Error & { code: string };
+    err.code = 'auth/missing-password';
+    throw err;
+  }
+
+  await authPersistenceReady;
+
+  try {
+    const remote = await authenticateWithLoginIdRemote({
+      loginId: cleanLoginId,
+      password,
+    });
+    return await signInWithCustomToken(auth, remote.customToken);
+  } catch (remoteErr: unknown) {
+    if (!isUndeployedFunctionError(remoteErr)) {
+      throw remoteErr;
+    }
+
+    // Cloud Function not deployed yet: use deterministic internal identifier (never queries /users)
+    const fallbackAuthEmail = cleanLoginId.includes('@')
+      ? cleanLoginId
+      : toInternalStaffAuthEmail(cleanLoginId);
+    return await signInWithEmailAndPassword(auth, fallbackAuthEmail, password);
+  }
+}
+
+export function formatUserIdSignInError(error: unknown): {
+  message: string;
+  isAccessDenied: boolean;
+} {
+  const rawCode =
+    typeof (error as { code?: unknown })?.code === 'string'
+      ? (error as { code: string }).code.trim().toLowerCase()
+      : '';
+  const code = rawCode.startsWith('functions/') ? rawCode.slice('functions/'.length) : rawCode;
+  const rawMsg =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof (error as { message?: unknown })?.message === 'string'
+      ? (error as { message: string }).message.trim()
+      : '';
+  const lowerMsg = rawMsg.toLowerCase();
+
+  if (code === 'auth/invalid-login-id') {
+    return { message: 'Please enter your assigned User ID.', isAccessDenied: false };
+  }
+  if (code === 'auth/missing-password') {
+    return { message: 'Please enter your password.', isAccessDenied: false };
+  }
+  if (code === 'permission-denied' || code === 'auth/user-disabled') {
+    return {
+      message:
+        rawMsg && !rawMsg.includes('PERMISSION_DENIED') && !rawMsg.includes('projects/')
+          ? rawMsg
+          : 'Access denied: Your account is currently inactive or disabled. Contact an Administrator.',
+      isAccessDenied: true,
+    };
+  }
+  if (
+    code === 'unauthenticated' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/invalid-credential' ||
+    code === 'auth/user-not-found' ||
+    code === 'auth/invalid-email'
+  ) {
+    return {
+      message:
+        'Invalid User ID or password. Please verify your credentials or contact your Super Admin.',
+      isAccessDenied: false,
+    };
+  }
+  if (code === 'resource-exhausted' || code === 'auth/too-many-requests') {
+    return {
+      message:
+        'Too many unsuccessful login attempts. Please wait a few minutes before trying again.',
+      isAccessDenied: false,
+    };
+  }
+  if (code === 'failed-precondition') {
+    return {
+      message:
+        rawMsg || 'Authentication service requires configuration. Contact your Super Admin.',
+      isAccessDenied: false,
+    };
+  }
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'auth/network-request-failed' ||
+    lowerMsg.includes('network') ||
+    lowerMsg.includes('failed to fetch') ||
+    lowerMsg.includes('offline')
+  ) {
+    return {
+      message:
+        'Unable to reach the authentication service. Please check your internet connection and try again.',
+      isAccessDenied: false,
+    };
+  }
+  if (code === 'auth/operation-not-allowed' || lowerMsg.includes('operation-not-allowed')) {
+    return {
+      message:
+        'Firebase Email/Password authentication provider is disabled. Enable it in Firebase Console → Authentication → Sign-in method.',
+      isAccessDenied: false,
+    };
+  }
+
+  return {
+    message: 'Sign-in could not be completed. Please verify your User ID and password and try again.',
+    isAccessDenied: false,
+  };
 }
 
 /**
@@ -54,27 +231,34 @@ export function formatStaffPasswordUpdateError(error: unknown): string {
   }
 
   if (code === 'permission-denied') {
-    return 'Permission denied. Only an active Super Admin can assign or reset staff login passwords.';
+    return 'Permission denied. Only an active Super Admin can assign or reset staff login credentials.';
+  }
+
+  if (code === 'already-exists') {
+    return rawMessage || 'This Login ID is already assigned to another staff account. Choose a unique Login ID.';
   }
 
   if (code === 'invalid-argument') {
+    if (lowerMessage.includes('login id')) {
+      return 'Invalid Login ID. Use 3 to 64 characters (letters, numbers, dots, underscores, or hyphens).';
+    }
     if (lowerMessage.includes('password')) {
       return 'Invalid password. Enter 8 to 128 characters and avoid blank spaces.';
     }
     if (lowerMessage.includes('user id') || lowerMessage.includes('userid')) {
       return 'Invalid staff account selected. Please reopen this user and try again.';
     }
-    return 'Invalid input provided. Please check the password (8 to 128 characters) and user details, then try again.';
+    return 'Invalid input provided. Please check the Login ID and password (8 to 128 characters), then try again.';
   }
 
   if (code === 'failed-precondition') {
     if (lowerMessage.includes('@example.com') || lowerMessage.includes('placeholder')) {
-      return 'Placeholder @example.com emails cannot be assigned a login password. Please update to a real email address first.';
+      return 'Placeholder @example.com emails cannot be assigned a login password. Assign a Login ID or update the email first.';
     }
-    if (lowerMessage.includes('email')) {
-      return 'A valid email address is required on this staff profile before assigning a login password.';
+    if (lowerMessage.includes('email') || lowerMessage.includes('login id')) {
+      return 'Assign a valid Login ID (or email address) on this staff profile before provisioning credentials.';
     }
-    return 'This account is not ready for password assignment. Please check the staff profile details and try again.';
+    return 'This account is not ready for credential assignment. Please check the staff profile details and try again.';
   }
 
   if (code === 'not-found') {

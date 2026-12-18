@@ -3,7 +3,7 @@
    * SPDX-License-Identifier: Apache-2.0
    */
 
-  import { CNCJob, CNCMachineTimeSession, User, UserRole } from '../types';
+  import { CNCJob, CNCMachineTimeSession, CNCMachineTimeSessionStatus, User, UserRole } from '../types';
   import { getKolkataDateString, parseDateTimestampMs, shiftYMD } from './DateRangeFilter';
 
   export const CNC_MACHINES = ['Small', 'Big'] as const;
@@ -256,8 +256,12 @@
     return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
   }
 
+  export const CNC_SESSION_RUNNING_LABEL = 'Running – Stop Time Pending';
+  export const CNC_SESSION_COMPLETED_LABEL = 'Completed';
+
   export interface RunningTimeResult {
     isValid: boolean;
+    status: 'running' | 'completed' | 'invalid';
     formatted: string;
     minutes: number;
     isOvernight: boolean;
@@ -265,34 +269,73 @@
   }
 
   /**
-   * Calculates CNC Machine Running Time in HH:MM from 24-hour Start Time and Stop Time.
-   * Supports same-day (Stop > Start) and overnight shifts (Stop < Start when isOvernight=true).
+   * Calculates CNC Machine Running Time in HH:MM from 24-hour Start Time and optional Stop Time.
+   * - When only Start Time is entered (Stop Time empty), marks session valid with status='running'
+   *   ("Running – Stop Time Pending") and contributes 0 completed minutes.
+   * - Supports same-day (Stop > Start) and overnight shifts (Stop < Start when isOvernight=true).
    */
   export function calculateMachineRunningTime(
     startTime?: string | null,
     stopTime?: string | null,
     isOvernight = false
   ): RunningTimeResult {
-    const start = (startTime || '').trim();
-    const stop = (stopTime || '').trim();
+    const startRaw = (startTime || '').trim();
+    const stopRaw = (stopTime || '').trim();
 
-    if (!start || !stop) {
+    if (!startRaw && !stopRaw) {
       return {
         isValid: false,
+        status: 'invalid',
         formatted: '',
         minutes: 0,
         isOvernight,
-        error: 'Start Time and Stop Time are required.',
+        error: 'Start Time is required.',
       };
     }
 
-    if (!isValid24HourTime(start) || !isValid24HourTime(stop)) {
+    if (!startRaw && stopRaw) {
       return {
         isValid: false,
+        status: 'invalid',
         formatted: '',
         minutes: 0,
         isOvernight,
-        error: 'Select valid Start Time and Stop Time values.',
+        error: 'Start Time is required when Stop Time is entered.',
+      };
+    }
+
+    const start = normalize24HourTimeInput(startRaw);
+    if (!isValid24HourTime(start)) {
+      return {
+        isValid: false,
+        status: 'invalid',
+        formatted: '',
+        minutes: 0,
+        isOvernight,
+        error: 'Select a valid Start Time value.',
+      };
+    }
+
+    // Start Time present & valid, Stop Time still pending
+    if (!stopRaw) {
+      return {
+        isValid: true,
+        status: 'running',
+        formatted: '',
+        minutes: 0,
+        isOvernight: Boolean(isOvernight),
+      };
+    }
+
+    const stop = normalize24HourTimeInput(stopRaw);
+    if (!isValid24HourTime(stop)) {
+      return {
+        isValid: false,
+        status: 'invalid',
+        formatted: '',
+        minutes: 0,
+        isOvernight,
+        error: 'Select a valid Stop Time value.',
       };
     }
 
@@ -302,6 +345,7 @@
     if (startMins === stopMins) {
       return {
         isValid: false,
+        status: 'invalid',
         formatted: '',
         minutes: 0,
         isOvernight,
@@ -318,6 +362,7 @@
         const stopDisplay = format24HourTo12HourDisplay(stop) || stop;
         return {
           isValid: false,
+          status: 'invalid',
           formatted: '',
           minutes: 0,
           isOvernight: false,
@@ -329,6 +374,7 @@
 
     return {
       isValid: true,
+      status: 'completed',
       formatted: formatMinutesToHHMM(diffMinutes),
       minutes: diffMinutes,
       isOvernight: stopMins < startMins ? true : isOvernight,
@@ -341,6 +387,7 @@
     start_time: string;
     stop_time: string;
     is_overnight: boolean;
+    status?: CNCMachineTimeSessionStatus;
   }
 
   export interface EvaluatedTimeSession extends TimeSessionDraft {
@@ -353,9 +400,50 @@
     validSessions: CNCMachineTimeSession[];
     totalMinutes: number;
     totalFormatted: string;
+    completedCount: number;
+    pendingCount: number;
+    hasPendingSessions: boolean;
     allValid: boolean;
     hasAnyInput: boolean;
     error?: string;
+  }
+
+  export function isTimeSessionUnfinished(
+    session?: Partial<CNCMachineTimeSession | TimeSessionDraft> | null
+  ): boolean {
+    if (!session) return false;
+    const raw = session as Partial<CNCMachineTimeSession> & {
+      is_cancelled?: boolean;
+      cancelled?: boolean;
+      is_deleted?: boolean;
+      deleted_at?: unknown;
+    };
+    if (raw.is_cancelled || raw.cancelled || raw.is_deleted || Boolean(raw.deleted_at)) {
+      return false;
+    }
+    const startRaw = (session.start_time || '').trim();
+    const stopRaw = (session.stop_time || '').trim();
+    if (startRaw && !stopRaw) {
+      return isValid24HourTime(normalize24HourTimeInput(startRaw));
+    }
+    if (session.status === 'running') {
+      return !stopRaw || !isValid24HourTime(normalize24HourTimeInput(stopRaw));
+    }
+    return false;
+  }
+
+  export function resolveTimeSessionStatus(
+    session?: Partial<CNCMachineTimeSession | TimeSessionDraft> | null
+  ): CNCMachineTimeSessionStatus {
+    return isTimeSessionUnfinished(session) ? 'running' : 'completed';
+  }
+
+  export function getTimeSessionStatusLabel(
+    session?: Partial<CNCMachineTimeSession | TimeSessionDraft> | null
+  ): string {
+    return resolveTimeSessionStatus(session) === 'running'
+      ? CNC_SESSION_RUNNING_LABEL
+      : CNC_SESSION_COMPLETED_LABEL;
   }
 
   export function createEmptyTimeSession(id?: string): TimeSessionDraft {
@@ -364,27 +452,39 @@
       start_time: '',
       stop_time: '',
       is_overnight: false,
+      status: 'running',
     };
   }
 
   export function normalizeJobTimeSessions(job?: Partial<CNCJob> | null): TimeSessionDraft[] {
     if (Array.isArray(job?.time_sessions) && job.time_sessions.length > 0) {
-      return job.time_sessions.map((s, idx) => ({
-        id: (s?.id || '').trim() || `session_${idx + 1}`,
-        session_date: s?.session_date ? s.session_date.trim() : undefined,
-        start_time: (s?.start_time || '').trim(),
-        stop_time: (s?.stop_time || '').trim(),
-        is_overnight: Boolean(s?.is_overnight),
-      }));
+      return job.time_sessions.map((s, idx) => {
+        const start_time = (s?.start_time || '').trim();
+        const stop_time = (s?.stop_time || '').trim();
+        return {
+          id: (s?.id || '').trim() || `session_${idx + 1}`,
+          session_date: s?.session_date ? s.session_date.trim() : undefined,
+          start_time,
+          stop_time,
+          is_overnight: Boolean(s?.is_overnight),
+          status:
+            s?.status === 'running' || (Boolean(start_time) && !stop_time)
+              ? 'running'
+              : 'completed',
+        };
+      });
     }
     if ((job?.start_time || '').trim() || (job?.stop_time || '').trim()) {
+      const start_time = (job?.start_time || '').trim();
+      const stop_time = (job?.stop_time || '').trim();
       return [
         {
           id: 'session_1',
           session_date: job?.job_date ? job.job_date.trim() : undefined,
-          start_time: (job?.start_time || '').trim(),
-          stop_time: (job?.stop_time || '').trim(),
+          start_time,
+          stop_time,
           is_overnight: Boolean(job?.is_overnight),
+          status: Boolean(start_time) && !stop_time ? 'running' : 'completed',
         },
       ];
     }
@@ -393,15 +493,19 @@
 
   export function evaluateTimeSessions(sessions: TimeSessionDraft[]): MultiSessionEvaluation {
     const safeSessions = sessions.length > 0 ? sessions : [createEmptyTimeSession('session_1')];
-    const evaluated: EvaluatedTimeSession[] = safeSessions.map((session, index) => ({
-      ...session,
-      index,
-      result: calculateMachineRunningTime(
+    const evaluated: EvaluatedTimeSession[] = safeSessions.map((session, index) => {
+      const result = calculateMachineRunningTime(
         session.start_time,
         session.stop_time,
         Boolean(session.is_overnight)
-      ),
-    }));
+      );
+      return {
+        ...session,
+        status: result.status === 'completed' ? 'completed' : 'running',
+        index,
+        result,
+      };
+    });
 
     const hasAnyInput = evaluated.some(
       (s) => Boolean(s.start_time.trim()) || Boolean(s.stop_time.trim())
@@ -409,25 +513,45 @@
 
     const validSessions: CNCMachineTimeSession[] = [];
     let totalMinutes = 0;
+    let completedCount = 0;
+    let pendingCount = 0;
     let firstError: string | undefined;
 
     evaluated.forEach((item) => {
       if (item.result.isValid) {
-        totalMinutes += item.result.minutes;
-        validSessions.push({
-          id: item.id,
-          ...(item.session_date && /^\d{4}-\d{2}-\d{2}$/.test(item.session_date.trim())
+        const sessionDateField =
+          item.session_date && /^\d{4}-\d{2}-\d{2}$/.test(item.session_date.trim())
             ? { session_date: item.session_date.trim() }
-            : {}),
-          start_time: normalize24HourTimeInput(item.start_time),
-          stop_time: normalize24HourTimeInput(item.stop_time),
-          running_time: item.result.formatted,
-          duration_minutes: item.result.minutes,
-          is_overnight: item.result.isOvernight,
-        });
+            : {};
+        if (item.result.status === 'running') {
+          pendingCount += 1;
+          validSessions.push({
+            id: item.id,
+            ...sessionDateField,
+            start_time: normalize24HourTimeInput(item.start_time),
+            stop_time: '',
+            running_time: '',
+            duration_minutes: 0,
+            is_overnight: Boolean(item.is_overnight),
+            status: 'running',
+          });
+        } else {
+          completedCount += 1;
+          totalMinutes += item.result.minutes;
+          validSessions.push({
+            id: item.id,
+            ...sessionDateField,
+            start_time: normalize24HourTimeInput(item.start_time),
+            stop_time: normalize24HourTimeInput(item.stop_time),
+            running_time: item.result.formatted,
+            duration_minutes: item.result.minutes,
+            is_overnight: item.result.isOvernight,
+            status: 'completed',
+          });
+        }
       } else if (!firstError) {
         const prefix = evaluated.length > 1 ? `Session ${item.index + 1}: ` : '';
-        firstError = `${prefix}${item.result.error || 'Select valid Start Time and Stop Time values.'}`;
+        firstError = `${prefix}${item.result.error || 'Select a valid Start Time value.'}`;
       }
     });
 
@@ -438,6 +562,9 @@
       validSessions,
       totalMinutes,
       totalFormatted: formatMinutesToHHMM(totalMinutes),
+      completedCount,
+      pendingCount,
+      hasPendingSessions: pendingCount > 0,
       allValid,
       hasAnyInput,
       error: allValid ? undefined : firstError,
@@ -562,8 +689,23 @@
     return false;
   }
 
+  export function hasJobPendingRunningSession(job?: Partial<CNCJob> | null): boolean {
+    if (!job || job.is_deleted || Boolean(job.deleted_at) || isCancelledCNCStatus(job.status)) {
+      return false;
+    }
+    if (Array.isArray(job.time_sessions) && job.time_sessions.length > 0) {
+      return job.time_sessions.some(
+        (s) => !isInvalidOrCancelledSession(s) && isTimeSessionUnfinished(s)
+      );
+    }
+    const startRaw = (job.start_time || '').trim();
+    const stopRaw = (job.stop_time || '').trim();
+    return Boolean(startRaw) && !stopRaw && isValid24HourTime(normalize24HourTimeInput(startRaw));
+  }
+
   /**
-   * Resolves numeric machine running minutes from time_sessions, machine_running_time, or legacy run_time_minutes.
+   * Resolves numeric completed machine running minutes from time_sessions, machine_running_time, or legacy run_time_minutes.
+   * Strictly excludes unfinished ("Running – Stop Time Pending") sessions.
    */
   export function getJobRunningMinutes(job: CNCJob): number {
     if (!job || job.is_deleted || Boolean(job.deleted_at) || isCancelledCNCStatus(job.status)) {
@@ -573,7 +715,7 @@
       const seenSessionIds = new Set<string>();
       let sum = 0;
       for (const s of job.time_sessions) {
-        if (isInvalidOrCancelledSession(s)) continue;
+        if (isInvalidOrCancelledSession(s) || isTimeSessionUnfinished(s)) continue;
         const sessionId = typeof s.id === 'string' ? s.id.trim() : '';
         if (sessionId) {
           if (seenSessionIds.has(sessionId)) continue;
@@ -586,11 +728,14 @@
         if (startM !== null && stopM !== null && startM !== stopM) {
           const span = s.is_overnight || stopM < startM ? 1440 - startM + stopM : stopM - startM;
           sum += Math.max(0, Math.round(span));
-        } else if (!s.start_time && !s.stop_time) {
+        } else if (!s.start_time && !s.stop_time && s.status !== 'running') {
           sum += Math.max(0, Math.round(Number(s.duration_minutes) || 0));
         }
       }
       return sum;
+    }
+    if ((job.start_time || '').trim() && !(job.stop_time || '').trim()) {
+      return 0;
     }
     if (job.machine_running_time) {
       const match = job.machine_running_time.trim().match(/^(\d+):([0-5]\d)$/);
@@ -707,7 +852,7 @@
     if (Array.isArray(job.time_sessions) && job.time_sessions.length > 0) {
       const seenSessionIds = new Set<string>();
       for (const session of job.time_sessions) {
-        if (isInvalidOrCancelledSession(session)) continue;
+        if (isInvalidOrCancelledSession(session) || isTimeSessionUnfinished(session)) continue;
         const sessionId = typeof session.id === 'string' ? session.id.trim() : '';
         if (sessionId) {
           if (seenSessionIds.has(sessionId)) continue;
@@ -731,6 +876,10 @@
     if (!jobBaseYMD) return slices;
 
     if (job.start_time || job.stop_time) {
+      // Unfinished Start-Time-only job must contribute 0 completed minutes
+      if ((job.start_time || '').trim() && !(job.stop_time || '').trim()) {
+        return slices;
+      }
       const allocatedLegacyInterval = allocateIntervalMinutesByISTDate(
         slices,
         jobBaseYMD,
@@ -786,15 +935,16 @@
   }
 
   /**
-   * Returns HH:MM string for display in queue, dashboard, and reports (with multi-session and legacy minute fallback).
+   * Returns HH:MM string for completed display in queue, dashboard, and reports,
+   * or 'Running – Pending' when a job only has active pending session(s).
    */
   export function getJobRunningTimeDisplay(job: CNCJob): string {
-    if (job.machine_running_time && /^\d+:[0-5]\d$/.test(job.machine_running_time.trim())) {
-      return job.machine_running_time.trim();
-    }
     const mins = getJobRunningMinutes(job);
     if (mins > 0) {
       return formatMinutesToHHMM(mins);
+    }
+    if (hasJobPendingRunningSession(job)) {
+      return 'Running – Pending';
     }
     return '—';
   }
@@ -1184,7 +1334,44 @@
     // 7. Bounded arrays
     if ('time_sessions' in out) {
       if (Array.isArray(out.time_sessions)) {
-        out.time_sessions = stripNullsAndUndefinedDeep(out.time_sessions.slice(0, 50));
+        const sanitizedSessions = out.time_sessions
+          .slice(0, 50)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((rawSession, idx) => {
+            const id = coerceBoundedString(rawSession.id, 128) || `session_${idx + 1}`;
+            const sessionDateRaw = coerceBoundedString(rawSession.session_date, 32);
+            const session_date =
+              sessionDateRaw && /^\d{4}-\d{2}-\d{2}$/.test(sessionDateRaw)
+                ? sessionDateRaw
+                : undefined;
+            const startRaw = typeof rawSession.start_time === 'string' ? rawSession.start_time.trim() : '';
+            const stopRaw = typeof rawSession.stop_time === 'string' ? rawSession.stop_time.trim() : '';
+            const start_time = startRaw ? normalize24HourTimeInput(startRaw) : '';
+            const stop_time = stopRaw ? normalize24HourTimeInput(stopRaw) : '';
+            const is_overnight = Boolean(rawSession.is_overnight);
+            const isRunningPending =
+              Boolean(start_time && isValid24HourTime(start_time) && !stop_time) ||
+              (rawSession.status === 'running' && !stop_time);
+            const duration_minutes = isRunningPending
+              ? 0
+              : coerceFiniteNumber(rawSession.duration_minutes, 0, 100000) ?? 0;
+            const running_time = isRunningPending
+              ? ''
+              : coerceBoundedString(rawSession.running_time, 16) || '';
+            const status: CNCMachineTimeSessionStatus = isRunningPending ? 'running' : 'completed';
+
+            return {
+              id,
+              ...(session_date ? { session_date } : {}),
+              start_time,
+              stop_time: isRunningPending ? '' : stop_time,
+              running_time,
+              duration_minutes,
+              is_overnight,
+              status,
+            };
+          });
+        out.time_sessions = sanitizedSessions;
       } else {
         delete out.time_sessions;
       }

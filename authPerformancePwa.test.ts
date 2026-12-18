@@ -197,9 +197,46 @@ test('resolveTabFromLocation preserves direct URL paths and query tabs on refres
   assert.equal(resolveTabFromLocation('/', ''), null);
 });
 
-test('findMatchingLocalStaffUser matches by auth_uid or case-insensitive email', () => {
-  const matched = findMatchingLocalStaffUser([ACTIVE_MANAGER], 'uid_x', 'YOGESH@GMAIL.COM');
-  assert.equal(matched?.id, ACTIVE_MANAGER.id);
+test('findMatchingLocalStaffUser matches by auth_uid, login_id_normalized, or case-insensitive email', () => {
+  const matchedByEmail = findMatchingLocalStaffUser([ACTIVE_MANAGER], 'uid_x', 'YOGESH@GMAIL.COM');
+  assert.equal(matchedByEmail?.id, ACTIVE_MANAGER.id);
+
+  const staffWithLoginId: User = {
+    ...ACTIVE_MANAGER,
+    id: 'user_swapnil_op',
+    login_id: 'Swapnil.CNC',
+    login_id_normalized: 'swapnil.cnc',
+    email: 'swapnil.cnc@staff.bhisesworkshop.local',
+  };
+  const matchedBySyntheticLoginId = findMatchingLocalStaffUser(
+    [staffWithLoginId],
+    'uid_new_device',
+    'swapnil.cnc@staff.bhisesworkshop.local'
+  );
+  assert.equal(matchedBySyntheticLoginId?.id, staffWithLoginId.id);
+});
+
+test('resolvePersistedStaffSession masks internal synthetic auth domain in denial reason', async () => {
+  const outcome = await resolvePersistedStaffSession(
+    {
+      uid: 'uid_unlisted_internal',
+      email: 'unknown.staff@staff.bhisesworkshop.local',
+      getIdTokenResult: async () => ({ token: 'valid' }),
+    },
+    {
+      resolveFromRemote: async () => null,
+      isInvalidSessionError: isFirebaseSessionInvalidError,
+      isTransientError: isFirebaseTransientError,
+      readCachedHint: () => null,
+      localUsers: [],
+      isOnline: true,
+    }
+  );
+
+  assert.equal(outcome.status, 'unauthenticated');
+  assert.equal(outcome.shouldSignOut, true);
+  assert.equal((outcome.reason || '').includes('staff.bhisesworkshop.local'), false);
+  assert.match(outcome.reason || '', /unknown\.staff/);
 });
 
 test('getRequiredSyncCollections avoids loading all 16 collections on startup dashboard', () => {

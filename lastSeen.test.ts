@@ -134,17 +134,20 @@ test('returns Never active yet for missing, placeholder, and invalid timestamps 
   }
 });
 
-test('Google SSO login updates canonical ISO last_seen timestamp and google_linked flag', () => {
+test('User ID and password login updates canonical ISO last_seen timestamp without mutating legacy google_linked', () => {
   const loginAt = new Date('2026-12-12T13:23:00.000Z'); // 6:53 PM IST
   const { updatedUser, metadataPayload } = buildLoginSessionUser(
     SAMPLE_STAFF,
-    'firebase_uid_google',
-    'google',
+    'firebase_uid_existing',
+    'password',
     loginAt
   );
 
-  assert.equal(updatedUser.google_linked, true);
-  assert.equal(updatedUser.auth_uid, 'firebase_uid_google');
+  assert.equal(updatedUser.google_linked, false);
+  assert.equal('google_linked' in metadataPayload, false);
+  assert.equal(updatedUser.auth_uid, 'firebase_uid_existing');
+  assert.equal(updatedUser.password_configured, true);
+  assert.equal(updatedUser.activation_status, 'ACTIVE');
   assert.equal(updatedUser.last_seen, createCanonicalLastSeenTimestamp(loginAt));
   assert.equal(metadataPayload.last_seen, '2026-12-12T13:23:00.000Z');
   assert.equal(formatLastSeenIST(metadataPayload.last_seen, NOW_IST_12_DEC), 'Today, 6:53 PM');

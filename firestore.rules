@@ -105,13 +105,15 @@ service cloud.firestore {
     function isValidUserDoc(data) {
       return data.keys().hasAll(['id', 'name', 'email', 'role', 'initials', 'status'])
         && data.keys().hasOnly([
-          'id', 'auth_uid', 'name', 'email', 'role', 'initials', 'status', 'is_active',
+          'id', 'auth_uid', 'login_id', 'login_id_normalized', 'name', 'email', 'role', 'initials', 'status', 'is_active',
           'password_configured', 'activation_status', 'google_linked', 'last_seen',
           'created_at', 'created_by', 'phone', 'hourly_rate', 'notes', 'permissions'
         ])
         && isValidId(data.id)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && (!data.keys().hasAny(['login_id']) || (data.login_id is string && data.login_id.size() >= 3 && data.login_id.size() <= 64))
+        && (!data.keys().hasAny(['login_id_normalized']) || (data.login_id_normalized is string && data.login_id_normalized.size() >= 3 && data.login_id_normalized.size() <= 64))
         && data.role in [
           'super_admin', 'admin', 'manager', 'wood_tab_manager',
           'cnc_workshop', 'cnc_manager', 'cnc_operator',
@@ -133,13 +135,25 @@ service cloud.firestore {
 
     function isValidUserAuthMap(data, authUid) {
       return data.keys().hasAll(['auth_uid', 'userId', 'role', 'status'])
-        && data.keys().hasOnly(['auth_uid', 'userId', 'email', 'name', 'role', 'status', 'updated_at'])
+        && data.keys().hasOnly(['auth_uid', 'userId', 'login_id', 'email', 'name', 'role', 'status', 'updated_at'])
         && data.auth_uid == authUid
         && isValidId(data.userId)
+        && (!data.keys().hasAny(['login_id']) || (data.login_id is string && data.login_id.size() <= 64))
         && data.role is string && data.role.size() >= 2 && data.role.size() <= 40
         && data.status in ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'LOCKED']
         && (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() <= 180))
         && (!data.keys().hasAny(['name']) || (data.name is string && data.name.size() <= 120))
+        && (!data.keys().hasAny(['updated_at']) || (data.updated_at is string && data.updated_at.size() <= 64));
+    }
+
+    function isValidUserLoginId(data, loginIdHash) {
+      return data.keys().hasAll(['login_id_hash', 'login_id_normalized', 'userId'])
+        && data.keys().hasOnly(['login_id_hash', 'login_id_normalized', 'userId', 'auth_uid', 'updated_at'])
+        && data.login_id_hash == loginIdHash
+        && loginIdHash.size() == 64
+        && data.login_id_normalized is string && data.login_id_normalized.size() >= 3 && data.login_id_normalized.size() <= 64
+        && isValidId(data.userId)
+        && (!data.keys().hasAny(['auth_uid']) || (data.auth_uid is string && data.auth_uid.size() <= 128))
         && (!data.keys().hasAny(['updated_at']) || (data.updated_at is string && data.updated_at.size() <= 64));
     }
 
@@ -157,6 +171,48 @@ service cloud.firestore {
         && (!data.keys().hasAny(['password_configured']) || data.password_configured is bool)
         && (!data.keys().hasAny(['is_operator']) || data.is_operator is bool)
         && (!data.keys().hasAny(['updated_at']) || (data.updated_at is string && data.updated_at.size() <= 64));
+    }
+
+    function isValidCncJobImageItem(img) {
+      return img is map
+        && img.keys().hasAll(['id', 'fileName', 'storagePath', 'imageUrl'])
+        && img.keys().hasOnly([
+          'id', 'fileName', 'contentType', 'storagePath', 'imageUrl',
+          'size', 'uploadedAt', 'uploadedBy'
+        ])
+        && img.id is string && img.id.size() >= 1 && img.id.size() <= 128
+        && img.fileName is string && img.fileName.size() >= 1 && img.fileName.size() <= 255
+        && img.storagePath is string && img.storagePath.size() >= 16 && img.storagePath.size() <= 512 && img.storagePath[0:15] == 'cnc-job-images/'
+        && img.imageUrl is string && img.imageUrl.size() >= 1 && img.imageUrl.size() <= 2048
+        && (!img.keys().hasAny(['contentType']) || (img.contentType is string && img.contentType.size() <= 64))
+        && (!img.keys().hasAny(['size']) || (img.size is number && img.size >= 0 && img.size <= 52428800))
+        && (!img.keys().hasAny(['uploadedAt']) || (img.uploadedAt is string && img.uploadedAt.size() <= 64))
+        && (!img.keys().hasAny(['uploadedBy']) || (img.uploadedBy is string && img.uploadedBy.size() <= 120));
+    }
+
+    function isValidCncJobImageList(images) {
+      return images is list
+        && images.size() <= 20
+        && (images.size() <= 0 || isValidCncJobImageItem(images[0]))
+        && (images.size() <= 1 || isValidCncJobImageItem(images[1]))
+        && (images.size() <= 2 || isValidCncJobImageItem(images[2]))
+        && (images.size() <= 3 || isValidCncJobImageItem(images[3]))
+        && (images.size() <= 4 || isValidCncJobImageItem(images[4]))
+        && (images.size() <= 5 || isValidCncJobImageItem(images[5]))
+        && (images.size() <= 6 || isValidCncJobImageItem(images[6]))
+        && (images.size() <= 7 || isValidCncJobImageItem(images[7]))
+        && (images.size() <= 8 || isValidCncJobImageItem(images[8]))
+        && (images.size() <= 9 || isValidCncJobImageItem(images[9]))
+        && (images.size() <= 10 || isValidCncJobImageItem(images[10]))
+        && (images.size() <= 11 || isValidCncJobImageItem(images[11]))
+        && (images.size() <= 12 || isValidCncJobImageItem(images[12]))
+        && (images.size() <= 13 || isValidCncJobImageItem(images[13]))
+        && (images.size() <= 14 || isValidCncJobImageItem(images[14]))
+        && (images.size() <= 15 || isValidCncJobImageItem(images[15]))
+        && (images.size() <= 16 || isValidCncJobImageItem(images[16]))
+        && (images.size() <= 17 || isValidCncJobImageItem(images[17]))
+        && (images.size() <= 18 || isValidCncJobImageItem(images[18]))
+        && (images.size() <= 19 || isValidCncJobImageItem(images[19]));
     }
 
     function isValidCncJob(data) {
@@ -211,7 +267,7 @@ service cloud.firestore {
         && (!data.keys().hasAny(['machine_running_time']) || (data.machine_running_time is string && data.machine_running_time.size() <= 16))
         && (!data.keys().hasAny(['is_overnight']) || data.is_overnight is bool)
         && (!data.keys().hasAny(['time_sessions']) || (data.time_sessions is list && data.time_sessions.size() <= 50))
-        && (!data.keys().hasAny(['job_images']) || (data.job_images is list && data.job_images.size() <= 20 && (data.job_images.size() == 0 || data.job_images[0] is map)))
+        && (!data.keys().hasAny(['job_images']) || isValidCncJobImageList(data.job_images))
         && (!data.keys().hasAny(['amount']) || (data.amount is number && data.amount >= 0 && data.amount <= 10000000))
         && (!data.keys().hasAny(['run_time_minutes']) || (data.run_time_minutes is number && data.run_time_minutes >= 0 && data.run_time_minutes <= 100000))
         && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 2000));
@@ -1446,14 +1502,26 @@ service cloud.firestore {
           || (
             isSignedIn()
             && request.auth.uid == authUid
-            && request.auth.token.email != null
             && exists(/databases/$(database)/documents/users/$(incoming().userId))
-            && get(/databases/$(database)/documents/users/$(incoming().userId)).data.email == request.auth.token.email
+            && (
+              get(/databases/$(database)/documents/users/$(incoming().userId)).data.get('auth_uid', '') == request.auth.uid
+              || (
+                request.auth.token.email != null
+                && get(/databases/$(database)/documents/users/$(incoming().userId)).data.email == request.auth.token.email
+              )
+            )
             && get(/databases/$(database)/documents/users/$(incoming().userId)).data.role == incoming().role
             && get(/databases/$(database)/documents/users/$(incoming().userId)).data.status == incoming().status
           )
         );
       allow delete: if isValidId(authUid) && isAdmin();
+    }
+
+    // 3B. Unique Login ID Index (/userLoginIds/{loginIdHash}) - Admin/Server Only
+    match /userLoginIds/{loginIdHash} {
+      allow get, list: if isValidId(loginIdHash) && isAdmin();
+      allow create, update: if isValidId(loginIdHash) && isAdmin() && isValidUserLoginId(incoming(), loginIdHash);
+      allow delete: if isValidId(loginIdHash) && isAdmin();
     }
 
     // 4. Non-PII Hashed Email Activation Invites (/operatorInvites/{inviteId})

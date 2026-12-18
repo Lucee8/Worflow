@@ -25,6 +25,12 @@ import {
   StaffPasswordAuthAdminLike,
   StaffPasswordFirestoreLike,
 } from './setStaffLoginPassword.js';
+import {
+  executeAuthenticateWithLoginId,
+  LoginAuthAdminLike,
+  ServerLoginAuthError,
+  verifyPasswordWithIdentityToolkit,
+} from './authenticateWithLoginId.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
@@ -166,7 +172,7 @@ export const setStaffLoginPassword = onCall({ region: 'us-central1' }, async (re
             token: request.auth.token as { email?: string; email_verified?: boolean },
           }
         : null,
-      (request.data || {}) as { userId?: unknown; newPassword?: unknown },
+      (request.data || {}) as { userId?: unknown; loginId?: unknown; newPassword?: unknown },
       {
         db: adminDb as unknown as StaffPasswordFirestoreLike,
         auth: adminAuth as unknown as StaffPasswordAuthAdminLike,
@@ -177,6 +183,27 @@ export const setStaffLoginPassword = onCall({ region: 'us-central1' }, async (re
       throw new HttpsError(err.code, err.message);
     }
     const message = err instanceof Error ? err.message : 'Failed to set staff login password.';
+    throw new HttpsError('internal', message);
+  }
+});
+
+export const authenticateWithLoginId = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    const webApiKey = process.env.FIREBASE_WEB_API_KEY || '';
+    return await executeAuthenticateWithLoginId(
+      (request.data || {}) as { loginId?: unknown; password?: unknown },
+      {
+        db: adminDb as unknown as StaffPasswordFirestoreLike,
+        auth: adminAuth as unknown as LoginAuthAdminLike,
+        verifyPassword: (email, password) =>
+          verifyPasswordWithIdentityToolkit(email, password, webApiKey),
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerLoginAuthError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Authentication failed.';
     throw new HttpsError('internal', message);
   }
 });

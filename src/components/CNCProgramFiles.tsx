@@ -25,12 +25,9 @@ import { doc } from 'firebase/firestore';
 import { db } from '../db/firebase';
 import { generateUUID } from '../db/store';
 import { auth } from '../db/firebase';
-import {
-  signInWithPopup,
-  signInWithEmailAndPassword,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-} from 'firebase/auth';
+import { onAuthStateChanged } from 'firebase/auth';
+import { getDisplayContactEmail, getDisplayLoginId } from '../db/loginIdUtils';
+import { formatUserIdSignInError, signInWithUserIdAndPassword } from '../db/staffAuthService';
 import {
   FileCode,
   Upload,
@@ -49,6 +46,8 @@ import {
   ShieldAlert,
   Lock,
   RotateCw,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import type { UploadTask } from 'firebase/storage';
 
@@ -104,8 +103,11 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
   const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
   const [authModalError, setAuthModalError] = useState<string | null>(null);
-  const [reauthEmail, setReauthEmail] = useState<string>(() => currentUser?.email || '');
+  const [reauthLoginId, setReauthLoginId] = useState<string>(
+    () => getDisplayLoginId(currentUser) || getDisplayContactEmail(currentUser) || ''
+  );
   const [reauthPassword, setReauthPassword] = useState<string>('');
+  const [showReauthPassword, setShowReauthPassword] = useState<boolean>(false);
   const [pendingFilesToUpload, setPendingFilesToUpload] = useState<{
     files: File[];
     targetToReplace?: CNCProgramFile;
@@ -141,10 +143,11 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
   );
 
   useEffect(() => {
-    if (showAuthModal && !reauthEmail && currentUser?.email) {
-      setReauthEmail(currentUser.email);
+    const defaultId = getDisplayLoginId(currentUser) || getDisplayContactEmail(currentUser);
+    if (showAuthModal && !reauthLoginId && defaultId) {
+      setReauthLoginId(defaultId);
     }
-  }, [showAuthModal, currentUser?.email, reauthEmail]);
+  }, [showAuthModal, currentUser, reauthLoginId]);
 
   // Real-time listener for this job's programFiles subcollection (only when job doc exists in Firestore)
   useEffect(() => {
@@ -415,74 +418,30 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
 
   const handleAuthenticateWithPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanEmail = reauthEmail.trim().toLowerCase();
-    if (!cleanEmail || !reauthPassword) {
-      setAuthModalError('Please enter your workshop email address and password.');
+    const cleanId = reauthLoginId.trim();
+    if (!cleanId || !reauthPassword) {
+      setAuthModalError('Please enter your assigned User ID and password.');
       return;
     }
 
     setIsAuthenticating(true);
     setAuthModalError(null);
     try {
-      const result = await signInWithEmailAndPassword(auth, cleanEmail, reauthPassword);
+      const result = await signInWithUserIdAndPassword(cleanId, reauthPassword);
       if (result.user) {
         setShowAuthModal(false);
         setIsAuthSessionActive(true);
         setReauthPassword('');
+        setShowReauthPassword(false);
         if (pendingFilesToUpload) {
           const queued = { ...pendingFilesToUpload };
           setPendingFilesToUpload(null);
           handleUploadFiles(queued.files, queued.targetToReplace);
         }
       }
-    } catch (err: any) {
-      const code = err?.code || '';
-      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        setAuthModalError('Incorrect email or password. Please verify your workshop credentials and try again.');
-      } else if (code === 'auth/too-many-requests') {
-        setAuthModalError('Too many failed attempts. Please wait a moment before retrying.');
-      } else {
-        setAuthModalError(err?.message || 'Email sign-in failed. Please try again.');
-      }
-    } finally {
-      setIsAuthenticating(false);
-    }
-  };
-
-  const handleAuthenticateWithGoogle = async () => {
-    setIsAuthenticating(true);
-    setAuthModalError(null);
-    try {
-      const provider = new GoogleAuthProvider();
-      provider.addScope('email');
-      provider.addScope('profile');
-      provider.setCustomParameters({ prompt: 'select_account' });
-      const result = await signInWithPopup(auth, provider);
-      if (result.user) {
-        setShowAuthModal(false);
-        setIsAuthSessionActive(true);
-        if (pendingFilesToUpload) {
-          const queued = { ...pendingFilesToUpload };
-          setPendingFilesToUpload(null);
-          handleUploadFiles(queued.files, queued.targetToReplace);
-        }
-      }
-    } catch (err: any) {
-      console.warn('Google authentication notice:', err);
-      const msg = err?.message || String(err);
-      if (
-        msg.includes('popup-closed-by-user') ||
-        msg.includes('cancelled-popup-request') ||
-        err?.code === 'auth/popup-closed-by-user'
-      ) {
-        setAuthModalError('Google Sign-In popup was closed before completion. Please retry.');
-      } else if (msg.includes('auth/unauthorized-domain')) {
-        setAuthModalError(
-          'Current domain is not authorized in Firebase Console > Authentication > Settings > Authorized Domains.'
-        );
-      } else {
-        setAuthModalError(`Authentication failed: ${msg}`);
-      }
+    } catch (err: unknown) {
+      const formatted = formatUserIdSignInError(err);
+      setAuthModalError(formatted.message);
     } finally {
       setIsAuthenticating(false);
     }
@@ -630,10 +589,12 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
           {isAuthSessionActive && auth.currentUser ? (
             <span
               className="text-[9px] text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 font-medium flex items-center gap-1"
-              title={`Authenticated in Firebase Auth as ${auth.currentUser.email}`}
+              title="Authenticated in Firebase Auth"
             >
               <ShieldCheck size={10} className="text-emerald-600" />
-              <span className="truncate max-w-[130px]">{auth.currentUser.email || 'Auth Active'}</span>
+              <span className="truncate max-w-[130px]">
+                {getDisplayLoginId(currentUser) || getDisplayContactEmail(currentUser) || currentUser?.name || 'Auth Active'}
+              </span>
             </span>
           ) : (
             <button
@@ -793,7 +754,7 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                   ) : (
                     <div className="space-y-1.5 text-[10px] text-stone-700 font-normal pt-1.5 border-t border-rose-200/80">
                       <p className="font-semibold text-rose-900 leading-tight">
-                        Signed in as <span className="font-mono font-bold text-stone-900">{auth.currentUser.email}</span>, but the cloud Storage Rules in your Firebase Console must be published to permit uploads to <code className="bg-stone-100 px-1 py-0.5 rounded font-mono text-rose-900">cnc-programs/</code>.
+                        Signed in as <span className="font-mono font-bold text-stone-900">{getDisplayLoginId(currentUser) || getDisplayContactEmail(currentUser) || currentUser?.name || auth.currentUser.uid}</span>, but the cloud Storage Rules in your Firebase Console must be published to permit uploads to <code className="bg-stone-100 px-1 py-0.5 rounded font-mono text-rose-900">cnc-programs/</code>.
                       </p>
                       <div className="flex items-center gap-2 flex-wrap pt-0.5">
                         <a
@@ -1061,14 +1022,15 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
             <form onSubmit={handleAuthenticateWithPassword} className="space-y-2.5 pt-1 border-t border-stone-100">
               <div>
                 <label className="text-[10px] font-bold text-stone-600 uppercase tracking-wider block mb-1">
-                  Workshop Email
+                  User ID
                 </label>
                 <input
-                  type="email"
+                  type="text"
                   required
-                  value={reauthEmail}
-                  onChange={(e) => setReauthEmail(e.target.value)}
-                  placeholder="operator@workshop.com"
+                  autoComplete="username"
+                  value={reauthLoginId}
+                  onChange={(e) => setReauthLoginId(e.target.value)}
+                  placeholder="Enter your assigned User ID"
                   className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs text-stone-900 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
                 />
               </div>
@@ -1076,14 +1038,25 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                 <label className="text-[10px] font-bold text-stone-600 uppercase tracking-wider block mb-1">
                   Password
                 </label>
-                <input
-                  type="password"
-                  required
-                  value={reauthPassword}
-                  onChange={(e) => setReauthPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs text-stone-900 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
-                />
+                <div className="relative">
+                  <input
+                    type={showReauthPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={reauthPassword}
+                    onChange={(e) => setReauthPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full px-3 pr-9 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs text-stone-900 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowReauthPassword((prev) => !prev)}
+                    className="absolute right-2.5 top-2 text-stone-400 hover:text-stone-700 cursor-pointer"
+                    aria-label={showReauthPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showReauthPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -1098,7 +1071,7 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                 ) : (
                   <>
                     <Lock size={12} />
-                    <span>Sign In with Email &amp; Password</span>
+                    <span>Verify &amp; Continue Upload</span>
                   </>
                 )}
               </button>
@@ -1107,37 +1080,11 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
             <div className="flex flex-col gap-2 pt-1 border-t border-stone-100">
               <button
                 type="button"
-                onClick={handleAuthenticateWithGoogle}
-                disabled={isAuthenticating}
-                className="w-full flex items-center justify-center gap-2.5 bg-white hover:bg-stone-50 text-stone-700 font-bold py-2 px-3 rounded-xl border border-stone-300 shadow-xs text-xs cursor-pointer disabled:opacity-50 transition"
-              >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                  />
-                </svg>
-                <span>Or Continue with Google</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => {
                   setShowAuthModal(false);
                   setAuthModalError(null);
                   setReauthPassword('');
+                  setShowReauthPassword(false);
                   setPendingFilesToUpload(null);
                 }}
                 disabled={isAuthenticating}

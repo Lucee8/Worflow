@@ -290,7 +290,6 @@ export function formatLastSeenIST(input: unknown, now: Date = new Date()): strin
 
 export interface LoginMetadataWrite {
   auth_uid: string;
-  google_linked?: boolean;
   password_configured?: boolean;
   activation_status: 'ACTIVE';
   last_seen: string;
@@ -298,17 +297,16 @@ export interface LoginMetadataWrite {
 
 /**
  * Builds the canonical user snapshot and Firestore login metadata payload
- * for an interactive Google SSO, Email/Password, or Account Activation login.
+ * for an authenticated User ID & Password login.
  */
 export function buildLoginSessionUser(
   matched: User,
   firebaseUid: string,
-  authMethod: 'google' | 'password' | 'activation',
+  authMethod: 'password' | 'activation' = 'password',
   now: Date = new Date()
 ): { updatedUser: User; metadataPayload: LoginMetadataWrite } {
-  const emailLower = matched.email.trim().toLowerCase();
+  const emailLower = (matched.email || '').trim().toLowerCase();
   const canonicalLastSeen = createCanonicalLastSeenTimestamp(now);
-  const googleLinked = authMethod === 'google' ? true : matched.google_linked;
   const passwordConfigured =
     authMethod === 'password' || authMethod === 'activation' ? true : matched.password_configured;
 
@@ -316,7 +314,6 @@ export function buildLoginSessionUser(
     ...matched,
     email: emailLower,
     auth_uid: firebaseUid,
-    google_linked: googleLinked,
     password_configured: passwordConfigured,
     activation_status: 'ACTIVE',
     last_seen: canonicalLastSeen,
@@ -324,7 +321,6 @@ export function buildLoginSessionUser(
 
   const metadataPayload: LoginMetadataWrite = {
     auth_uid: firebaseUid,
-    google_linked: googleLinked,
     password_configured: passwordConfigured,
     activation_status: 'ACTIVE',
     last_seen: canonicalLastSeen,
@@ -332,4 +328,5 @@ export function buildLoginSessionUser(
 
   return { updatedUser, metadataPayload };
 }
+
 

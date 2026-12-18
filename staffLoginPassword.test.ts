@@ -12,8 +12,19 @@ import {
   type StaffPasswordFirestoreLike,
   type StaffPasswordQueryRef,
 } from './functions/src/setStaffLoginPassword';
+import {
+  executeAuthenticateWithLoginId,
+  ServerLoginAuthError,
+  type AuthenticateWithLoginIdDeps,
+  type LoginAuthAdminLike,
+} from './functions/src/authenticateWithLoginId';
 import { isSuperAdminUser } from './src/permissions';
-import { formatStaffPasswordUpdateError } from './src/db/staffAuthService';
+import { formatStaffPasswordUpdateError, formatUserIdSignInError } from './src/db/staffAuthService';
+import {
+  getDisplayContactEmail,
+  getDisplayLoginId,
+  toInternalStaffAuthEmail,
+} from './src/db/loginIdUtils';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -54,6 +65,9 @@ function createInMemoryFirestore(initialDocs: Record<string, Record<string, unkn
           throw new Error(`Document missing for update: ${path}`);
         }
         docs.set(path, { ...(docs.get(path) || {}), ...data });
+      },
+      async delete() {
+        docs.delete(path);
       },
     };
   };
@@ -155,7 +169,7 @@ function createFakeAuth(initialUsers: StaffPasswordAuthUserRecord[] = []) {
       }
       return { ...found, providerData: [...found.providerData] };
     },
-    async updateUser(uid: string, properties: { password?: string; displayName?: string }) {
+    async updateUser(uid: string, properties: { password?: string; displayName?: string; disabled?: boolean }) {
       const existing = byUid.get(uid);
       if (!existing) {
         const err = new Error('auth/user-not-found') as Error & { code?: string };
@@ -173,6 +187,7 @@ function createFakeAuth(initialUsers: StaffPasswordAuthUserRecord[] = []) {
       const updated: StaffPasswordAuthUserRecord = {
         ...existing,
         ...(properties.displayName ? { displayName: properties.displayName } : {}),
+        ...(typeof properties.disabled === 'boolean' ? { disabled: properties.disabled } : {}),
         providerData: nextProviders,
       };
       byUid.set(uid, updated);
@@ -192,7 +207,7 @@ function createFakeAuth(initialUsers: StaffPasswordAuthUserRecord[] = []) {
         uid,
         email: emailLower,
         emailVerified: false,
-        disabled: false,
+        disabled: Boolean(properties.disabled),
         displayName: properties.displayName,
         providerData: [{ providerId: 'password', email: emailLower }],
       };
@@ -201,7 +216,28 @@ function createFakeAuth(initialUsers: StaffPasswordAuthUserRecord[] = []) {
     },
   };
 
-  return { auth, byUid, lastPasswordByUid, updateCalls, createCalls };
+  const loginAuth: LoginAuthAdminLike = {
+    getUser: auth.getUser,
+    getUserByEmail: auth.getUserByEmail,
+    async createCustomToken(uid: string) {
+      return `custom_token_for_${uid}_${seq++}`;
+    },
+  };
+
+  const verifyPassword = async (email: string, password: string) => {
+    const found = findByEmail(email);
+    if (!found) return { ok: false as const, reason: 'INVALID_CREDENTIALS' as const };
+    const expected = lastPasswordByUid.get(found.uid);
+    if (!expected || expected !== password) {
+      return { ok: false as const, reason: 'INVALID_CREDENTIALS' as const };
+    }
+    if (found.disabled) {
+      return { ok: false as const, reason: 'USER_DISABLED' as const };
+    }
+    return { ok: true as const, localId: found.uid };
+  };
+
+  return { auth, loginAuth, verifyPassword, byUid, lastPasswordByUid, updateCalls, createCalls };
 }
 
 function buildBaseEnv(extraUsers: StaffPasswordAuthUserRecord[] = []) {
@@ -552,4 +588,250 @@ test('formatStaffPasswordUpdateError maps internal/missing deployment, permissio
   // 7. Network / unavailable errors
   const offlineErr = Object.assign(new Error('Failed to fetch'), { code: 'functions/unavailable' });
   assert.match(formatStaffPasswordUpdateError(offlineErr), /internet connection/i);
+
+  // 8. Duplicate Login ID
+  const dupLoginId = Object.assign(new Error('Login ID "ramesh.carp" is already assigned to another staff account.'), {
+    code: 'functions/already-exists',
+  });
+  assert.match(formatStaffPasswordUpdateError(dupLoginId), /already assigned/i);
 });
+
+test('Existing staff migrated with Login ID logs in case-insensitively across devices while preserving UID & contact Gmail', async () => {
+  const { db, docs, fakeAuth, deps } = (() => {
+    const base = buildBaseEnv();
+    return { db: depsDb(base.deps), ...base };
+  })();
+  function depsDb(d: SetStaffLoginPasswordDeps) {
+    return d.db;
+  }
+
+  const loginDeps: AuthenticateWithLoginIdDeps = {
+    db,
+    auth: fakeAuth.loginAuth,
+    verifyPassword: fakeAuth.verifyPassword,
+    nowMs: () => Date.UTC(2026, 11, 18, 12, 0, 0),
+  };
+
+  // Super Admin assigns Login ID + password to legacy Google staff (Ramesh) without erasing Gmail or UID
+  const provisioned = await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_carp_google', loginId: 'Ramesh.Carp', newPassword: 'Ramesh#Login26' },
+    deps
+  );
+
+  assert.equal(provisioned.uid, 'uid_ramesh_existing');
+  assert.equal(provisioned.loginId, 'ramesh.carp');
+
+  const rameshDoc = docs.get('users/user_carp_google')!;
+  assert.equal(rameshDoc.email, 'ramesh@gmail.com'); // Gmail preserved for contact/business
+  assert.equal(rameshDoc.login_id_normalized, 'ramesh.carp');
+  assert.ok(docs.has(`userLoginIds/${sha256('ramesh.carp')}`));
+
+  // Device 1 login with uppercase User ID variant
+  const device1 = await executeAuthenticateWithLoginId(
+    { loginId: 'RAMESH.CARP', password: 'Ramesh#Login26' },
+    loginDeps
+  );
+  assert.equal(device1.ok, true);
+  assert.equal(device1.uid, 'uid_ramesh_existing');
+  assert.equal(device1.userId, 'user_carp_google');
+  assert.equal('email' in device1, false); // Never leaks auth email to client
+
+  // Device 2 login with same credentials yields same UID and userId
+  const device2 = await executeAuthenticateWithLoginId(
+    { loginId: 'ramesh.carp', password: 'Ramesh#Login26' },
+    loginDeps
+  );
+  assert.equal(device2.uid, 'uid_ramesh_existing');
+  assert.equal(device2.userId, 'user_carp_google');
+
+  // userAuthMap remains synced with login_id and role
+  const mapDoc = docs.get('userAuthMap/uid_ramesh_existing')!;
+  assert.equal(mapDoc.userId, 'user_carp_google');
+  assert.equal(mapDoc.role, 'carpenter');
+  assert.equal(mapDoc.login_id, 'ramesh.carp');
+});
+
+test('New staff without Gmail logs in using Login ID only and hides synthetic internal domain from UI helpers', async () => {
+  const { docs, fakeAuth, deps } = buildBaseEnv();
+  const loginDeps: AuthenticateWithLoginIdDeps = {
+    db: deps.db,
+    auth: fakeAuth.loginAuth,
+    verifyPassword: fakeAuth.verifyPassword,
+  };
+
+  await deps.db.doc('users/user_new_no_gmail').set({
+    id: 'user_new_no_gmail',
+    name: 'Mahesh Polish',
+    login_id: 'mahesh.polish',
+    login_id_normalized: 'mahesh.polish',
+    email: toInternalStaffAuthEmail('mahesh.polish'),
+    role: 'polish_person',
+    initials: 'MP',
+    status: 'ACTIVE',
+    is_active: true,
+    password_configured: false,
+  });
+
+  const provisioned = await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_new_no_gmail', loginId: 'mahesh.polish', newPassword: 'Polish#Pass88' },
+    deps
+  );
+
+  assert.equal(provisioned.ok, true);
+  assert.equal(provisioned.action, 'created_new_uid');
+  assert.equal(
+    getDisplayLoginId(docs.get('users/user_new_no_gmail') as Record<string, string>),
+    'mahesh.polish'
+  );
+  assert.equal(
+    getDisplayContactEmail(docs.get('users/user_new_no_gmail') as Record<string, string>),
+    ''
+  );
+
+  const authRes = await executeAuthenticateWithLoginId(
+    { loginId: 'mahesh.polish', password: 'Polish#Pass88' },
+    loginDeps
+  );
+  assert.equal(authRes.ok, true);
+  assert.equal(authRes.uid, provisioned.uid);
+  assert.equal(authRes.userId, 'user_new_no_gmail');
+});
+
+test('Enforces Login ID uniqueness, supports Login ID rename cleanup, and supports password changes without changing UID', async () => {
+  const { docs, fakeAuth, deps } = buildBaseEnv();
+  const loginDeps: AuthenticateWithLoginIdDeps = {
+    db: deps.db,
+    auth: fakeAuth.loginAuth,
+    verifyPassword: fakeAuth.verifyPassword,
+  };
+
+  // Assign Login ID to Ramesh
+  await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_carp_google', loginId: 'workshop.shared', newPassword: 'FirstPassword1!' },
+    deps
+  );
+
+  // Attempting to assign same Login ID to Kiran MUST fail with already-exists
+  await assert.rejects(
+    executeSetStaffLoginPassword(
+      { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+      { userId: 'user_cnc_new', loginId: 'WORKSHOP.SHARED', newPassword: 'SecondPassword2!' },
+      deps
+    ),
+    (err: unknown) => err instanceof ServerStaffPasswordError && err.code === 'already-exists'
+  );
+
+  // Super Admin renames Ramesh's Login ID -> old index deleted, new index created, existing password still works
+  await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_carp_google', loginId: 'ramesh.v2' },
+    deps
+  );
+  assert.equal(docs.has(`userLoginIds/${sha256('workshop.shared')}`), false);
+  assert.equal(docs.has(`userLoginIds/${sha256('ramesh.v2')}`), true);
+
+  // Old Login ID is now rejected; new Login ID works
+  await assert.rejects(
+    executeAuthenticateWithLoginId(
+      { loginId: 'workshop.shared', password: 'FirstPassword1!' },
+      loginDeps
+    ),
+    (err: unknown) => err instanceof ServerLoginAuthError && err.code === 'unauthenticated'
+  );
+
+  // Password change by Super Admin preserves UID, rejects old password, accepts new password
+  const pwReset = await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_carp_google', loginId: 'ramesh.v2', newPassword: 'ChangedPass#2027' },
+    deps
+  );
+  assert.equal(pwReset.uid, 'uid_ramesh_existing');
+
+  await assert.rejects(
+    executeAuthenticateWithLoginId(
+      { loginId: 'ramesh.v2', password: 'FirstPassword1!' },
+      loginDeps
+    ),
+    (err: unknown) => err instanceof ServerLoginAuthError && err.code === 'unauthenticated'
+  );
+
+  const okAfterReset = await executeAuthenticateWithLoginId(
+    { loginId: 'ramesh.v2', password: 'ChangedPass#2027' },
+    loginDeps
+  );
+  assert.equal(okAfterReset.uid, 'uid_ramesh_existing');
+});
+
+test('Rejects disabled or inactive accounts without leaking password status on wrong password', async () => {
+  const { fakeAuth, deps } = buildBaseEnv();
+  const loginDeps: AuthenticateWithLoginIdDeps = {
+    db: deps.db,
+    auth: fakeAuth.loginAuth,
+    verifyPassword: fakeAuth.verifyPassword,
+  };
+
+  await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_carp_google', loginId: 'ramesh.login', newPassword: 'ActivePassword99' },
+    deps
+  );
+
+  // Deactivate user in Firestore -> Super Admin sync sets Auth disabled = true
+  await deps.db.doc('users/user_carp_google').update({
+    status: 'INACTIVE',
+    is_active: false,
+  });
+  await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_carp_google', loginId: 'ramesh.login' },
+    deps
+  );
+  assert.equal(fakeAuth.byUid.get('uid_ramesh_existing')?.disabled, true);
+
+  // Wrong password on disabled account returns generic unauthenticated (no account-status leak)
+  await assert.rejects(
+    executeAuthenticateWithLoginId(
+      { loginId: 'ramesh.login', password: 'WrongPassword00' },
+      loginDeps
+    ),
+    (err: unknown) => err instanceof ServerLoginAuthError && err.code === 'unauthenticated'
+  );
+
+  // Valid password on disabled account is rejected with permission-denied
+  await assert.rejects(
+    executeAuthenticateWithLoginId(
+      { loginId: 'ramesh.login', password: 'ActivePassword99' },
+      loginDeps
+    ),
+    (err: unknown) => err instanceof ServerLoginAuthError && err.code === 'permission-denied'
+  );
+
+  // Re-enable Auth, but keep userAuthMap SUSPENDED -> still rejected with permission-denied
+  await fakeAuth.auth.updateUser('uid_ramesh_existing', { disabled: false });
+  await deps.db.doc('users/user_carp_google').update({ status: 'ACTIVE', is_active: true });
+  await deps.db.doc('userAuthMap/uid_ramesh_existing').set({ status: 'SUSPENDED' }, { merge: true });
+
+  await assert.rejects(
+    executeAuthenticateWithLoginId(
+      { loginId: 'ramesh.login', password: 'ActivePassword99' },
+      loginDeps
+    ),
+    (err: unknown) => err instanceof ServerLoginAuthError && err.code === 'permission-denied'
+  );
+
+  // Format user-friendly sign-in error helper checks
+  assert.equal(
+    formatUserIdSignInError(Object.assign(new Error('invalid'), { code: 'functions/unauthenticated' }))
+      .isAccessDenied,
+    false
+  );
+  assert.equal(
+    formatUserIdSignInError(Object.assign(new Error('Disabled'), { code: 'functions/permission-denied' }))
+      .isAccessDenied,
+    true
+  );
+});
+

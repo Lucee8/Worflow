@@ -2399,6 +2399,76 @@ describe('OrderFlow Pro — Phase 1 Hardened Firestore Security Rules Suite', ()
       // Delete permanently forbidden
       await assertFails(deleteDoc(doc(adminDb, 'mrp_purchase_requisitions', 'pr_test_1')));
     });
+
+    it('supports login_id fields on /users and /userAuthMap while isolating /userLoginIds to Admin/Server only', async () => {
+      const adminDb = getActorDb(ACTORS.admin);
+      const mgrDb = getActorDb(ACTORS.manager);
+      const opDb = getActorDb(ACTORS.cncOperatorSwapnil);
+      const anonDb = testEnv.unauthenticatedContext().firestore();
+      const sampleHash = 'a'.repeat(64);
+
+      // Admin can save /users with login_id & login_id_normalized and write /userLoginIds
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'users', ACTORS.manager.userId), {
+          login_id: 'meera.mgr',
+          login_id_normalized: 'meera.mgr',
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'userLoginIds', sampleHash), {
+          login_id_hash: sampleHash,
+          login_id_normalized: 'meera.mgr',
+          userId: ACTORS.manager.userId,
+          auth_uid: ACTORS.manager.uid,
+          updated_at: '2026-12-18T00:00:00.000Z',
+        })
+      );
+      await assertSucceeds(getDoc(doc(adminDb, 'userLoginIds', sampleHash)));
+
+      // Staff can update their own last_seen without altering login_id, but CANNOT modify their own login_id
+      await assertSucceeds(
+        updateDoc(doc(mgrDb, 'users', ACTORS.manager.userId), {
+          last_seen: '2026-12-18T00:00:00.000Z',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(mgrDb, 'users', ACTORS.manager.userId), {
+          login_id: 'spoofed.id',
+          login_id_normalized: 'spoofed.id',
+        })
+      );
+
+      // Staff can sync own /userAuthMap with login_id via auth_uid match
+      await assertSucceeds(
+        setDoc(
+          doc(mgrDb, 'userAuthMap', ACTORS.manager.uid),
+          {
+            auth_uid: ACTORS.manager.uid,
+            userId: ACTORS.manager.userId,
+            login_id: 'meera.mgr',
+            email: ACTORS.manager.email,
+            name: ACTORS.manager.name,
+            role: ACTORS.manager.role,
+            status: 'ACTIVE',
+            updated_at: '2026-12-18T00:00:00.000Z',
+          },
+          { merge: true }
+        )
+      );
+
+      // Non-admin staff & unauthenticated clients CANNOT read or write /userLoginIds
+      await assertFails(getDoc(doc(mgrDb, 'userLoginIds', sampleHash)));
+      await assertFails(getDocs(collection(mgrDb, 'userLoginIds')));
+      await assertFails(getDoc(doc(opDb, 'userLoginIds', sampleHash)));
+      await assertFails(getDoc(doc(anonDb, 'userLoginIds', sampleHash)));
+      await assertFails(
+        setDoc(doc(mgrDb, 'userLoginIds', sampleHash), {
+          login_id_hash: sampleHash,
+          login_id_normalized: 'spoof.mgr',
+          userId: ACTORS.manager.userId,
+        })
+      );
+    });
   });
 });
 

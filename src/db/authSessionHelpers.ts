@@ -5,6 +5,7 @@
 
 import { User } from '../types';
 import { isActiveUserRecord } from '../permissions';
+import { isInternalSyntheticAuthEmail, normalizeLoginId } from './loginIdUtils';
 
 export type AuthLifecycleStatus = 'initializing' | 'authenticated' | 'unauthenticated';
 
@@ -96,7 +97,13 @@ export function readVerifiedSessionHint(authUid: string, email?: string | null):
 
     const normalizedEmail = (email || '').trim().toLowerCase();
     const storedEmail = (parsed.email || parsed.user.email || '').trim().toLowerCase();
-    if (normalizedEmail && storedEmail && normalizedEmail !== storedEmail) {
+    if (
+      normalizedEmail &&
+      storedEmail &&
+      !isInternalSyntheticAuthEmail(normalizedEmail) &&
+      !isInternalSyntheticAuthEmail(storedEmail) &&
+      normalizedEmail !== storedEmail
+    ) {
       return null;
     }
     if (!isActiveUserRecord(parsed.user)) {
@@ -120,13 +127,17 @@ export function clearVerifiedSessionHint(): void {
 export function findMatchingLocalStaffUser(
   localUsers: User[],
   authUid: string,
-  email?: string | null
+  identifier?: string | null
 ): User | null {
-  const emailLower = (email || '').trim().toLowerCase();
+  const idLower = normalizeLoginId(identifier);
   const match = localUsers.find((u) => {
     if (!u || !u.id) return false;
-    if (u.auth_uid && u.auth_uid === authUid) return true;
-    if (emailLower && (u.email || '').trim().toLowerCase() === emailLower) return true;
+    if (authUid && u.auth_uid && u.auth_uid === authUid) return true;
+    if (idLower) {
+      const userLoginId = normalizeLoginId(u.login_id_normalized || u.login_id);
+      if (userLoginId && userLoginId === idLower) return true;
+      if ((u.email || '').trim().toLowerCase() === idLower) return true;
+    }
     return false;
   });
   return match || null;
@@ -213,12 +224,16 @@ export async function resolvePersistedStaffSession(
   }
 
   if (!resolvedUser) {
+    const cleanEmail = (firebaseUser.email || '').trim().toLowerCase();
+    const displayIdentifier = isInternalSyntheticAuthEmail(cleanEmail)
+      ? cleanEmail.split('@')[0]
+      : cleanEmail;
     return {
       status: 'unauthenticated',
       user: null,
       shouldSignOut: true,
-      reason: firebaseUser.email
-        ? `Access denied: "${firebaseUser.email}" is not authorized in the workshop directory.`
+      reason: displayIdentifier
+        ? `Access denied: "${displayIdentifier}" is not authorized in the workshop directory.`
         : 'Access denied: Authenticated account is not registered in the staff directory.',
     };
   }

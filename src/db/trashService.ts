@@ -52,6 +52,7 @@ import {
 } from './activityService';
 import { sha256Hex } from '../components/cncHelpers';
 import { flagLinkedHardwareJobsForOrderEventTransaction } from './hardwareService';
+import { normalizeLoginId } from './loginIdUtils';
 
 export const TRASH_COLLECTION_MAP: Record<string, string> = {
   'orders:order': 'orders',
@@ -479,6 +480,26 @@ export async function inspectArchivalDependencies(params: {
   } else if (params.entityType === 'user' && sourcePayload) {
     const email = typeof sourcePayload.email === 'string' ? sourcePayload.email.trim().toLowerCase() : '';
     const linkedAuthUid = typeof sourcePayload.auth_uid === 'string' ? sourcePayload.auth_uid.trim() : '';
+    const loginIdNormalized = normalizeLoginId(sourcePayload.login_id_normalized || sourcePayload.login_id);
+
+    if (loginIdNormalized) {
+      try {
+        const loginIdHash = await sha256Hex(loginIdNormalized);
+        const loginIdSnap = await getDoc(doc(firestore, 'userLoginIds', loginIdHash));
+        if (loginIdSnap.exists()) {
+          const data = sanitizeSnapshotObject(loginIdSnap.data()) as Record<string, unknown>;
+          relatedRecords.push({
+            entityType: 'user_login_id',
+            originalCollection: 'userLoginIds',
+            originalId: loginIdSnap.id,
+            payload: data,
+            displayLabel: `Login ID (${loginIdNormalized})`,
+          });
+        }
+      } catch {
+        // Non-fatal if userLoginIds doc absent or inaccessible
+      }
+    }
 
     if (email && !email.endsWith('@example.com')) {
       try {
@@ -1020,13 +1041,21 @@ function remapChildForeignKeys(
     } else if (parentEntityType === 'customer' || parentEntityType === 'crm_customer') {
       payload.customer_id = newParentId;
     } else if (parentEntityType === 'user') {
-      if (child.entityType === 'operator_invite' || child.entityType === 'user_auth_map') {
+      if (
+        child.entityType === 'operator_invite' ||
+        child.entityType === 'user_auth_map' ||
+        child.entityType === 'user_login_id'
+      ) {
         payload.userId = newParentId;
       }
     }
   }
 
-  if (targetCollection !== 'operatorInvites' && targetCollection !== 'userAuthMap') {
+  if (
+    targetCollection !== 'operatorInvites' &&
+    targetCollection !== 'userAuthMap' &&
+    targetCollection !== 'userLoginIds'
+  ) {
     payload.id = targetId;
   }
 

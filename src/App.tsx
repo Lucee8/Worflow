@@ -8,6 +8,7 @@ import { motion } from 'motion/react';
 import { loadState, saveState, AppState, resequenceCRMCustomersInState, generateArticleNumber } from './db/store';
 import { User, Customer, Order, StatusLog, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool } from './types';
 import { allocateQuotationGrandTotalAcrossItems } from './components/orderQuotationHelpers';
+import { isInternalSyntheticAuthEmail } from './db/loginIdUtils';
 import {
   authenticateFirebase,
   isDatabasePopulated,
@@ -988,14 +989,15 @@ export default function App() {
     savePaymentToFirebase(payment, currentUser);
   };
 
-  const handleAddUser = (newUser: User) => {
+  const handleAddUser = async (newUser: User): Promise<void> => {
     const updatedUsers = [...db.users, newUser];
+    const displayIdentifier = newUser.login_id || newUser.email;
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'USER_CREATED',
       user_email: currentUser?.email || 'Admin',
       user_role: currentUser?.role || 'admin',
-      details: `Created authorized user "${newUser.name}" (${newUser.email}) with role ${newUser.role} and status ${newUser.status || 'ACTIVE'}`,
+      details: `Created authorized user "${newUser.name}" (${displayIdentifier}) with role ${newUser.role} and status ${newUser.status || 'ACTIVE'}`,
       timestamp: new Date().toISOString()
     };
     const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
@@ -1006,23 +1008,26 @@ export default function App() {
     });
 
     if (currentUser) {
-      saveUserWithActivityToFirebase(newUser, currentUser, true).catch(console.error);
+      await saveUserWithActivityToFirebase(newUser, currentUser, true).catch(console.error);
     } else {
-      saveUserToFirebase(newUser);
+      await saveUserToFirebase(newUser);
     }
-    syncOperatorInviteToFirebase(newUser);
-    saveAuditLogToFirebase(auditLog);
+    if (!isInternalSyntheticAuthEmail(newUser.email)) {
+      void syncOperatorInviteToFirebase(newUser);
+    }
+    void saveAuditLogToFirebase(auditLog);
   };
 
   const handleUpdateUser = async (updatedUser: User): Promise<void> => {
     const previousUser = db.users.find((u) => u.id === updatedUser.id);
     const updatedUsers = db.users.map((u) => (u.id === updatedUser.id ? updatedUser : u));
+    const displayIdentifier = updatedUser.login_id || updatedUser.email;
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'USER_MODIFIED',
       user_email: currentUser?.email || 'Admin',
       user_role: currentUser?.role || 'admin',
-      details: `Modified user "${updatedUser.name}" (${updatedUser.email}) - role: ${updatedUser.role}, status: ${updatedUser.status || 'ACTIVE'}`,
+      details: `Modified user "${updatedUser.name}" (${displayIdentifier}) - role: ${updatedUser.role}, status: ${updatedUser.status || 'ACTIVE'}`,
       timestamp: new Date().toISOString()
     };
     const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
@@ -1041,7 +1046,9 @@ export default function App() {
     } else {
       await saveUserToFirebase(updatedUser);
     }
-    void syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
+    if (!isInternalSyntheticAuthEmail(updatedUser.email)) {
+      void syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
+    }
     if (updatedUser.auth_uid) {
       void syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser).catch(() => {});
     }

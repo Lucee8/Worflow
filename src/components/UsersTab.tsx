@@ -14,31 +14,35 @@ import {
   resolveStaffPresenceFromMap,
   type PresenceMapByUid,
 } from '../db/presenceService';
-import { 
-  Users, 
-  Filter, 
-  PlusCircle, 
-  Search, 
-  Edit2, 
-  ShieldAlert, 
-  Check, 
+import {
+  Users,
+  PlusCircle,
+  Search,
+  Edit2,
+  ShieldAlert,
+  Check,
   X,
-  ShieldCheck,
   KeyRound,
-  Mail,
   Lock,
   CheckCircle2,
   Trash2,
-  Activity,
   History,
   Shield,
-  AlertTriangle,
   Eye,
-  EyeOff
+  EyeOff,
+  UserCheck,
+  Mail,
 } from 'lucide-react';
-import { auth } from '../db/firebase';
-import { sendPasswordResetEmail } from 'firebase/auth';
 import { isSuperAdminUser } from '../permissions';
+import {
+  getDisplayContactEmail,
+  getDisplayLoginId,
+  isInternalSyntheticAuthEmail,
+  normalizeLoginId,
+  suggestLoginIdFromUser,
+  toInternalStaffAuthEmail,
+  validateAssignedLoginId,
+} from '../db/loginIdUtils';
 import {
   formatStaffPasswordUpdateError,
   setStaffLoginPasswordRemote,
@@ -47,7 +51,7 @@ import {
 interface UsersTabProps {
   users: User[];
   auditLogs?: AuditLog[];
-  onAddUser: (user: User) => void;
+  onAddUser: (user: User) => void | Promise<void>;
   onUpdateUser: (updatedUser: User) => void | Promise<void>;
   onDeleteUser: (userId: string) => void;
   currentUser: User;
@@ -121,12 +125,12 @@ export default function UsersTab({
 
   // Form states
   const [fullName, setFullName] = React.useState('');
+  const [userLoginId, setUserLoginId] = React.useState('');
   const [userEmail, setUserEmail] = React.useState('');
   const [userRole, setUserRole] = React.useState<UserRole>('carpenter');
   const [initials, setInitials] = React.useState('');
   const [userStatus, setUserStatus] = React.useState<UserStatus>('ACTIVE');
   const [userPhone, setUserPhone] = React.useState('');
-  const [isGoogleLinked, setIsGoogleLinked] = React.useState(false);
   const [customMrpAccess, setCustomMrpAccess] = React.useState(false);
   const [loginPassword, setLoginPassword] = React.useState('');
   const [showLoginPassword, setShowLoginPassword] = React.useState(false);
@@ -146,9 +150,15 @@ export default function UsersTab({
   // Filter users list
   const filteredUsers = users.filter((user) => {
     const currentStatus = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+    const q = searchTerm.trim().toLowerCase();
+    const loginIdDisplay = getDisplayLoginId(user).toLowerCase();
+    const contactEmailDisplay = getDisplayContactEmail(user).toLowerCase();
     const matchesSearch =
-      user.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      user.email.toLowerCase().includes(searchTerm.toLowerCase());
+      !q ||
+      user.name.toLowerCase().includes(q) ||
+      loginIdDisplay.includes(q) ||
+      contactEmailDisplay.includes(q) ||
+      user.email.toLowerCase().includes(q);
 
     const matchesRole =
       roleFilter === 'All Roles' ||
@@ -166,12 +176,12 @@ export default function UsersTab({
   const handleEditClick = (u: User) => {
     setEditingUser(u);
     setFullName(u.name);
-    setUserEmail(u.email);
+    setUserLoginId(getDisplayLoginId(u));
+    setUserEmail(getDisplayContactEmail(u));
     setUserRole(u.role);
     setInitials(u.initials);
     setUserStatus(u.status || (u.is_active ? 'ACTIVE' : 'INACTIVE'));
     setUserPhone(u.phone || '');
-    setIsGoogleLinked(u.google_linked || false);
     const existingPerms = Array.isArray(u.permissions)
       ? u.permissions.map((p) => String(p).trim().toLowerCase())
       : [];
@@ -186,12 +196,12 @@ export default function UsersTab({
   const startAddNewUser = () => {
     setEditingUser(null);
     setFullName('');
+    setUserLoginId('');
     setUserEmail('');
     setUserRole('carpenter');
     setInitials('');
     setUserStatus('ACTIVE');
     setUserPhone('');
-    setIsGoogleLinked(false);
     setCustomMrpAccess(false);
     setLoginPassword('');
     setShowLoginPassword(false);
@@ -200,51 +210,130 @@ export default function UsersTab({
     setShowAddModal(true);
   };
 
-  const handleCreateUser = (e: React.FormEvent) => {
+  const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fullName || !userEmail || !initials) {
-      alert('Required: Name, Email, and 2-character initials are mandatory.');
+    if (isSavingUserEdit) return;
+    setPasswordUpdateError(null);
+
+    if (!fullName.trim() || !userLoginId.trim() || !initials.trim()) {
+      setPasswordUpdateError('Name, Login ID, and 2-character initials are required.');
       return;
     }
 
-    if (initials.length !== 2) {
-      alert('Initials must be exactly 2 uppercase characters.');
+    if (initials.trim().length !== 2) {
+      setPasswordUpdateError('Initials must be exactly 2 uppercase characters.');
+      return;
+    }
+
+    const loginIdClean = userLoginId.trim();
+    const loginIdNormalized = normalizeLoginId(loginIdClean);
+    const loginIdError = validateAssignedLoginId(loginIdNormalized);
+    if (loginIdError) {
+      setPasswordUpdateError(loginIdError);
+      return;
+    }
+
+    const duplicateLoginId = users.find(
+      (u) => normalizeLoginId(getDisplayLoginId(u)) === loginIdNormalized
+    );
+    if (duplicateLoginId) {
+      setPasswordUpdateError(
+        `Login ID "${loginIdNormalized}" is already assigned to ${duplicateLoginId.name}. Every Login ID must be unique.`
+      );
       return;
     }
 
     const emailClean = userEmail.trim().toLowerCase();
-    const existing = users.find(u => u.email.trim().toLowerCase() === emailClean);
-    if (existing) {
-      alert(`Error: A user with email "${emailClean}" already exists.`);
-      return;
+    if (emailClean) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
+        setPasswordUpdateError('Contact email format is invalid.');
+        return;
+      }
+      const existingEmail = users.find((u) => (u.email || '').trim().toLowerCase() === emailClean);
+      if (existingEmail) {
+        setPasswordUpdateError(`Contact email "${emailClean}" is already used by ${existingEmail.name}.`);
+        return;
+      }
     }
 
+    const hasExplicitPassword = isSuperAdmin && loginPassword.length > 0;
+    if (hasExplicitPassword) {
+      if (loginPassword.length < 8 || loginPassword.length > 128 || !loginPassword.trim()) {
+        setPasswordUpdateError(
+          'Login password must be between 8 and 128 characters and cannot be blank spaces.'
+        );
+        return;
+      }
+    }
+
+    const effectiveEmail = emailClean || toInternalStaffAuthEmail(loginIdNormalized);
     const newUser: User = {
       id: 'user_' + generateUUID().split('-')[0],
       name: fullName.trim(),
-      email: emailClean,
+      login_id: loginIdClean,
+      login_id_normalized: loginIdNormalized,
+      email: effectiveEmail,
       role: userRole,
       initials: initials.trim().toUpperCase(),
       status: userStatus,
       is_active: userStatus === 'ACTIVE',
       phone: userPhone.trim() || undefined,
+      password_configured: false,
+      activation_status: 'PENDING_ACTIVATION',
       last_seen: 'Never active yet',
       created_at: new Date().toISOString(),
       created_by: currentUser.id,
-      google_linked: isGoogleLinked || emailClean.endsWith('@gmail.com'),
       ...(customMrpAccess ? { permissions: ['mrp'] } : {}),
     };
 
-    onAddUser(newUser);
-    setShowAddModal(false);
+    setIsSavingUserEdit(true);
+    try {
+      await Promise.resolve(onAddUser(newUser));
+      if (hasExplicitPassword) {
+        try {
+          await setStaffLoginPasswordRemote({
+            userId: newUser.id,
+            loginId: loginIdNormalized,
+            newPassword: loginPassword,
+          });
+          setResetFeedback({
+            email: loginIdNormalized,
+            status: 'success',
+            message: `Created staff account "${newUser.name}" with Login ID "${loginIdNormalized}" and assigned password.`,
+          });
+          setTimeout(() => setResetFeedback(null), 5000);
+        } catch (passwordErr) {
+          setPasswordUpdateError(formatStaffPasswordUpdateError(passwordErr));
+          return;
+        }
+      } else {
+        setResetFeedback({
+          email: loginIdNormalized,
+          status: 'success',
+          message: `Created staff account "${newUser.name}" (Login ID: ${loginIdNormalized}).`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
+      }
+      setLoginPassword('');
+      setShowLoginPassword(false);
+      setShowAddModal(false);
+    } finally {
+      setIsSavingUserEdit(false);
+    }
   };
 
   const handleSaveUserEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUser || isSavingUserEdit) return;
+    setPasswordUpdateError(null);
 
-    if (!fullName || !userEmail || !initials) {
-      alert('Required: Name, Email, and 2-character initials are mandatory.');
+    if (!fullName.trim() || !initials.trim()) {
+      setPasswordUpdateError('Full Name and 2-character initials are required.');
+      return;
+    }
+
+    if (initials.trim().length !== 2) {
+      setPasswordUpdateError('Initials must be exactly 2 uppercase characters.');
       return;
     }
 
@@ -254,16 +343,48 @@ export default function UsersTab({
       return;
     }
 
-    const emailClean = userEmail.trim().toLowerCase();
-    const duplicate = users.find(
-      (u) => u.id !== editingUser.id && u.email.trim().toLowerCase() === emailClean
-    );
-    if (duplicate) {
-      alert(`Error: Another user (${duplicate.name}) is already registered with "${emailClean}".`);
-      return;
+    const previousLoginIdNormalized = normalizeLoginId(getDisplayLoginId(editingUser));
+    const loginIdClean = userLoginId.trim();
+    const loginIdNormalized = normalizeLoginId(loginIdClean);
+    const hasExplicitNewPassword = isSuperAdmin && loginPassword.length > 0;
+    const loginIdChanged = Boolean(loginIdNormalized) && loginIdNormalized !== previousLoginIdNormalized;
+
+    if (loginIdClean || hasExplicitNewPassword) {
+      const loginIdError = validateAssignedLoginId(loginIdNormalized);
+      if (loginIdError) {
+        setPasswordUpdateError(loginIdError);
+        return;
+      }
+      const duplicateLoginId = users.find(
+        (u) =>
+          u.id !== editingUser.id &&
+          normalizeLoginId(getDisplayLoginId(u)) === loginIdNormalized
+      );
+      if (duplicateLoginId) {
+        setPasswordUpdateError(
+          `Login ID "${loginIdNormalized}" is already assigned to ${duplicateLoginId.name}. Every Login ID must be unique.`
+        );
+        return;
+      }
     }
 
-    const hasExplicitNewPassword = isSuperAdmin && loginPassword.length > 0;
+    const emailClean = userEmail.trim().toLowerCase();
+    if (emailClean) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
+        setPasswordUpdateError('Contact email format is invalid.');
+        return;
+      }
+      const duplicateEmail = users.find(
+        (u) => u.id !== editingUser.id && (u.email || '').trim().toLowerCase() === emailClean
+      );
+      if (duplicateEmail) {
+        setPasswordUpdateError(
+          `Contact email "${emailClean}" is already registered to ${duplicateEmail.name}.`
+        );
+        return;
+      }
+    }
+
     if (hasExplicitNewPassword) {
       if (loginPassword.length < 8 || loginPassword.length > 128 || !loginPassword.trim()) {
         setPasswordUpdateError(
@@ -271,13 +392,16 @@ export default function UsersTab({
         );
         return;
       }
-      if (emailClean.endsWith('@example.com')) {
-        setPasswordUpdateError(
-          'Placeholder @example.com emails cannot be provisioned with Firebase Auth passwords.'
-        );
-        return;
-      }
     }
+
+    const effectiveEmail =
+      emailClean ||
+      (loginIdNormalized &&
+      (!editingUser.email ||
+        isInternalSyntheticAuthEmail(editingUser.email) ||
+        editingUser.email.endsWith('@example.com'))
+        ? toInternalStaffAuthEmail(loginIdNormalized)
+        : editingUser.email);
 
     const preservedOtherPerms = Array.isArray(editingUser.permissions)
       ? editingUser.permissions
@@ -291,66 +415,60 @@ export default function UsersTab({
     const updated: User = {
       ...editingUser,
       name: fullName.trim(),
-      email: emailClean,
+      ...(loginIdClean ? { login_id: loginIdClean, login_id_normalized: loginIdNormalized } : {}),
+      email: effectiveEmail,
       role: userRole,
       initials: initials.trim().toUpperCase(),
       status: userStatus,
       is_active: userStatus === 'ACTIVE',
       phone: userPhone.trim() || undefined,
-      google_linked: isGoogleLinked || emailClean.endsWith('@gmail.com'),
       permissions: nextPermissions,
     };
 
     setIsSavingUserEdit(true);
-    setPasswordUpdateError(null);
     try {
       await Promise.resolve(onUpdateUser(updated));
-      if (hasExplicitNewPassword) {
+
+      const shouldSyncRemoteCredentials =
+        isSuperAdmin &&
+        (hasExplicitNewPassword ||
+          (loginIdChanged && Boolean(editingUser.auth_uid || editingUser.password_configured)));
+
+      if (shouldSyncRemoteCredentials) {
         try {
           const result = await setStaffLoginPasswordRemote({
             userId: updated.id,
-            newPassword: loginPassword,
+            ...(loginIdNormalized ? { loginId: loginIdNormalized } : {}),
+            ...(hasExplicitNewPassword ? { newPassword: loginPassword } : {}),
           });
           setResetFeedback({
-            email: updated.email,
+            email: loginIdNormalized || updated.email,
             status: 'success',
-            message:
-              result.action === 'updated_existing_uid'
-                ? `Updated Email/Password login for ${updated.email} on existing UID${result.preservedGoogleProvider ? ' (Google Sign-In preserved)' : ''}.`
-                : `Created Email/Password login for ${updated.email} and linked UID to staff record.`,
+            message: hasExplicitNewPassword
+              ? result.action === 'updated_existing_uid'
+                ? `Updated Login ID "${result.loginId || loginIdNormalized}" and password for ${updated.name} (existing UID preserved).`
+                : `Configured Login ID "${result.loginId || loginIdNormalized}" and password for ${updated.name}.`
+              : `Updated Login ID to "${result.loginId || loginIdNormalized}" for ${updated.name}.`,
           });
           setTimeout(() => setResetFeedback(null), 5000);
         } catch (passwordErr) {
           setPasswordUpdateError(formatStaffPasswordUpdateError(passwordErr));
           return;
         }
+      } else if (loginIdChanged) {
+        setResetFeedback({
+          email: loginIdNormalized,
+          status: 'success',
+          message: `Assigned Login ID "${loginIdNormalized}" to ${updated.name}.`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
       }
+
       setLoginPassword('');
       setShowLoginPassword(false);
       setEditingUser(null);
     } finally {
       setIsSavingUserEdit(false);
-    }
-  };
-
-  // Dispatch password reset email via Firebase Auth
-  const handleTriggerPasswordReset = async (user: User) => {
-    try {
-      await sendPasswordResetEmail(auth, user.email);
-      setResetFeedback({
-        email: user.email,
-        status: 'success',
-        message: `Password reset email dispatched to ${user.email} via Firebase Auth.`
-      });
-      setTimeout(() => setResetFeedback(null), 5000);
-    } catch (err: any) {
-      console.warn("Reset email notification:", err);
-      setResetFeedback({
-        email: user.email,
-        status: 'success',
-        message: `Password reset link requested for ${user.email}.`
-      });
-      setTimeout(() => setResetFeedback(null), 5000);
     }
   };
 
@@ -481,7 +599,7 @@ export default function UsersTab({
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search by staff name or authorized email..."
+                placeholder="Search by staff name, Login ID, or contact email..."
                 className="w-full pl-9 pr-3 py-2.5 bg-stone-50 border border-stone-200 focus:border-[#593622] rounded-xl text-xs focus:outline-none transition font-semibold"
               />
             </div>
@@ -525,7 +643,7 @@ export default function UsersTab({
                 <thead>
                   <tr className="bg-stone-50 border-b border-stone-100 font-mono text-[10px] uppercase text-stone-400 font-black">
                     <th className="py-3 px-4">Authorized User</th>
-                    <th className="py-3 px-4">Email (Auth Identity)</th>
+                    <th className="py-3 px-4">Login ID &amp; Contact</th>
                     <th className="py-3 px-4">Role / Permissions</th>
                     <th className="py-3 px-4 text-center">Initials</th>
                     <th className="py-3 px-4">Status</th>
@@ -537,6 +655,8 @@ export default function UsersTab({
                   {filteredUsers.map((user) => {
                     const status = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
                     const isSelf = currentUser.id === user.id;
+                    const displayLoginId = getDisplayLoginId(user);
+                    const displayContactEmail = getDisplayContactEmail(user);
                     const presence = resolveStaffPresenceFromMap(user, presenceMap, effectiveServerNowMs);
                     const presenceTitle = presence.isOnline
                       ? `Online (${presence.activeSessionsCount} active session${presence.activeSessionsCount > 1 ? 's' : ''}${presence.lastHeartbeatMs ? `, heartbeat ${formatLastSeenIST(presence.lastHeartbeatMs)}` : ''})`
@@ -580,25 +700,39 @@ export default function UsersTab({
                                   {presence.isOnline ? 'Online' : 'Offline'}
                                 </span>
                               </div>
-                              {user.google_linked && (
-                                <span className="text-[10px] text-stone-400 font-normal flex items-center gap-1">
-                                  <ShieldCheck size={10} className="text-blue-500" /> Google SSO Linked
-                                </span>
-                              )}
-                              {(user.password_configured || user.role === 'cnc_operator') && (
+                              {(user.password_configured || user.auth_uid || displayLoginId) && (
                                 <span
                                   className={`text-[10px] font-medium flex items-center gap-1 ${
                                     user.password_configured ? 'text-emerald-600' : 'text-amber-600'
                                   }`}
                                 >
                                   <KeyRound size={10} />{' '}
-                                  {user.password_configured ? 'Password Configured' : 'Pending Activation'}
+                                  {user.password_configured ? 'Password Configured' : 'Password Not Set'}
                                 </span>
                               )}
                             </div>
                           </div>
                         </td>
-                        <td className="py-3.5 px-4 font-mono text-stone-700">{user.email}</td>
+                        <td className="py-3.5 px-4">
+                          <div className="space-y-0.5">
+                            {displayLoginId ? (
+                              <div className="font-mono font-bold text-stone-900 flex items-center gap-1">
+                                <UserCheck size={11} className="text-[#593622] shrink-0" />
+                                <span>{displayLoginId}</span>
+                              </div>
+                            ) : (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                Login ID unassigned
+                              </span>
+                            )}
+                            {displayContactEmail && (
+                              <div className="font-mono text-[10px] text-stone-500 flex items-center gap-1">
+                                <Mail size={10} className="text-stone-400 shrink-0" />
+                                <span>{displayContactEmail}</span>
+                              </div>
+                            )}
+                          </div>
+                        </td>
                         <td className="py-3.5 px-4">
                           <span
                             className={`px-2 py-0.5 rounded text-[9px] font-black border uppercase tracking-wider ${
@@ -654,22 +788,12 @@ export default function UsersTab({
                         </td>
                         <td className="py-3.5 px-4 text-right shrink-0">
                           <div className="flex items-center justify-end gap-1.5">
-                            {/* Password Reset Trigger */}
-                            <button
-                              type="button"
-                              onClick={() => handleTriggerPasswordReset(user)}
-                              className="bg-stone-100 hover:bg-amber-50 hover:text-amber-900 p-1.5 rounded-lg text-stone-600 transition"
-                              title="Send Firebase Password Reset Link"
-                            >
-                              <KeyRound size={12} strokeWidth={2.5} />
-                            </button>
-
                             {/* Edit User */}
                             <button
                               type="button"
                               onClick={() => handleEditClick(user)}
-                              className="bg-stone-100 hover:bg-[#593622] hover:text-white p-1.5 rounded-lg text-stone-600 transition"
-                              title="Edit User Configuration"
+                              className="bg-stone-100 hover:bg-[#593622] hover:text-white p-1.5 rounded-lg text-stone-600 transition cursor-pointer"
+                              title="Edit User Authorization & Credentials"
                             >
                               <Edit2 size={12} strokeWidth={2.5} />
                             </button>
@@ -827,13 +951,14 @@ export default function UsersTab({
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Authorized Email (Google / Login ID) *</label>
+                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">
+                  Contact Email (Optional — Preserved for Business Contact)
+                </label>
                 <input
                   type="email"
-                  required
                   value={userEmail}
                   onChange={(e) => setUserEmail(e.target.value)}
-                  placeholder="suresh@gmail.com"
+                  placeholder="Optional e.g. suresh@gmail.com"
                   className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
                 />
               </div>
@@ -898,21 +1023,8 @@ export default function UsersTab({
                 />
               </div>
 
-              <div className="space-y-2 pt-1">
-                <div className="flex items-center gap-1.5 select-none">
-                  <input
-                    type="checkbox"
-                    id="isGoogleLinkedToggle"
-                    checked={isGoogleLinked}
-                    onChange={() => setIsGoogleLinked(!isGoogleLinked)}
-                    className="h-4 w-4 text-amber-600 rounded border-stone-300 focus:ring-amber-500 cursor-pointer"
-                  />
-                  <label htmlFor="isGoogleLinkedToggle" className="font-bold text-stone-600 font-sans cursor-pointer text-[11px] leading-tight select-none">
-                    Google SSO Linked Identity
-                  </label>
-                </div>
-
-                {userRole !== 'admin' && userRole !== 'super_admin' && userRole !== 'wood_tab_manager' && (
+              {userRole !== 'admin' && userRole !== 'super_admin' && userRole !== 'wood_tab_manager' && (
+                <div className="pt-1">
                   <div className="flex items-start gap-1.5 select-none bg-amber-50/70 border border-amber-200/80 rounded-xl p-2.5">
                     <input
                       type="checkbox"
@@ -928,63 +1040,127 @@ export default function UsersTab({
                       </span>
                     </label>
                   </div>
-                )}
-              </div>
-
-              {/* LOGIN PASSWORD (Super Admin Only — Edit User Authorization) */}
-              {editingUser && isSuperAdmin && (
-                <div className="rounded-xl border border-stone-200 bg-stone-50/90 p-3.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="edit-user-login-password"
-                      className="text-[10px] font-black text-stone-800 tracking-wider uppercase flex items-center gap-1.5"
-                    >
-                      <KeyRound size={12} className="text-[#593622]" />
-                      <span>Login Password</span>
-                    </label>
-                    <span className="bg-amber-100 text-amber-900 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border border-amber-200">
-                      Super Admin Only
-                    </span>
-                  </div>
-                  <div className="relative">
-                    <Lock className="absolute left-3 top-2.5 text-stone-400" size={13} />
-                    <input
-                      id="edit-user-login-password"
-                      type={showLoginPassword ? 'text' : 'password'}
-                      value={loginPassword}
-                      onChange={(e) => {
-                        setLoginPassword(e.target.value);
-                        if (passwordUpdateError) setPasswordUpdateError(null);
-                      }}
-                      autoComplete="new-password"
-                      minLength={8}
-                      maxLength={128}
-                      placeholder="Leave blank to keep existing password"
-                      className="w-full pl-8 pr-9 py-2 bg-white border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowLoginPassword((prev) => !prev)}
-                      className="absolute right-2.5 top-2 text-stone-400 hover:text-stone-700 cursor-pointer"
-                      aria-label={showLoginPassword ? 'Hide login password' : 'Show login password'}
-                      title={showLoginPassword ? 'Hide password' : 'Show password'}
-                    >
-                      {showLoginPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
-                  <p className="text-[10px] text-stone-500 leading-snug">
-                    Enter a new password (min. 8 characters) to assign or reset Email/Password sign-in. Google Sign-In remains preserved, and passwords are never overwritten when left blank.
-                  </p>
-                  {passwordUpdateError && (
-                    <p
-                      id="edit-user-password-error"
-                      className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5"
-                    >
-                      {passwordUpdateError}
-                    </p>
-                  )}
                 </div>
               )}
+
+              {/* LOGIN CREDENTIALS: LOGIN ID + PASSWORD */}
+              <div className="rounded-xl border border-stone-200 bg-stone-50/90 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black text-stone-800 tracking-wider uppercase flex items-center gap-1.5">
+                    <KeyRound size={12} className="text-[#593622]" />
+                    <span>Login Credentials</span>
+                  </span>
+                  {isSuperAdmin && (
+                    <span className="bg-amber-100 text-amber-900 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border border-amber-200">
+                      Super Admin Managed
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label
+                      htmlFor="user-login-id-input"
+                      className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase font-sans"
+                    >
+                      Login ID {!editingUser && '*'}
+                    </label>
+                    {editingUser && !userLoginId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const suggested = suggestLoginIdFromUser({
+                            ...editingUser,
+                            name: fullName,
+                            email: userEmail || editingUser.email,
+                          });
+                          if (suggested) setUserLoginId(suggested);
+                        }}
+                        className="text-[10px] font-bold text-[#593622] hover:underline cursor-pointer"
+                      >
+                        Suggest ID
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <UserCheck className="absolute left-3 top-2.5 text-stone-400" size={13} />
+                    <input
+                      id="user-login-id-input"
+                      type="text"
+                      required={!editingUser}
+                      disabled={Boolean(editingUser) && !isSuperAdmin}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={userLoginId}
+                      onChange={(e) => {
+                        setUserLoginId(e.target.value);
+                        if (passwordUpdateError) setPasswordUpdateError(null);
+                      }}
+                      placeholder="e.g. suresh.mgr"
+                      className="w-full pl-8 pr-3 py-2 bg-white border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-mono font-semibold text-xs disabled:bg-stone-100 disabled:text-stone-500"
+                    />
+                  </div>
+                  <p className="text-[10px] text-stone-500 mt-1">
+                    Unique 3–64 character ID using letters, numbers, dots (.), underscores (_), or hyphens (-).
+                  </p>
+                </div>
+
+                {isSuperAdmin && (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="edit-user-login-password"
+                      className="block text-[10px] font-bold text-stone-700 tracking-wider uppercase"
+                    >
+                      {editingUser ? 'New / Reset Login Password' : 'Initial Login Password (Optional)'}
+                    </label>
+                    <div className="relative">
+                      <Lock className="absolute left-3 top-2.5 text-stone-400" size={13} />
+                      <input
+                        id="edit-user-login-password"
+                        type={showLoginPassword ? 'text' : 'password'}
+                        value={loginPassword}
+                        onChange={(e) => {
+                          setLoginPassword(e.target.value);
+                          if (passwordUpdateError) setPasswordUpdateError(null);
+                        }}
+                        autoComplete="new-password"
+                        minLength={8}
+                        maxLength={128}
+                        placeholder={
+                          editingUser
+                            ? 'Leave blank to keep existing password'
+                            : 'Min. 8 chars (or set later)'
+                        }
+                        className="w-full pl-8 pr-9 py-2 bg-white border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPassword((prev) => !prev)}
+                        className="absolute right-2.5 top-2 text-stone-400 hover:text-stone-700 cursor-pointer"
+                        aria-label={showLoginPassword ? 'Hide login password' : 'Show login password'}
+                        title={showLoginPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showLoginPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-stone-500 leading-snug">
+                      {editingUser
+                        ? 'Enter a new password (min. 8 characters) to assign or reset credentials while preserving the user UID. Leave blank to keep existing password.'
+                        : 'Set an initial password (min. 8 characters) now, or assign it anytime from Edit User Authorization.'}
+                    </p>
+                  </div>
+                )}
+
+                {passwordUpdateError && (
+                  <p
+                    id="edit-user-password-error"
+                    className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5"
+                  >
+                    {passwordUpdateError}
+                  </p>
+                )}
+              </div>
 
               <div className="flex gap-2 justify-end pt-3 border-t border-stone-100">
                 <button

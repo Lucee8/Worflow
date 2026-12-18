@@ -66,7 +66,9 @@ export interface User {
   created_at: string;
   created_by?: string;
   phone?: string;
-  google_linked?: boolean; // If linked to Google single-sign-on
+  login_id?: string; // Unique assigned User ID for login
+  login_id_normalized?: string; // Lowercase normalized User ID for uniqueness & lookup
+  google_linked?: boolean; // Legacy field preserved for backward compatibility
   auth_uid?: string; // Linked Firebase Auth UID
   password_configured?: boolean; // True once operator/staff completes password setup
   activation_status?: 'ACTIVE' | 'PENDING_ACTIVATION';
@@ -642,14 +644,17 @@ export type CNCJobStatus = 'Pending' | 'Queued' | 'In Progress' | 'Completed' | 
 
 export type CNCDurationUnit = 'Minutes' | 'Hours' | 'Days';
 
+export type CNCMachineTimeSessionStatus = 'running' | 'completed';
+
 export interface CNCMachineTimeSession {
   id: string;
   session_date?: string; // Optional YYYY-MM-DD (Asia/Kolkata) operational date anchor for multi-day jobs
   start_time: string; // 24-hour HH:MM
-  stop_time: string; // 24-hour HH:MM
-  running_time: string; // Calculated HH:MM duration
-  duration_minutes: number;
+  stop_time: string; // 24-hour HH:MM (empty when Stop Time is pending)
+  running_time: string; // Calculated HH:MM duration (empty when pending)
+  duration_minutes: number; // 0 when Stop Time is pending
   is_overnight: boolean;
+  status?: CNCMachineTimeSessionStatus; // 'running' = Running – Stop Time Pending, 'completed' = Completed
 }
 
 /** @deprecated Legacy historical CNC billing status (read-only compatibility). */

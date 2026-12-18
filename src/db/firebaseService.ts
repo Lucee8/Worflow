@@ -35,6 +35,12 @@ import {
   getRequiredSyncCollections,
   diffSyncCollections,
 } from './moduleSyncHelpers';
+import {
+  INTERNAL_STAFF_AUTH_DOMAIN,
+  isInternalSyntheticAuthEmail,
+  normalizeLoginId,
+  toInternalStaffAuthEmail,
+} from './loginIdUtils';
 
 function assertAuthorizedTrashActor(
   actor: User | null | undefined,
@@ -681,10 +687,28 @@ function cleanUndefined<T>(obj: T): T {
   return obj;
 }
 
+function isPermissionDeniedError(error: unknown): boolean {
+  const code = typeof (error as { code?: unknown })?.code === 'string'
+    ? (error as { code: string }).code.toLowerCase()
+    : '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return code === 'permission-denied' || code === 'firestore/permission-denied' || msg.includes('missing or insufficient permissions');
+}
+
+function stripLoginIdFields(payload: Record<string, any>): Record<string, any> {
+  const { login_id: _lid, login_id_normalized: _lidNorm, ...rest } = payload;
+  return rest;
+}
+
 function sanitizeUserForFirestore(user: User): Record<string, any> {
-  const { permissions: rawPermissions, ...rest } = user as User & { permissions?: unknown };
+  const { permissions: rawPermissions, login_id: rawLoginId, login_id_normalized: rawLoginIdNorm, ...rest } =
+    user as User & { permissions?: unknown };
   const normalizedStatus = (user.status || (user.is_active !== false ? 'ACTIVE' : 'INACTIVE')).toUpperCase() as User['status'];
   const normalizedRole = (String(user.role) === 'operator' ? 'cnc_operator' : user.role) as User['role'];
+  const cleanLoginId = typeof rawLoginId === 'string' ? rawLoginId.trim() : '';
+  const normalizedLoginId = normalizeLoginId(rawLoginIdNorm || cleanLoginId);
+  const rawEmail = (user.email || '').trim().toLowerCase();
+  const effectiveEmail = rawEmail || (normalizedLoginId ? toInternalStaffAuthEmail(normalizedLoginId) : '');
   const sanitizedPermissions = Array.isArray(rawPermissions)
     ? Array.from(
         new Set(
@@ -699,7 +723,9 @@ function sanitizeUserForFirestore(user: User): Record<string, any> {
     ...(sanitizedPermissions && sanitizedPermissions.length > 0
       ? { permissions: sanitizedPermissions }
       : {}),
-    email: (user.email || '').trim().toLowerCase(),
+    ...(cleanLoginId ? { login_id: cleanLoginId } : {}),
+    ...(normalizedLoginId ? { login_id_normalized: normalizedLoginId } : {}),
+    email: effectiveEmail,
     role: normalizedRole,
     initials: (user.initials || user.name?.slice(0, 2) || 'US').trim().toUpperCase().slice(0, 6),
     status: normalizedStatus,
@@ -710,9 +736,22 @@ function sanitizeUserForFirestore(user: User): Record<string, any> {
 // Standard Write and Mutate Operations securely isolated with handleFirestoreError
 export async function saveUserToFirebase(user: User): Promise<void> {
   const path = `users/${user.id}`;
+  const cleanUser = cleanUndefined(sanitizeUserForFirestore(user));
   try {
-    await setDoc(doc(db, 'users', user.id), cleanUndefined(sanitizeUserForFirestore(user)), { merge: true });
+    await setDoc(doc(db, 'users', user.id), cleanUser, { merge: true });
   } catch (error) {
+    if (
+      isPermissionDeniedError(error) &&
+      ('login_id' in cleanUser || 'login_id_normalized' in cleanUser)
+    ) {
+      try {
+        await setDoc(doc(db, 'users', user.id), stripLoginIdFields(cleanUser), { merge: true });
+        return;
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.WRITE, path);
+        throw fallbackErr;
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
   }
@@ -751,10 +790,10 @@ export async function saveUserWithActivityToFirebase(
     await saveUserToFirebase(user);
     return;
   }
-  try {
+  const writeWithPayload = async (payloadToWrite: Record<string, any>) => {
     await commitMutationWithActivity(
       (batch) => {
-        batch.set(doc(db, 'users', user.id), cleanUser, { merge: true });
+        batch.set(doc(db, 'users', user.id), payloadToWrite, { merge: true });
       },
       {
         actor,
@@ -762,7 +801,7 @@ export async function saveUserWithActivityToFirebase(
         action: isNew ? 'CREATE' : 'UPDATE',
         entityType: 'user',
         entityId: user.id,
-        entityLabel: user.name || user.email,
+        entityLabel: user.name || user.login_id || user.email,
         summary: `${isNew ? 'Created' : 'Updated'} staff user ${user.name} (${user.role})`,
         proof: {
           collection: 'users',
@@ -770,11 +809,27 @@ export async function saveUserWithActivityToFirebase(
         },
         metadata: {
           role: user.role,
-          status: cleanUser.status,
+          status: payloadToWrite.status,
         },
       }
     );
+  };
+
+  try {
+    await writeWithPayload(cleanUser);
   } catch (error) {
+    if (
+      isPermissionDeniedError(error) &&
+      ('login_id' in cleanUser || 'login_id_normalized' in cleanUser)
+    ) {
+      try {
+        await writeWithPayload(stripLoginIdFields(cleanUser));
+        return;
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.WRITE, path);
+        throw fallbackErr;
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
   }
@@ -1997,11 +2052,15 @@ export async function updateCNCJobFilesCount(
 
 function normalizeUserDocFromFirestore(docId: string, rawData: any): User {
   const status = String(rawData?.status || (rawData?.is_active !== false ? 'ACTIVE' : 'INACTIVE')).toUpperCase() as User['status'];
+  const rawLoginId = typeof rawData?.login_id === 'string' ? rawData.login_id.trim() : '';
+  const rawLoginIdNorm = normalizeLoginId(rawData?.login_id_normalized || rawLoginId);
   return {
     ...rawData,
     id: docId,
+    ...(rawLoginId ? { login_id: rawLoginId } : {}),
+    ...(rawLoginIdNorm ? { login_id_normalized: rawLoginIdNorm } : {}),
     email: String(rawData?.email || '').trim().toLowerCase(),
-    name: String(rawData?.name || rawData?.email || 'Staff User'),
+    name: String(rawData?.name || rawLoginId || rawData?.email || 'Staff User'),
     role: (rawData?.role || 'carpenter') as User['role'],
     initials: String(rawData?.initials || rawData?.name?.slice(0, 2) || 'SU').toUpperCase(),
     status,
@@ -2118,7 +2177,29 @@ export async function resolveAuthenticatedUserFromFirebaseDetailed(
     }
   }
 
-  // 4. For bootstrap admin or already-verified staff, query /users by email
+  // 4. For bootstrap admin or already-verified staff, query /users by login_id_normalized or email
+  if (emailLower && isInternalSyntheticAuthEmail(emailLower)) {
+    const syntheticLoginId = emailLower.slice(0, -(`@${INTERNAL_STAFF_AUTH_DOMAIN}`).length);
+    if (syntheticLoginId) {
+      try {
+        const q = query(
+          collection(db, 'users'),
+          where('login_id_normalized', '==', syntheticLoginId),
+          limit(1)
+        );
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const d = snap.docs[0];
+          return { user: normalizeUserDocFromFirestore(d.id, d.data()), transientError: null };
+        }
+      } catch (err) {
+        if (isFirebaseTransientError(err)) {
+          transientError = err;
+        }
+      }
+    }
+  }
+
   if (emailLower) {
     const emailCandidates = Array.from(new Set([emailLower, (authEmail || '').trim()].filter(Boolean)));
     for (const candidateEmail of emailCandidates) {
@@ -2163,23 +2244,31 @@ export async function syncUserAuthMapToFirebase(authUid: string, user: User): Pr
     throw new Error('Missing Firebase UID or staff user ID for authorization mapping.');
   }
   const path = `userAuthMap/${authUid}`;
+  const normalizedEmail = (user.email || '').trim().toLowerCase();
+  const normalizedLoginId = normalizeLoginId(user.login_id_normalized || user.login_id);
+  const status = (user.status || (user.is_active !== false ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+  const payload = cleanUndefined({
+    auth_uid: authUid,
+    userId: user.id,
+    email: normalizedEmail,
+    ...(normalizedLoginId ? { login_id: normalizedLoginId } : {}),
+    name: user.name,
+    role: user.role,
+    status,
+    updated_at: new Date().toISOString(),
+  });
   try {
-    const normalizedEmail = (user.email || '').trim().toLowerCase();
-    const status = (user.status || (user.is_active !== false ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
-    await setDoc(
-      doc(db, 'userAuthMap', authUid),
-      cleanUndefined({
-        auth_uid: authUid,
-        userId: user.id,
-        email: normalizedEmail,
-        name: user.name,
-        role: user.role,
-        status,
-        updated_at: new Date().toISOString(),
-      }),
-      { merge: true }
-    );
+    await setDoc(doc(db, 'userAuthMap', authUid), payload, { merge: true });
   } catch (error) {
+    if (isPermissionDeniedError(error) && 'login_id' in payload) {
+      try {
+        await setDoc(doc(db, 'userAuthMap', authUid), stripLoginIdFields(payload), { merge: true });
+        return;
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.WRITE, path);
+        throw fallbackErr;
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
   }

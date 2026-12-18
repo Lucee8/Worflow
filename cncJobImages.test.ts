@@ -5,13 +5,42 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { CNCJob, CNCJobImage } from './src/types';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  CNCJob,
+  CNCJobImage,
+  CNCTool,
+  Order,
+  User,
+} from './src/types';
 import {
   CNC_JOB_ALLOWED_FIRESTORE_KEYS,
   CNC_OPERATOR_EDITABLE_KEYS,
+  CNC_SESSION_RUNNING_LABEL,
   buildOperatorCNCJobUpdatePatch,
+  calculateMachineRunningTime,
+  computeOperatorJobStats,
+  evaluateTimeSessions,
+  getJobRunningMinutes,
+  getJobRunningTimeDisplay,
+  getTimeSessionStatusLabel,
+  hasJobPendingRunningSession,
+  isTimeSessionUnfinished,
+  normalizeJobTimeSessions,
   sanitizeCNCJobForFirestore,
+  splitCNCJobMachiningMinutesByISTDate,
+  sumCNCJobMachiningMinutesInRange,
 } from './src/components/cncHelpers';
+import {
+  computeCNCDashboardMetrics,
+  computeCNCQueueSummary,
+  computeCNCReportSummary,
+} from './src/components/cncDashboardDateFilter';
+import {
+  matchesQueueDateAndTimeFilter,
+  matchesQueueMachineFilter,
+} from './src/components/cncQueueDateTimeFilter';
 import {
   deleteCNCJobImageFromStorage,
   validateCNCJobImageFile,
@@ -108,7 +137,27 @@ describe('CNC Job Images Firestore Sanitization, Preservation & Permissions', ()
     assert.equal(CNC_OPERATOR_EDITABLE_KEYS.includes('job_images'), true);
   });
 
-  it('sanitizes job_images entries, strips invalid entries, and caps at 20 images', () => {
+  it('sanitizes CNC jobs without images, with 1 image, and with multiple images (up to 20) while preserving .dxf/.nc fields', () => {
+    const noImageJob = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        fileName: 'door_panel.dxf',
+        fileUrl: 'https://firebasestorage.googleapis.com/v0/b/app/o/cnc-programs%2Fdoor_panel.dxf',
+        storagePath: 'cnc-programs/cnc_job_1/123_door_panel.dxf',
+        program_files_count: 1,
+      }) as CNCJob & Record<string, unknown>
+    );
+    assert.equal('job_images' in noImageJob, false);
+    assert.equal(noImageJob.fileName, 'door_panel.dxf');
+    assert.equal(noImageJob.program_files_count, 1);
+
+    const singleImageJob = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        job_images: [makeSampleImage('img_single')],
+      }) as CNCJob & Record<string, unknown>
+    );
+    assert.equal(singleImageJob.job_images!.length, 1);
+    assert.equal(singleImageJob.job_images![0].id, 'img_single');
+
     const validImages = Array.from({ length: 22 }, (_, i) => makeSampleImage(`img_${i + 1}`));
     const job = makeBaseJob({
       job_images: [
@@ -132,7 +181,7 @@ describe('CNC Job Images Firestore Sanitization, Preservation & Permissions', ()
     assert.equal(sanitized.job_images![19].id, 'img_20');
   });
 
-  it('preserves existing job_images when updating unrelated job details', () => {
+  it('preserves existing job_images when updating unrelated job details and supports adding images on edit', () => {
     const existingImages = [makeSampleImage('img_a'), makeSampleImage('img_b')];
     const originalJob = makeBaseJob({
       job_images: existingImages,
@@ -148,9 +197,19 @@ describe('CNC Job Images Firestore Sanitization, Preservation & Permissions', ()
     assert.deepEqual(updatedJob.job_images, existingImages);
     assert.equal(updatedJob.notes, 'Updated notes after spindle check');
     assert.equal(updatedJob.status, 'Completed');
+
+    const withAddedImages = sanitizeCNCJobForFirestore({
+      ...updatedJob,
+      job_images: [...existingImages, makeSampleImage('img_c')],
+    } as CNCJob & Record<string, unknown>);
+    assert.equal(withAddedImages.job_images!.length, 3);
+    assert.deepEqual(
+      withAddedImages.job_images!.map((img) => img.id),
+      ['img_a', 'img_b', 'img_c']
+    );
   });
 
-  it('includes job_images changes in buildOperatorCNCJobUpdatePatch', () => {
+  it('includes job_images changes in buildOperatorCNCJobUpdatePatch without leaking restricted fields', () => {
     const prevImages = [makeSampleImage('img_1')];
     const nextImages = [makeSampleImage('img_1'), makeSampleImage('img_2')];
 
@@ -164,5 +223,331 @@ describe('CNC Job Images Firestore Sanitization, Preservation & Permissions', ()
 
     assert.deepEqual(patch.job_images, nextImages);
     assert.equal('amount' in patch, false);
+  });
+
+  it('validates local firestore.rules and storage.rules enforce secure authenticated image & program-file permissions without public writes', () => {
+    const firestoreRules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    const storageRules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
+
+    assert.equal(firestoreRules.includes('function isValidCncJobImageItem(img)'), true);
+    assert.equal(firestoreRules.includes('function isValidCncJobImageList(images)'), true);
+    assert.equal(firestoreRules.includes("'job_images'"), true);
+    assert.equal(storageRules.includes('match /cnc-programs/{allPaths=**}'), true);
+    assert.equal(storageRules.includes('match /cnc-job-images/{allPaths=**}'), true);
+    assert.equal(storageRules.includes('request.auth != null'), true);
+    assert.equal(storageRules.includes("request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')"), true);
+    assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(storageRules), false);
+    assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(firestoreRules), false);
+  });
+});
+
+describe('CNC Machine Running Time Workflow (Optional Stop Time & Multi-Session)', () => {
+  const DEFAULT_COST_CONFIG = {
+    loanEmi: 30000,
+    worker1Salary: 15000,
+    worker2Salary: 15000,
+    toolsConsumables: 5000,
+    electricityMisc: 5000,
+    workingDays: 26,
+  };
+  const NOW_DEC_16 = new Date('2026-12-16T15:00:00+05:30');
+
+  it('allows Start Time without Stop Time as Running – Stop Time Pending and rejects invalid combinations', () => {
+    const pendingRes = calculateMachineRunningTime('09:30', '', false);
+    assert.equal(pendingRes.isValid, true);
+    assert.equal(pendingRes.status, 'running');
+    assert.equal(pendingRes.minutes, 0);
+    assert.equal(pendingRes.formatted, '');
+
+    const stopWithoutStart = calculateMachineRunningTime('', '13:45', false);
+    assert.equal(stopWithoutStart.isValid, false);
+    assert.equal(stopWithoutStart.status, 'invalid');
+
+    const emptyBoth = calculateMachineRunningTime('', '', false);
+    assert.equal(emptyBoth.isValid, false);
+    assert.equal(emptyBoth.status, 'invalid');
+
+    const sameTime = calculateMachineRunningTime('09:30', '09:30', false);
+    assert.equal(sameTime.isValid, false);
+
+    const backwardsSameDay = calculateMachineRunningTime('14:00', '09:00', false);
+    assert.equal(backwardsSameDay.isValid, false);
+  });
+
+  it('supports creating a job with Start Time only, editing later to add Stop Time, and auto-completing the session', () => {
+    // A. Creating job with Start Time only
+    const draftStartOnly = evaluateTimeSessions([
+      { id: 'session_1', start_time: '09:30', stop_time: '', is_overnight: false },
+    ]);
+    assert.equal(draftStartOnly.allValid, true);
+    assert.equal(draftStartOnly.completedCount, 0);
+    assert.equal(draftStartOnly.pendingCount, 1);
+    assert.equal(draftStartOnly.hasPendingSessions, true);
+    assert.equal(draftStartOnly.totalMinutes, 0);
+    assert.equal(draftStartOnly.validSessions[0].status, 'running');
+    assert.equal(draftStartOnly.validSessions[0].stop_time, '');
+    assert.equal(draftStartOnly.validSessions[0].duration_minutes, 0);
+
+    const savedPendingJob = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        id: 'pending_job_1',
+        status: 'In Progress',
+        start_time: '09:30',
+        stop_time: '',
+        machine_running_time: '',
+        run_time_minutes: 0,
+        completion_time_minutes: 0,
+        time_sessions: draftStartOnly.validSessions,
+      }) as CNCJob & Record<string, unknown>
+    );
+
+    assert.equal(hasJobPendingRunningSession(savedPendingJob), true);
+    assert.equal(getJobRunningMinutes(savedPendingJob), 0);
+    assert.equal(getJobRunningTimeDisplay(savedPendingJob), 'Running – Pending');
+    assert.equal(getTimeSessionStatusLabel(savedPendingJob.time_sessions![0]), CNC_SESSION_RUNNING_LABEL);
+
+    // B. Re-opening with Edit preserves Start Time & transitions session to Completed when Stop Time is added
+    const reopenedDrafts = normalizeJobTimeSessions(savedPendingJob);
+    assert.equal(reopenedDrafts.length, 1);
+    assert.equal(reopenedDrafts[0].start_time, '09:30');
+    assert.equal(reopenedDrafts[0].stop_time, '');
+    assert.equal(reopenedDrafts[0].status, 'running');
+
+    const stoppedEval = evaluateTimeSessions([
+      { ...reopenedDrafts[0], stop_time: '13:45' },
+    ]);
+    assert.equal(stoppedEval.allValid, true);
+    assert.equal(stoppedEval.completedCount, 1);
+    assert.equal(stoppedEval.pendingCount, 0);
+    assert.equal(stoppedEval.totalMinutes, 255);
+    assert.equal(stoppedEval.totalFormatted, '04:15');
+    assert.equal(stoppedEval.validSessions[0].status, 'completed');
+    assert.equal(stoppedEval.validSessions[0].running_time, '04:15');
+
+    const savedCompletedSessionJob = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        ...savedPendingJob,
+        stop_time: '13:45',
+        machine_running_time: stoppedEval.totalFormatted,
+        run_time_minutes: stoppedEval.totalMinutes,
+        completion_time_minutes: stoppedEval.totalMinutes,
+        time_sessions: stoppedEval.validSessions,
+      }) as CNCJob & Record<string, unknown>
+    );
+    assert.equal(hasJobPendingRunningSession(savedCompletedSessionJob), false);
+    assert.equal(getJobRunningMinutes(savedCompletedSessionJob), 255);
+    assert.equal(getJobRunningTimeDisplay(savedCompletedSessionJob), '04:15');
+  });
+
+  it('supports multiple sessions (mixed completed + pending) and overnight pending -> completed transitions', () => {
+    // Session 1 completed (09:00 -> 11:00 = 120m) + Session 2 overnight started at 23:00 (pending)
+    const mixedEval = evaluateTimeSessions([
+      { id: 's1', start_time: '09:00', stop_time: '11:00', is_overnight: false },
+      { id: 's2', start_time: '23:00', stop_time: '', is_overnight: true },
+    ]);
+    assert.equal(mixedEval.allValid, true);
+    assert.equal(mixedEval.completedCount, 1);
+    assert.equal(mixedEval.pendingCount, 1);
+    assert.equal(mixedEval.totalMinutes, 120);
+    assert.equal(mixedEval.totalFormatted, '02:00');
+    assert.equal(isTimeSessionUnfinished(mixedEval.validSessions[1]), true);
+
+    const mixedJob = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        id: 'mixed_overnight',
+        job_date: '2026-12-16',
+        machine_name: 'Big',
+        start_time: '09:00',
+        stop_time: '',
+        machine_running_time: '02:00',
+        run_time_minutes: 120,
+        is_overnight: true,
+        time_sessions: mixedEval.validSessions,
+      }) as CNCJob & Record<string, unknown>
+    );
+    // Unfinished session #2 contributes 0; only completed session #1 (120m) counts
+    assert.equal(hasJobPendingRunningSession(mixedJob), true);
+    assert.equal(getJobRunningMinutes(mixedJob), 120);
+    assert.deepEqual(splitCNCJobMachiningMinutesByISTDate(mixedJob), {
+      '2026-12-16': 120,
+    });
+
+    // Next morning: Stop Time 02:00 entered on overnight Session 2
+    const allDoneEval = evaluateTimeSessions([
+      { id: 's1', start_time: '09:00', stop_time: '11:00', is_overnight: false },
+      { id: 's2', start_time: '23:00', stop_time: '02:00', is_overnight: true },
+    ]);
+    assert.equal(allDoneEval.allValid, true);
+    assert.equal(allDoneEval.completedCount, 2);
+    assert.equal(allDoneEval.pendingCount, 0);
+    assert.equal(allDoneEval.totalMinutes, 300); // 120 + 180
+    assert.equal(allDoneEval.totalFormatted, '05:00');
+
+    const completedOvernightJob = makeBaseJob({
+      ...mixedJob,
+      stop_time: '02:00',
+      machine_running_time: allDoneEval.totalFormatted,
+      run_time_minutes: allDoneEval.totalMinutes,
+      time_sessions: allDoneEval.validSessions,
+    });
+    assert.deepEqual(splitCNCJobMachiningMinutesByISTDate(completedOvernightJob), {
+      '2026-12-16': 180, // 120m morning + 60m (23:00..24:00)
+      '2026-12-17': 120, // 120m (00:00..02:00)
+    });
+  });
+
+  it('excludes unfinished sessions from Dashboard, Queue, Machine Filters, Operator Stats & Monthly Reports while preserving historical records', () => {
+    const operator: User = {
+      id: 'op_swapnil',
+      name: 'Swapnil',
+      email: 'swapnil@example.com',
+      role: 'cnc_operator',
+      initials: 'SW',
+      status: 'ACTIVE',
+      is_active: true,
+      created_at: '2026-12-01T00:00:00Z',
+    };
+
+    const jobs: CNCJob[] = [
+      // 1. Unfinished Start-Time-only job (even if stale legacy run_time_minutes was 240, must count as 0!)
+      makeBaseJob({
+        id: 'unfinished_pending_1',
+        job_date: '2026-12-16',
+        machine_name: 'Small',
+        operator_id: 'op_swapnil',
+        operator_name: 'Swapnil',
+        status: 'In Progress',
+        amount: 0,
+        start_time: '10:00',
+        stop_time: '',
+        machine_running_time: '',
+        run_time_minutes: 240,
+        time_sessions: [
+          {
+            id: 's_pending',
+            start_time: '10:00',
+            stop_time: '',
+            running_time: '',
+            duration_minutes: 240, // deliberate corrupted/stale duration must NEVER be counted while pending!
+            is_overnight: false,
+            status: 'running',
+          },
+        ],
+      }),
+      // 2. Historical completed job with explicit sessions (Big machine, 180 mins = 3.0 hrs)
+      makeBaseJob({
+        id: 'hist_completed_1',
+        job_date: '2026-12-16',
+        completion_date: '2026-12-16',
+        machine_name: 'Big',
+        operator_id: 'op_swapnil',
+        operator_name: 'Swapnil',
+        status: 'Completed',
+        amount: 3000,
+        start_time: '08:00',
+        stop_time: '11:00',
+        machine_running_time: '03:00',
+        run_time_minutes: 180,
+        time_sessions: [
+          {
+            id: 's_hist_1',
+            start_time: '08:00',
+            stop_time: '11:00',
+            running_time: '03:00',
+            duration_minutes: 180,
+            is_overnight: false,
+          },
+        ],
+      }),
+      // 3. Historical legacy duration-only job (no start/stop timestamps, 90 mins = 1.5 hrs on Small)
+      makeBaseJob({
+        id: 'hist_legacy_duration',
+        job_date: '2026-12-16',
+        completion_date: '2026-12-16',
+        machine_name: 'Small',
+        operator_id: 'op_swapnil',
+        operator_name: 'Swapnil',
+        status: 'Completed',
+        amount: 1200,
+        start_time: undefined,
+        stop_time: undefined,
+        machine_running_time: undefined,
+        run_time_minutes: 90,
+        time_sessions: undefined,
+      }),
+    ];
+
+    // Dashboard metrics: Small = 1.5h (legacy), Big = 3.0h, Total = 4.5h (270m); pending contributes 0!
+    const dash = computeCNCDashboardMetrics({
+      cncJobs: jobs,
+      pendingQueueOrders: [] as Order[],
+      cncTools: [] as CNCTool[],
+      preset: 'today',
+      costConfig: DEFAULT_COST_CONFIG,
+      now: NOW_DEC_16,
+    });
+    assert.equal(dash.machiningMinutes, 270);
+    assert.equal(dash.machiningHours, '4.5');
+    assert.equal(dash.smallMachineHours, '1.5');
+    assert.equal(dash.bigMachineHours, '3.0');
+    assert.equal(dash.inProgressJobsCount, 1);
+    assert.equal(dash.completedJobsCount, 2);
+
+    // Monthly Report summary matches Dashboard totals identically
+    const monthly = computeCNCReportSummary({
+      cncJobs: jobs,
+      startYMD: '2026-12-01',
+      endYMD: '2026-12-31',
+    });
+    assert.equal(monthly.machiningMinutes, 270);
+    assert.equal(monthly.smallMachineHours, '1.5');
+    assert.equal(monthly.bigMachineHours, '3.0');
+    assert.equal(monthly.completedJobsCount, 2);
+    assert.equal(monthly.completedWorkValue, 4200);
+
+    // Queue Summary matches
+    const queueSummary = computeCNCQueueSummary({
+      jobs,
+      startYMD: '2026-12-16',
+      endYMD: '2026-12-16',
+    });
+    assert.equal(queueSummary.machiningMinutes, 270);
+    assert.equal(queueSummary.smallMachineHours, '1.5');
+    assert.equal(queueSummary.bigMachineHours, '3.0');
+
+    // Operator Stats: assigned=3, inProgress=1, completed=2, totalRunningMinutes=270 (pending excluded!)
+    const opStats = computeOperatorJobStats(operator, jobs);
+    assert.equal(opStats.assignedCount, 3);
+    assert.equal(opStats.inProgressCount, 1);
+    assert.equal(opStats.completedCount, 2);
+    assert.equal(opStats.totalRunningMinutes, 270);
+    assert.equal(opStats.totalRunningHHMM, '04:30');
+
+    // Queue Machine & Date/Time filters include the running Start-Time-only job cleanly at its start time
+    const pendingItem = {
+      id: jobs[0].id,
+      job_date: jobs[0].job_date,
+      machine_name: jobs[0].machine_name,
+      start_time: jobs[0].start_time,
+      stop_time: jobs[0].stop_time,
+      rawJob: jobs[0],
+    };
+    assert.equal(matchesQueueMachineFilter(pendingItem, 'Small'), true);
+    assert.equal(matchesQueueMachineFilter(pendingItem, 'Big'), false);
+    assert.equal(
+      matchesQueueDateAndTimeFilter(
+        pendingItem,
+        {
+          datePreset: 'today',
+          customStartDate: '',
+          customEndDate: '',
+          startTime: '09:30',
+          endTime: '10:30',
+        },
+        NOW_DEC_16
+      ),
+      true
+    );
+    assert.equal(sumCNCJobMachiningMinutesInRange(jobs[0], null, null), 0);
   });
 });

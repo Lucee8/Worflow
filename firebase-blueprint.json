@@ -7,8 +7,10 @@
       "properties": {
         "id": { "type": "string", "description": "Auth UID and unique internal key" },
         "auth_uid": { "type": "string", "description": "Linked Firebase Auth UID" },
+        "login_id": { "type": "string", "description": "Assigned User ID used for login" },
+        "login_id_normalized": { "type": "string", "description": "Lowercase normalized Login ID used for unique authentication resolution" },
         "name": { "type": "string", "description": "Display name of the artisan or manager" },
-        "email": { "type": "string", "description": "Email address for login" },
+        "email": { "type": "string", "description": "Optional contact email or internal synthetic auth identifier" },
         "role": { "type": "string", "enum": ["super_admin", "admin", "manager", "wood_tab_manager", "cnc_workshop", "cnc_manager", "cnc_operator", "carpenter", "polish_person", "qc_staff"], "description": "System access control level" },
         "initials": { "type": "string", "description": "Uppercase abbreviation initials" },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "SUSPENDED", "LOCKED"], "description": "Authorization lifecycle status" },
@@ -914,11 +916,13 @@
             "type": "object",
             "properties": {
               "id": { "type": "string" },
+              "session_date": { "type": "string" },
               "start_time": { "type": "string" },
               "stop_time": { "type": "string" },
               "running_time": { "type": "string" },
               "duration_minutes": { "type": "number" },
-              "is_overnight": { "type": "boolean" }
+              "is_overnight": { "type": "boolean" },
+              "status": { "type": "string", "enum": ["running", "completed"] }
             }
           }
         },
@@ -1014,6 +1018,7 @@
       "properties": {
         "auth_uid": { "type": "string" },
         "userId": { "type": "string" },
+        "login_id": { "type": "string" },
         "email": { "type": "string" },
         "name": { "type": "string" },
         "role": { "type": "string" },
@@ -1021,6 +1026,19 @@
         "updated_at": { "type": "string", "format": "date-time" }
       },
       "required": ["auth_uid", "userId", "role", "status"]
+    },
+    "userLoginId": {
+      "title": "User Login ID Index",
+      "description": "Server-managed unique Login ID index keyed by SHA-256 hash of normalized Login ID",
+      "type": "object",
+      "properties": {
+        "login_id_hash": { "type": "string" },
+        "login_id_normalized": { "type": "string" },
+        "userId": { "type": "string" },
+        "auth_uid": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["login_id_hash", "login_id_normalized", "userId"]
     },
     "operatorInvite": {
       "title": "Operator Activation Invite",
@@ -1295,9 +1313,13 @@
       "schema": "userAuthMap",
       "description": "Firebase Auth UID to internal staff profile and role lookup"
     },
+    "/userLoginIds/{loginIdHash}": {
+      "schema": "userLoginId",
+      "description": "Unique SHA-256 Login ID index resolving staff userId and Auth UID server-side"
+    },
     "/operatorInvites/{inviteId}": {
       "schema": "operatorInvite",
-      "description": "Hashed email invite metadata for first-time operator/staff activation"
+      "description": "Hashed email invite metadata for legacy compatibility"
     },
     "/recentlyDeleted/{trashId}": {
       "schema": "recentlyDeletedItem",

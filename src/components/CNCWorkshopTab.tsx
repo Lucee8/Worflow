@@ -1,6 +1,19 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { sendPasswordResetEmail } from 'firebase/auth';
 import { auth } from '../db/firebase';
+import { isSuperAdminUser } from '../permissions';
+import {
+  getDisplayContactEmail,
+  getDisplayLoginId,
+  isInternalSyntheticAuthEmail,
+  normalizeLoginId,
+  suggestLoginIdFromUser,
+  toInternalStaffAuthEmail,
+  validateAssignedLoginId,
+} from '../db/loginIdUtils';
+import {
+  formatStaffPasswordUpdateError,
+  setStaffLoginPasswordRemote,
+} from '../db/staffAuthService';
 import { 
   Order, 
   Customer, 
@@ -63,6 +76,7 @@ import {
 } from './cncQueueDateTimeFilter';
 import { getKolkataDateParts, getKolkataDateString, parseDateTimestampMs } from './DateRangeFilter';
 import {
+  CNC_SESSION_RUNNING_LABEL,
   CNC_MACHINES,
   CNC_MATERIAL_OPTIONS,
   CNCMaterialOption,
@@ -77,6 +91,8 @@ import {
   createEmptyTimeSession,
   normalizeJobTimeSessions,
   evaluateTimeSessions,
+  hasJobPendingRunningSession,
+  isTimeSessionUnfinished,
   isAdminRole,
   isOperatorRole,
   isCNCManagerRole,
@@ -164,6 +180,7 @@ import {
   UserX,
   KeyRound,
   Eye,
+  EyeOff,
   Moon,
   Image as ImageIcon
 } from 'lucide-react';
@@ -183,8 +200,8 @@ interface CNCWorkshopTabProps {
   onSaveTool: (tool: CNCTool) => Promise<void> | void;
   onDeleteTool: (toolId: string) => Promise<void> | void;
   onUpdateOrder: (order: Order, newLog?: StatusLog) => Promise<void> | void;
-  onAddUser?: (user: User) => void;
-  onUpdateUser?: (user: User) => void;
+  onAddUser?: (user: User) => void | Promise<void>;
+  onUpdateUser?: (user: User) => void | Promise<void>;
   onDeleteUser?: (userId: string) => void;
 }
 
@@ -384,22 +401,29 @@ export default function CNCWorkshopTab({
   const [editingOperator, setEditingOperator] = useState<User | null>(null);
   const [operatorForm, setOperatorForm] = useState<{
     name: string;
+    loginId: string;
     email: string;
+    password: string;
     phone: string;
     initials: string;
     status: UserStatus;
   }>({
     name: '',
+    loginId: '',
     email: '',
+    password: '',
     phone: '',
     initials: '',
     status: 'ACTIVE',
   });
+  const [showOperatorPassword, setShowOperatorPassword] = useState(false);
+  const [isSavingOperator, setIsSavingOperator] = useState(false);
   const [operatorFormError, setOperatorFormError] = useState<string | null>(null);
   const [operatorActionBanner, setOperatorActionBanner] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const isSuperAdmin = isSuperAdminUser(currentUser);
 
   // Quick Action on Order Queue
   const [selectedOrderForJob, setSelectedOrderForJob] = useState<Order | null>(null);
@@ -1966,16 +1990,25 @@ export default function CNCWorkshopTab({
     if (!isLegacyNoTimeEdit) {
       if (!liveSessionsEvaluation.allValid || liveSessionsEvaluation.validSessions.length === 0) {
         setJobFormError(
-          liveSessionsEvaluation.error || 'Please enter valid Start Time and Stop Time values.'
+          liveSessionsEvaluation.error || 'Please enter a valid Start Time.'
         );
         return;
       }
       finalTimeSessions = liveSessionsEvaluation.validSessions;
       finalStartTime = liveSessionsEvaluation.validSessions[0].start_time;
+      const lastSession =
+        liveSessionsEvaluation.validSessions[liveSessionsEvaluation.validSessions.length - 1];
+      const lastCompletedSession = [...liveSessionsEvaluation.validSessions]
+        .reverse()
+        .find((s) => s.status !== 'running' && Boolean(s.stop_time));
       finalStopTime =
-        liveSessionsEvaluation.validSessions[liveSessionsEvaluation.validSessions.length - 1]
-          .stop_time;
-      finalRunningTimeFormatted = liveSessionsEvaluation.totalFormatted;
+        lastSession.status === 'running' ? '' : lastCompletedSession?.stop_time || '';
+      finalRunningTimeFormatted =
+        liveSessionsEvaluation.totalMinutes > 0
+          ? liveSessionsEvaluation.totalFormatted
+          : liveSessionsEvaluation.hasPendingSessions
+          ? ''
+          : '00:00';
       finalIsOvernight = liveSessionsEvaluation.validSessions.some((s) => s.is_overnight);
       compMinutes = liveSessionsEvaluation.totalMinutes;
     } else {
@@ -2098,7 +2131,18 @@ export default function CNCWorkshopTab({
     setIsSavingJobForm(true);
 
     // Upload any newly staged Job Images to Firebase Storage under cnc-job-images/{jobId}/
-    let finalJobImages: CNCJobImage[] = [...existingJobImages];
+    // Keep staged entries in pendingJobImages and DO NOT mutate existingJobImages until Firestore save succeeds;
+    // on any upload error or Firestore save error, delete newly uploaded Storage files so no orphans remain.
+    const uploadedInThisAttempt: Array<{ staged: StagedCNCJobImage; record: CNCJobImage }> = [];
+    const rollbackUploadedAttemptImages = async () => {
+      if (uploadedInThisAttempt.length === 0) return;
+      await Promise.allSettled(
+        uploadedInThisAttempt.map((entry) =>
+          deleteCNCJobImageFromStorage(entry.record.storagePath)
+        )
+      );
+    };
+
     if (pendingJobImages.length > 0) {
       if (!auth.currentUser) {
         const authMsg =
@@ -2144,17 +2188,22 @@ export default function CNCWorkshopTab({
             uploadedBy: currentUser.name || currentUser.id,
           };
 
-          finalJobImages = [...finalJobImages, newRecord];
-          setExistingJobImages((prev) => [...prev, newRecord]);
-          revokePendingImageUrls([staged]);
-          setPendingJobImages((prev) => prev.filter((item) => item.tempId !== staged.tempId));
+          uploadedInThisAttempt.push({ staged, record: newRecord });
+          setPendingJobImages((prev) =>
+            prev.map((item) =>
+              item.tempId === staged.tempId
+                ? { ...item, status: 'uploading', progress: 100 }
+                : item
+            )
+          );
         } catch (imgErr: any) {
+          await rollbackUploadedAttemptImages();
           const errMsg = imgErr?.message || `Failed to upload image "${staged.fileName}".`;
           setPendingJobImages((prev) =>
             prev.map((item) =>
               item.tempId === staged.tempId
-                ? { ...item, status: 'error', error: errMsg }
-                : item
+                ? { ...item, status: 'error', progress: 0, error: errMsg }
+                : { ...item, status: 'pending', progress: undefined, error: undefined }
             )
           );
           setJobImageUploadError(errMsg);
@@ -2164,6 +2213,11 @@ export default function CNCWorkshopTab({
         }
       }
     }
+
+    const finalJobImages: CNCJobImage[] = [
+      ...existingJobImages,
+      ...uploadedInThisAttempt.map((entry) => entry.record),
+    ];
 
     const shouldPersistJobImages =
       finalJobImages.length > 0 || Boolean(editingJob && Array.isArray(editingJob.job_images));
@@ -2236,6 +2290,14 @@ export default function CNCWorkshopTab({
     try {
       await onSaveJob(jobToSave);
 
+      // Commit UI image state only after Firestore job write succeeds
+      if (uploadedInThisAttempt.length > 0) {
+        const uploadedTempIds = new Set(uploadedInThisAttempt.map((entry) => entry.staged.tempId));
+        revokePendingImageUrls(uploadedInThisAttempt.map((entry) => entry.staged));
+        setExistingJobImages(finalJobImages);
+        setPendingJobImages((prev) => prev.filter((item) => !uploadedTempIds.has(item.tempId)));
+      }
+
       // Persist staged program files subcollection metadata only after the parent CNC job exists in Firestore
       if (!editingJob && stagedProgramFiles.length > 0) {
         const activeStaged = stagedProgramFiles.filter((f) => f.isActive !== false);
@@ -2290,7 +2352,7 @@ export default function CNCWorkshopTab({
             changed_by_name: currentUser.name || 'CNC Workshop Manager',
             changed_by_role: currentUser.role,
             timestamp: nowIso,
-            note: `CNC Workshop log recorded: [${jobToSave.job_type}] on ${jobToSave.machine_name}. Status: ${jobToSave.status}. Operator: ${jobToSave.operator_name}. Running Time: ${jobToSave.machine_running_time || '—'}.`,
+            note: `CNC Workshop log recorded: [${jobToSave.job_type}] on ${jobToSave.machine_name}. Status: ${jobToSave.status}. Operator: ${jobToSave.operator_name}. Running Time: ${jobToSave.machine_running_time || (hasJobPendingRunningSession(jobToSave) ? CNC_SESSION_RUNNING_LABEL : '—')}.`,
           };
 
           await onUpdateOrder(updatedOrder, log);
@@ -2299,10 +2361,25 @@ export default function CNCWorkshopTab({
 
       setIsJobModalOpen(false);
     } catch (saveErr: any) {
+      await rollbackUploadedAttemptImages();
+      if (uploadedInThisAttempt.length > 0) {
+        const rolledBackIds = new Set(uploadedInThisAttempt.map((entry) => entry.staged.tempId));
+        setPendingJobImages((prev) =>
+          prev.map((item) =>
+            rolledBackIds.has(item.tempId)
+              ? { ...item, status: 'pending', progress: undefined, error: undefined }
+              : item
+          )
+        );
+      }
       console.error('Failed saving CNC job or program file metadata:', saveErr);
-      setJobFormError(
-        saveErr?.message || 'Unable to save CNC job or program file metadata. Please check your permissions and retry.'
-      );
+      const saveErrMsg =
+        saveErr?.message ||
+        'Unable to save CNC job or program file metadata. Please check your permissions and retry.';
+      if (uploadedInThisAttempt.length > 0 || shouldPersistJobImages) {
+        setJobImageUploadError(saveErrMsg);
+      }
+      setJobFormError(saveErrMsg);
     } finally {
       setIsSavingJobForm(false);
     }
@@ -2493,9 +2570,13 @@ export default function CNCWorkshopTab({
   const handleOpenAddOperatorModal = () => {
     setEditingOperator(null);
     setOperatorFormError(null);
+    setShowOperatorPassword(false);
+    setIsSavingOperator(false);
     setOperatorForm({
       name: '',
+      loginId: '',
       email: '',
+      password: '',
       phone: '',
       initials: '',
       status: 'ACTIVE',
@@ -2506,9 +2587,13 @@ export default function CNCWorkshopTab({
   const handleOpenEditOperatorModal = (op: User) => {
     setEditingOperator(op);
     setOperatorFormError(null);
+    setShowOperatorPassword(false);
+    setIsSavingOperator(false);
     setOperatorForm({
       name: op.name || '',
-      email: op.email || '',
+      loginId: getDisplayLoginId(op),
+      email: getDisplayContactEmail(op),
+      password: '',
       phone: op.phone || '',
       initials: op.initials || '',
       status: isUserActiveStatus(op) ? 'ACTIVE' : 'INACTIVE',
@@ -2516,30 +2601,67 @@ export default function CNCWorkshopTab({
     setIsOperatorModalOpen(true);
   };
 
-  const handleSubmitOperatorForm = (e: React.FormEvent) => {
+  const handleSubmitOperatorForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canManageOperators) return;
+    if (!canManageOperators || isSavingOperator) return;
     setOperatorFormError(null);
 
     const cleanName = operatorForm.name.trim();
+    const loginIdClean = operatorForm.loginId.trim();
+    const loginIdNormalized = normalizeLoginId(loginIdClean);
     const cleanEmail = operatorForm.email.trim().toLowerCase();
+    const hasExplicitPassword = isSuperAdmin && operatorForm.password.length > 0;
+
     if (!cleanName) {
       setOperatorFormError('Operator name is required.');
       return;
     }
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setOperatorFormError('Please enter a valid operator email address.');
+
+    const loginIdError = validateAssignedLoginId(loginIdNormalized);
+    if (loginIdError) {
+      setOperatorFormError(loginIdError);
       return;
     }
 
-    const duplicate = users.find(
+    const duplicateLoginId = users.find(
       (u) =>
-        u.email.trim().toLowerCase() === cleanEmail &&
+        normalizeLoginId(getDisplayLoginId(u)) === loginIdNormalized &&
         u.id !== editingOperator?.id
     );
-    if (duplicate) {
-      setOperatorFormError(`Email "${cleanEmail}" is already assigned to ${duplicate.name}.`);
+    if (duplicateLoginId) {
+      setOperatorFormError(
+        `Login ID "${loginIdNormalized}" is already assigned to ${duplicateLoginId.name}. Every Login ID must be unique.`
+      );
       return;
+    }
+
+    if (cleanEmail) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setOperatorFormError('Please enter a valid contact email address.');
+        return;
+      }
+      const duplicate = users.find(
+        (u) =>
+          (u.email || '').trim().toLowerCase() === cleanEmail &&
+          u.id !== editingOperator?.id
+      );
+      if (duplicate) {
+        setOperatorFormError(`Contact email "${cleanEmail}" is already assigned to ${duplicate.name}.`);
+        return;
+      }
+    }
+
+    if (hasExplicitPassword) {
+      if (
+        operatorForm.password.length < 8 ||
+        operatorForm.password.length > 128 ||
+        !operatorForm.password.trim()
+      ) {
+        setOperatorFormError(
+          'Login password must be between 8 and 128 characters and cannot be blank spaces.'
+        );
+        return;
+      }
     }
 
     const computedInitials =
@@ -2552,46 +2674,104 @@ export default function CNCWorkshopTab({
         .slice(0, 2) ||
       'OP';
 
-    if (editingOperator) {
-      const updatedOp: User = {
-        ...editingOperator,
-        name: cleanName,
-        email: cleanEmail,
-        phone: operatorForm.phone.trim(),
-        initials: computedInitials,
-        role: 'cnc_operator',
-        status: operatorForm.status,
-        is_active: operatorForm.status === 'ACTIVE',
-      };
-      onUpdateUser?.(updatedOp);
-      setOperatorActionBanner({
-        type: 'success',
-        message: `Updated operator ${updatedOp.name} (${updatedOp.email}).`,
-      });
-    } else {
-      const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-      const newOp: User = {
-        id: `user_cnc_op_${slug || generateUUID().split('-')[0]}_${generateUUID().slice(0, 4)}`,
-        name: cleanName,
-        email: cleanEmail,
-        phone: operatorForm.phone.trim(),
-        initials: computedInitials,
-        role: 'cnc_operator',
-        status: operatorForm.status,
-        is_active: operatorForm.status === 'ACTIVE',
-        password_configured: false,
-        activation_status: 'PENDING_ACTIVATION',
-        created_at: new Date().toISOString(),
-        created_by: currentUser.id,
-      };
-      onAddUser?.(newOp);
-      setOperatorActionBanner({
-        type: 'success',
-        message: `Added operator ${newOp.name}. They can activate their account on the login screen using ${newOp.email}.`,
-      });
-    }
+    setIsSavingOperator(true);
+    try {
+      if (editingOperator) {
+        const previousLoginIdNormalized = normalizeLoginId(getDisplayLoginId(editingOperator));
+        const loginIdChanged = loginIdNormalized !== previousLoginIdNormalized;
+        const effectiveEmail =
+          cleanEmail ||
+          (loginIdNormalized &&
+          (!editingOperator.email ||
+            isInternalSyntheticAuthEmail(editingOperator.email) ||
+            editingOperator.email.endsWith('@example.com'))
+            ? toInternalStaffAuthEmail(loginIdNormalized)
+            : editingOperator.email);
 
-    setIsOperatorModalOpen(false);
+        const updatedOp: User = {
+          ...editingOperator,
+          name: cleanName,
+          login_id: loginIdClean,
+          login_id_normalized: loginIdNormalized,
+          email: effectiveEmail,
+          phone: operatorForm.phone.trim(),
+          initials: computedInitials,
+          role: 'cnc_operator',
+          status: operatorForm.status,
+          is_active: operatorForm.status === 'ACTIVE',
+        };
+        await Promise.resolve(onUpdateUser?.(updatedOp));
+
+        const shouldSyncRemoteCredentials =
+          isSuperAdmin &&
+          (hasExplicitPassword ||
+            (loginIdChanged && Boolean(editingOperator.auth_uid || editingOperator.password_configured)));
+
+        if (shouldSyncRemoteCredentials) {
+          try {
+            await setStaffLoginPasswordRemote({
+              userId: updatedOp.id,
+              loginId: loginIdNormalized,
+              ...(hasExplicitPassword ? { newPassword: operatorForm.password } : {}),
+            });
+          } catch (credErr) {
+            setOperatorFormError(formatStaffPasswordUpdateError(credErr));
+            return;
+          }
+        }
+
+        setOperatorActionBanner({
+          type: 'success',
+          message: hasExplicitPassword
+            ? `Updated operator ${updatedOp.name} (Login ID: ${loginIdNormalized}) and password.`
+            : `Updated operator ${updatedOp.name} (Login ID: ${loginIdNormalized}).`,
+        });
+      } else {
+        const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+        const effectiveEmail = cleanEmail || toInternalStaffAuthEmail(loginIdNormalized);
+        const newOp: User = {
+          id: `user_cnc_op_${slug || generateUUID().split('-')[0]}_${generateUUID().slice(0, 4)}`,
+          name: cleanName,
+          login_id: loginIdClean,
+          login_id_normalized: loginIdNormalized,
+          email: effectiveEmail,
+          phone: operatorForm.phone.trim(),
+          initials: computedInitials,
+          role: 'cnc_operator',
+          status: operatorForm.status,
+          is_active: operatorForm.status === 'ACTIVE',
+          password_configured: false,
+          activation_status: 'PENDING_ACTIVATION',
+          created_at: new Date().toISOString(),
+          created_by: currentUser.id,
+        };
+        await Promise.resolve(onAddUser?.(newOp));
+
+        if (hasExplicitPassword) {
+          try {
+            await setStaffLoginPasswordRemote({
+              userId: newOp.id,
+              loginId: loginIdNormalized,
+              newPassword: operatorForm.password,
+            });
+          } catch (credErr) {
+            setOperatorFormError(formatStaffPasswordUpdateError(credErr));
+            return;
+          }
+        }
+
+        setOperatorActionBanner({
+          type: 'success',
+          message: hasExplicitPassword
+            ? `Added operator ${newOp.name} with Login ID "${loginIdNormalized}" and assigned password.`
+            : `Added operator ${newOp.name} (Login ID: ${loginIdNormalized}). Ask a Super Admin to assign their login password.`,
+        });
+      }
+
+      setIsOperatorModalOpen(false);
+    } finally {
+      setIsSavingOperator(false);
+    }
   };
 
   const handleToggleOperatorStatus = (op: User) => {
@@ -2606,24 +2786,6 @@ export default function CNCWorkshopTab({
       type: 'success',
       message: `${op.name} marked as ${nextStatus}.`,
     });
-  };
-
-  const handleSendOperatorPasswordReset = async (op: User) => {
-    if (!canManageOperators || !op.email) return;
-    try {
-      await sendPasswordResetEmail(auth, op.email.trim().toLowerCase());
-      setOperatorActionBanner({
-        type: 'success',
-        message: `Password reset email sent to ${op.email}.`,
-      });
-    } catch (err: any) {
-      setOperatorActionBanner({
-        type: 'error',
-        message:
-          err?.message ||
-          `Could not send reset email to ${op.email}. Ensure Email/Password sign-in is enabled and the operator has activated their account.`,
-      });
-    }
   };
 
   return (
@@ -3070,6 +3232,8 @@ export default function CNCWorkshopTab({
                       <span>
                         {job.start_time && job.stop_time
                           ? `${job.start_time} – ${job.stop_time} (${getJobRunningTimeDisplay(job)})`
+                          : job.start_time && !job.stop_time
+                          ? `${job.start_time} – Pending (${CNC_SESSION_RUNNING_LABEL})`
                           : `Runtime: ${getJobRunningTimeDisplay(job)}`}
                       </span>
                     </div>
@@ -4404,18 +4568,24 @@ export default function CNCWorkshopTab({
                             ? getJobRunningTimeDisplay(item.rawJob)
                             : formatJobDurationDisplay(item.completion_time_value, item.completion_time_unit, item.completion_time)}
                         </div>
+                        {item.rawJob && hasJobPendingRunningSession(item.rawJob) && (
+                          <div className="text-[10px] font-semibold text-amber-700">
+                            {CNC_SESSION_RUNNING_LABEL}
+                          </div>
+                        )}
                         {item.rawJob?.time_sessions && item.rawJob.time_sessions.length > 1 ? (
                           <div className="text-[10px] font-mono text-teal-700 font-semibold">
                             {item.rawJob.time_sessions.length} sessions
                           </div>
-                        ) : (
-                          item.start_time &&
-                          item.stop_time && (
-                            <div className="text-[10px] font-mono text-stone-400">
-                              {item.start_time} – {item.stop_time}{item.is_overnight ? ' (+1d)' : ''}
-                            </div>
-                          )
-                        )}
+                        ) : item.start_time && item.stop_time ? (
+                          <div className="text-[10px] font-mono text-stone-400">
+                            {item.start_time} – {item.stop_time}{item.is_overnight ? ' (+1d)' : ''}
+                          </div>
+                        ) : item.start_time ? (
+                          <div className="text-[10px] font-mono text-amber-700">
+                            {item.start_time} – Pending
+                          </div>
+                        ) : null}
                       </td>
                       {!isOperator && (
                         <td className="py-3 px-3 text-right font-bold text-stone-900 whitespace-nowrap">
@@ -4710,19 +4880,34 @@ export default function CNCWorkshopTab({
                             </span>
                             {job?.time_sessions && job.time_sessions.length > 0 ? (
                               <div className="mt-0.5 space-y-0.5">
-                                {job.time_sessions.map((s, sIdx) => (
-                                  <span key={s.id || sIdx} className="text-[10px] font-mono text-stone-500 block">
-                                    #{sIdx + 1}: {format24HourTo12HourDisplay(s.start_time) || s.start_time} – {format24HourTo12HourDisplay(s.stop_time) || s.stop_time} ({s.running_time})
-                                  </span>
-                                ))}
+                                {job.time_sessions.map((s, sIdx) => {
+                                  const isSessionPending = isTimeSessionUnfinished(s);
+                                  const startLabel = format24HourTo12HourDisplay(s.start_time) || s.start_time;
+                                  const stopLabel = isSessionPending
+                                    ? 'Pending'
+                                    : format24HourTo12HourDisplay(s.stop_time) || s.stop_time;
+                                  return (
+                                    <span
+                                      key={s.id || sIdx}
+                                      className={`text-[10px] font-mono block ${
+                                        isSessionPending ? 'text-amber-700 font-semibold' : 'text-stone-500'
+                                      }`}
+                                    >
+                                      #{sIdx + 1}: {startLabel} – {stopLabel} (
+                                      {isSessionPending ? CNC_SESSION_RUNNING_LABEL : s.running_time})
+                                    </span>
+                                  );
+                                })}
                               </div>
-                            ) : (
-                              job?.start_time && job?.stop_time && (
-                                <span className="text-[10px] font-mono text-stone-400 block">
-                                  {job.start_time} – {job.stop_time}{job.is_overnight ? ' (+1d)' : ''}
-                                </span>
-                              )
-                            )}
+                            ) : job?.start_time && job?.stop_time ? (
+                              <span className="text-[10px] font-mono text-stone-400 block">
+                                {job.start_time} – {job.stop_time}{job.is_overnight ? ' (+1d)' : ''}
+                              </span>
+                            ) : job?.start_time ? (
+                              <span className="text-[10px] font-mono text-amber-700 font-semibold block">
+                                {job.start_time} – Pending ({CNC_SESSION_RUNNING_LABEL})
+                              </span>
+                            ) : null}
                           </div>
 
                           {!isOperator && (
@@ -5718,10 +5903,23 @@ export default function CNCWorkshopTab({
                       <td className="p-3 text-stone-600">{j.machine_name}</td>
                       <td className="p-3 font-mono text-stone-700">{j.start_time || '—'}</td>
                       <td className="p-3 font-mono text-stone-700">
-                        {j.stop_time || '—'}{j.is_overnight && j.stop_time ? ' (+1d)' : ''}
+                        {j.stop_time ? (
+                          <>
+                            {j.stop_time}{j.is_overnight ? ' (+1d)' : ''}
+                          </>
+                        ) : j.start_time ? (
+                          <span className="text-amber-700 font-semibold">Pending</span>
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="p-3 font-mono font-bold text-stone-900">
                         <div>{getJobRunningTimeDisplay(j)}</div>
+                        {hasJobPendingRunningSession(j) && (
+                          <div className="text-[10px] font-sans font-semibold text-amber-700">
+                            {CNC_SESSION_RUNNING_LABEL}
+                          </div>
+                        )}
                         {j.time_sessions && j.time_sessions.length > 1 && (
                           <div className="text-[10px] font-normal text-teal-700">
                             {j.time_sessions.length} sessions
@@ -5765,7 +5963,7 @@ export default function CNCWorkshopTab({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Add CNC operators, control active status, trigger Firebase password reset emails, and inspect operator job output.
+                Add CNC operators, assign unique Login IDs, control active status, and inspect operator job output.
               </p>
             </div>
 
@@ -5807,7 +6005,7 @@ export default function CNCWorkshopTab({
                 type="text"
                 value={operatorSearchTerm}
                 onChange={(e) => setOperatorSearchTerm(e.target.value)}
-                placeholder="Search operator name, email, phone..."
+                placeholder="Search operator name, Login ID, contact..."
                 className="w-full pl-9 pr-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#115e59]"
               />
             </div>
@@ -5829,7 +6027,7 @@ export default function CNCWorkshopTab({
                 <thead className="bg-[#115e59]/5 border-b border-stone-200 text-stone-600 font-bold uppercase tracking-wider text-[10px]">
                   <tr>
                     <th className="py-3 px-4">Operator</th>
-                    <th className="py-3 px-3">Email & Phone</th>
+                    <th className="py-3 px-3">Login ID & Contact</th>
                     <th className="py-3 px-3">Account Status</th>
                     <th className="py-3 px-3">Auth Setup</th>
                     <th className="py-3 px-3 text-center">Assigned / Done</th>
@@ -5841,10 +6039,13 @@ export default function CNCWorkshopTab({
                   {allOperators
                     .filter((op) => {
                       const q = operatorSearchTerm.trim().toLowerCase();
+                      const opLoginId = getDisplayLoginId(op).toLowerCase();
+                      const opContactEmail = getDisplayContactEmail(op).toLowerCase();
                       const matchSearch =
                         !q ||
                         op.name.toLowerCase().includes(q) ||
-                        op.email.toLowerCase().includes(q) ||
+                        opLoginId.includes(q) ||
+                        opContactEmail.includes(q) ||
                         (op.phone || '').toLowerCase().includes(q);
                       const active = isUserActiveStatus(op);
                       const matchStatus =
@@ -5856,6 +6057,8 @@ export default function CNCWorkshopTab({
                     .map((op) => {
                       const opStats = computeOperatorJobStats(op, activeAllCncJobs);
                       const isActive = isUserActiveStatus(op);
+                      const opLoginId = getDisplayLoginId(op);
+                      const opContactEmail = getDisplayContactEmail(op);
                       return (
                         <tr key={op.id} className="hover:bg-stone-50/70 transition">
                           <td className="py-3 px-4">
@@ -5870,8 +6073,18 @@ export default function CNCWorkshopTab({
                             </div>
                           </td>
                           <td className="py-3 px-3">
-                            <div className="font-medium text-slate-800">{op.email}</div>
-                            <div className="text-[11px] text-stone-500">{op.phone || '—'}</div>
+                            <div className="font-mono font-bold text-slate-900">
+                              {opLoginId ? (
+                                opLoginId
+                              ) : (
+                                <span className="text-amber-700 font-sans font-semibold">
+                                  Login ID unassigned
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-stone-500">
+                              {opContactEmail || op.phone || '—'}
+                            </div>
                           </td>
                           <td className="py-3 px-3">
                             <span
@@ -5934,15 +6147,6 @@ export default function CNCWorkshopTab({
                                 {isActive ? <UserX size={12} /> : <UserCheck size={12} />}
                                 <span>{isActive ? 'Deactivate' : 'Activate'}</span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => handleSendOperatorPasswordReset(op)}
-                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                                title="Send Firebase password reset email"
-                              >
-                                <KeyRound size={12} />
-                                <span>Reset</span>
-                              </button>
                               {onDeleteUser && (
                                 <button
                                   type="button"
@@ -5993,7 +6197,7 @@ export default function CNCWorkshopTab({
                     {editingOperator ? `Edit Operator: ${editingOperator.name}` : 'Add New CNC Operator'}
                   </h3>
                   <p className="text-[11px] text-teal-100/80">
-                    Operator activates their own password on first login
+                    Assign a unique User ID and password credentials for operator login
                   </p>
                 </div>
               </div>
@@ -6028,15 +6232,47 @@ export default function CNCWorkshopTab({
               </div>
 
               <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-semibold text-stone-700 block">
+                    Login ID (User ID) <span className="text-rose-500">*</span>
+                  </label>
+                  {editingOperator && !operatorForm.loginId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOperatorForm({
+                          ...operatorForm,
+                          loginId: suggestLoginIdFromUser(editingOperator),
+                        })
+                      }
+                      className="text-[11px] font-bold text-teal-700 hover:underline cursor-pointer"
+                    >
+                      Suggest ID
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={operatorForm.loginId}
+                  onChange={(e) => setOperatorForm({ ...operatorForm, loginId: e.target.value })}
+                  placeholder="e.g. swapnil.cnc"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="w-full px-3.5 py-2.5 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold text-stone-900 focus:outline-none focus:ring-1 focus:ring-teal-700"
+                />
+              </div>
+
+              <div>
                 <label className="text-xs font-semibold text-stone-700 block mb-1">
-                  Operator Email <span className="text-rose-500">*</span>
+                  Contact Email <span className="text-stone-400 font-normal">(Optional)</span>
                 </label>
                 <input
                   type="email"
-                  required
                   value={operatorForm.email}
                   onChange={(e) => setOperatorForm({ ...operatorForm, email: e.target.value })}
-                  placeholder="operator@workshop.com"
+                  placeholder="Optional contact email (not required for login)"
                   className="w-full px-3.5 py-2.5 bg-white border border-stone-200 rounded-xl text-xs font-medium text-stone-900 focus:outline-none focus:ring-1 focus:ring-teal-700"
                 />
               </div>
@@ -6070,24 +6306,61 @@ export default function CNCWorkshopTab({
                 </div>
               </div>
 
-              <div className="p-3 bg-teal-50/70 border border-teal-200/80 rounded-xl text-[11px] text-teal-900">
-                No default password is stored. Once saved, the operator uses <strong>Activate Account</strong> on the login screen with their assigned email to set their private Firebase Auth password.
-              </div>
+              {isSuperAdmin ? (
+                <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl space-y-1.5">
+                  <label className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
+                    <KeyRound size={12} className="text-teal-700" />
+                    <span>
+                      {editingOperator?.password_configured
+                        ? 'Reset Login Password (Optional)'
+                        : 'Assign Login Password (Optional)'}
+                    </span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showOperatorPassword ? 'text' : 'password'}
+                      value={operatorForm.password}
+                      onChange={(e) => setOperatorForm({ ...operatorForm, password: e.target.value })}
+                      placeholder={
+                        editingOperator?.password_configured
+                          ? 'Leave blank to keep existing password'
+                          : 'Min 8 characters to provision login now'
+                      }
+                      autoComplete="new-password"
+                      className="w-full px-3.5 py-2.5 pr-10 bg-white border border-stone-200 rounded-xl text-xs font-medium text-stone-900 focus:outline-none focus:ring-1 focus:ring-teal-700"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOperatorPassword((prev) => !prev)}
+                      aria-label={showOperatorPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-stone-400 hover:text-stone-700 cursor-pointer"
+                    >
+                      {showOperatorPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 bg-teal-50/70 border border-teal-200/80 rounded-xl text-[11px] text-teal-900">
+                  A Super Admin can assign or reset this operator&apos;s password from <strong>Users → Edit User Authorization</strong>.
+                </div>
+              )}
 
               <div className="pt-2 border-t border-stone-100 flex items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setIsOperatorModalOpen(false)}
-                  className="px-4 py-2 border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 rounded-xl font-semibold cursor-pointer"
+                  disabled={isSavingOperator}
+                  className="px-4 py-2 border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 rounded-xl font-semibold cursor-pointer disabled:opacity-60"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-xl font-bold cursor-pointer inline-flex items-center gap-1.5"
+                  disabled={isSavingOperator}
+                  className="px-4 py-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-xl font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60"
                 >
                   <Save size={13} />
-                  <span>{editingOperator ? 'Save Operator' : 'Create Operator'}</span>
+                  <span>{isSavingOperator ? 'Saving...' : editingOperator ? 'Save Operator' : 'Create Operator'}</span>
                 </button>
               </div>
             </form>
@@ -6131,7 +6404,13 @@ export default function CNCWorkshopTab({
                         <span className="text-stone-500">{formatDateDDMMYYYY(j.job_date)}</span>
                       </div>
                       <div className="text-[11px] text-stone-500 mt-0.5">
-                        {j.job_type} • {j.start_time && j.stop_time ? `${j.start_time} – ${j.stop_time}` : 'Legacy time'} • Runtime:{' '}
+                        {j.job_type} •{' '}
+                        {j.start_time && j.stop_time
+                          ? `${j.start_time} – ${j.stop_time}`
+                          : j.start_time && !j.stop_time
+                          ? `${j.start_time} – Pending`
+                          : 'Legacy time'}{' '}
+                        • Runtime:{' '}
                         <strong className="font-mono text-slate-800">{getJobRunningTimeDisplay(j)}</strong>
                       </div>
                     </div>
@@ -6520,11 +6799,23 @@ export default function CNCWorkshopTab({
                           key={session.id}
                           className="p-2.5 rounded-xl bg-stone-50/70 border border-stone-200/90 space-y-1.5"
                         >
-                          {/* Session Header: Session label, Overnight Shift toggle, Optional Remove button */}
+                          {/* Session Header: Session label, Status badge, Overnight Shift toggle, Optional Remove button */}
                           <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="text-[10px] font-extrabold uppercase tracking-wider text-teal-800">
-                              Session {sIdx + 1}
-                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-teal-800">
+                                Session {sIdx + 1}
+                              </span>
+                              {session.result.status === 'running' && (
+                                <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                                  {CNC_SESSION_RUNNING_LABEL}
+                                </span>
+                              )}
+                              {session.result.status === 'completed' && (
+                                <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                                  Completed
+                                </span>
+                              )}
+                            </div>
 
                             <div className="flex items-center gap-2">
                               <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-stone-600 cursor-pointer select-none">
@@ -6609,31 +6900,53 @@ export default function CNCWorkshopTab({
                                       : 'font-medium text-stone-400'
                                   }`}
                                 >
-                                  {format24HourTo12HourDisplay(session.start_time) || '09:30 AM'}
+                                  {format24HourTo12HourDisplay(session.start_time) || 'Select time'}
                                 </span>
                                 <Clock size={12} className="text-stone-400 shrink-0 hidden sm:block" />
                               </button>
                             </div>
 
                             <div className="min-w-0">
-                              <div className="flex items-center justify-between text-[10px] text-stone-500 font-semibold mb-0.5">
-                                <span>Stop Time</span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const nowTime = getLocalTimeHHMM();
-                                    setTimeSessions((prev) =>
-                                      prev.map((item) =>
-                                        item.id === session.id
-                                          ? { ...item, stop_time: nowTime }
-                                          : item
-                                      )
-                                    );
-                                  }}
-                                  className="text-teal-700 hover:underline font-bold cursor-pointer"
-                                >
-                                  Now
-                                </button>
+                              <div className="flex items-center justify-between text-[10px] text-stone-500 font-semibold mb-0.5 gap-1">
+                                <span>
+                                  Stop Time{' '}
+                                  <span className="font-normal text-stone-400">(Opt.)</span>
+                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {session.stop_time && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setTimeSessions((prev) =>
+                                          prev.map((item) =>
+                                            item.id === session.id
+                                              ? { ...item, stop_time: '' }
+                                              : item
+                                          )
+                                        )
+                                      }
+                                      className="text-stone-500 hover:text-rose-700 hover:underline font-semibold cursor-pointer"
+                                    >
+                                      Clear
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nowTime = getLocalTimeHHMM();
+                                      setTimeSessions((prev) =>
+                                        prev.map((item) =>
+                                          item.id === session.id
+                                            ? { ...item, stop_time: nowTime }
+                                            : item
+                                        )
+                                      );
+                                    }}
+                                    className="text-teal-700 hover:underline font-bold cursor-pointer"
+                                  >
+                                    Now
+                                  </button>
+                                </div>
                               </div>
                               <button
                                 type="button"
@@ -6652,10 +6965,10 @@ export default function CNCWorkshopTab({
                                   className={`whitespace-nowrap ${
                                     session.stop_time
                                       ? 'font-bold text-stone-900'
-                                      : 'font-medium text-stone-400'
+                                      : 'font-medium text-amber-700'
                                   }`}
                                 >
-                                  {format24HourTo12HourDisplay(session.stop_time) || '01:45 PM'}
+                                  {format24HourTo12HourDisplay(session.stop_time) || 'Pending (Opt.)'}
                                 </span>
                                 <Clock size={12} className="text-stone-400 shrink-0 hidden sm:block" />
                               </button>
@@ -6667,15 +6980,19 @@ export default function CNCWorkshopTab({
                               </div>
                               <div
                                 className={`w-full min-h-[40px] px-1.5 sm:px-2.5 py-2 rounded-xl border text-[11px] sm:text-xs font-mono font-black tabular-nums flex items-center justify-center ${
-                                  session.result.isValid
+                                  session.result.status === 'completed'
                                     ? 'bg-teal-50 border-teal-200 text-[#115e59]'
+                                    : session.result.status === 'running'
+                                    ? 'bg-amber-50 border-amber-200 text-amber-800'
                                     : hasSessionInput
                                     ? 'bg-rose-50 border-rose-200 text-rose-700'
                                     : 'bg-white border-stone-200 text-stone-500'
                                 }`}
                               >
-                                {session.result.isValid
+                                {session.result.status === 'completed'
                                   ? session.result.formatted
+                                  : session.result.status === 'running'
+                                  ? 'Pending'
                                   : fallbackLegacyDisplay}
                               </div>
                             </div>
@@ -6692,16 +7009,26 @@ export default function CNCWorkshopTab({
                   </div>
 
                   {/* Total Running Time Summary Bar */}
-                  <div className="mt-2 px-3 py-2 rounded-xl bg-teal-50/80 border border-teal-200/90 flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-teal-900">
-                      Total Running Time
-                      {liveSessionsEvaluation.sessions.length > 1
-                        ? ` (${liveSessionsEvaluation.sessions.length} sessions)`
-                        : ''}
-                    </span>
+                  <div className="mt-2 px-3 py-2 rounded-xl bg-teal-50/80 border border-teal-200/90 flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <span className="text-[11px] font-bold text-teal-900">
+                        Total Running Time
+                        {liveSessionsEvaluation.sessions.length > 1
+                          ? ` (${liveSessionsEvaluation.completedCount}/${liveSessionsEvaluation.sessions.length} completed)`
+                          : ''}
+                      </span>
+                      {liveSessionsEvaluation.hasPendingSessions && (
+                        <div className="text-[10px] font-semibold text-amber-800">
+                          {liveSessionsEvaluation.pendingCount} pending session
+                          {liveSessionsEvaluation.pendingCount > 1 ? 's' : ''} excluded from completed total
+                        </div>
+                      )}
+                    </div>
                     <span className="font-mono font-black text-sm text-[#115e59] tabular-nums">
                       {liveSessionsEvaluation.totalMinutes > 0
                         ? liveSessionsEvaluation.totalFormatted
+                        : liveSessionsEvaluation.hasPendingSessions
+                        ? 'Pending'
                         : editingJob &&
                           !editingJob.start_time &&
                           !editingJob.stop_time &&
