@@ -32,16 +32,20 @@ import {
   Activity,
   History,
   Shield,
-  AlertTriangle
+  AlertTriangle,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { auth } from '../db/firebase';
 import { sendPasswordResetEmail } from 'firebase/auth';
+import { isSuperAdminUser } from '../permissions';
+import { setStaffLoginPasswordRemote } from '../db/staffAuthService';
 
 interface UsersTabProps {
   users: User[];
   auditLogs?: AuditLog[];
   onAddUser: (user: User) => void;
-  onUpdateUser: (updatedUser: User) => void;
+  onUpdateUser: (updatedUser: User) => void | Promise<void>;
   onDeleteUser: (userId: string) => void;
   currentUser: User;
 }
@@ -64,6 +68,7 @@ export default function UsersTab({
   const [presenceNowMs, setPresenceNowMs] = React.useState<number>(() => Date.now());
   const [serverTimeOffsetMs, setServerTimeOffsetMs] = React.useState<number>(0);
   const [presenceError, setPresenceError] = React.useState<string | null>(null);
+  const isSuperAdmin = isSuperAdminUser(currentUser);
 
   // Subscribe to RTDB live staff presence only while Staff Directory is mounted for authorized Admin users
   React.useEffect(() => {
@@ -120,6 +125,10 @@ export default function UsersTab({
   const [userPhone, setUserPhone] = React.useState('');
   const [isGoogleLinked, setIsGoogleLinked] = React.useState(false);
   const [customMrpAccess, setCustomMrpAccess] = React.useState(false);
+  const [loginPassword, setLoginPassword] = React.useState('');
+  const [showLoginPassword, setShowLoginPassword] = React.useState(false);
+  const [passwordUpdateError, setPasswordUpdateError] = React.useState<string | null>(null);
+  const [isSavingUserEdit, setIsSavingUserEdit] = React.useState(false);
 
   // Compute metric cards
   const totalUsers = users.length;
@@ -164,6 +173,10 @@ export default function UsersTab({
       ? u.permissions.map((p) => String(p).trim().toLowerCase())
       : [];
     setCustomMrpAccess(existingPerms.includes('mrp') || existingPerms.includes('*'));
+    setLoginPassword('');
+    setShowLoginPassword(false);
+    setPasswordUpdateError(null);
+    setIsSavingUserEdit(false);
     setShowAddModal(false);
   };
 
@@ -177,6 +190,10 @@ export default function UsersTab({
     setUserPhone('');
     setIsGoogleLinked(false);
     setCustomMrpAccess(false);
+    setLoginPassword('');
+    setShowLoginPassword(false);
+    setPasswordUpdateError(null);
+    setIsSavingUserEdit(false);
     setShowAddModal(true);
   };
 
@@ -219,9 +236,9 @@ export default function UsersTab({
     setShowAddModal(false);
   };
 
-  const handleSaveUserEdit = (e: React.FormEvent) => {
+  const handleSaveUserEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUser) return;
+    if (!editingUser || isSavingUserEdit) return;
 
     if (!fullName || !userEmail || !initials) {
       alert('Required: Name, Email, and 2-character initials are mandatory.');
@@ -241,6 +258,22 @@ export default function UsersTab({
     if (duplicate) {
       alert(`Error: Another user (${duplicate.name}) is already registered with "${emailClean}".`);
       return;
+    }
+
+    const hasExplicitNewPassword = isSuperAdmin && loginPassword.length > 0;
+    if (hasExplicitNewPassword) {
+      if (loginPassword.length < 8 || loginPassword.length > 128 || !loginPassword.trim()) {
+        setPasswordUpdateError(
+          'Login password must be between 8 and 128 characters and cannot be blank spaces.'
+        );
+        return;
+      }
+      if (emailClean.endsWith('@example.com')) {
+        setPasswordUpdateError(
+          'Placeholder @example.com emails cannot be provisioned with Firebase Auth passwords.'
+        );
+        return;
+      }
     }
 
     const preservedOtherPerms = Array.isArray(editingUser.permissions)
@@ -265,8 +298,36 @@ export default function UsersTab({
       permissions: nextPermissions,
     };
 
-    onUpdateUser(updated);
-    setEditingUser(null);
+    setIsSavingUserEdit(true);
+    setPasswordUpdateError(null);
+    try {
+      await Promise.resolve(onUpdateUser(updated));
+      if (hasExplicitNewPassword) {
+        const result = await setStaffLoginPasswordRemote({
+          userId: updated.id,
+          newPassword: loginPassword,
+        });
+        setResetFeedback({
+          email: updated.email,
+          status: 'success',
+          message:
+            result.action === 'updated_existing_uid'
+              ? `Updated Email/Password login for ${updated.email} on existing UID${result.preservedGoogleProvider ? ' (Google Sign-In preserved)' : ''}.`
+              : `Created Email/Password login for ${updated.email} and linked UID to staff record.`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
+      }
+      setLoginPassword('');
+      setShowLoginPassword(false);
+      setEditingUser(null);
+    } catch (err: any) {
+      setPasswordUpdateError(
+        err?.message ||
+          'User details saved, but updating the Firebase login password failed. Ensure Cloud Functions are deployed and try again.'
+      );
+    } finally {
+      setIsSavingUserEdit(false);
+    }
   };
 
   // Dispatch password reset email via Firebase Auth
@@ -521,9 +582,14 @@ export default function UsersTab({
                                   <ShieldCheck size={10} className="text-blue-500" /> Google SSO Linked
                                 </span>
                               )}
-                              {user.role === 'cnc_operator' && (
-                                <span className={`text-[10px] font-medium flex items-center gap-1 ${user.password_configured ? 'text-emerald-600' : 'text-amber-600'}`}>
-                                  <KeyRound size={10} /> {user.password_configured ? 'Password Configured' : 'Pending First-Time Activation'}
+                              {(user.password_configured || user.role === 'cnc_operator') && (
+                                <span
+                                  className={`text-[10px] font-medium flex items-center gap-1 ${
+                                    user.password_configured ? 'text-emerald-600' : 'text-amber-600'
+                                  }`}
+                                >
+                                  <KeyRound size={10} />{' '}
+                                  {user.password_configured ? 'Password Configured' : 'Pending Activation'}
                                 </span>
                               )}
                             </div>
@@ -723,15 +789,20 @@ export default function UsersTab({
       {/* User Creation & Edit Modal */}
       {(showAddModal || editingUser) && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-stone-200 space-y-4">
+          <div className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl border border-stone-200 space-y-4">
             <div className="flex items-center justify-between border-b border-stone-100 pb-2">
               <strong className="text-stone-900 text-sm font-black font-display uppercase tracking-tight">
                 {editingUser ? 'Edit User Authorization' : 'Add Authorized Management Account'}
               </strong>
               <button
+                type="button"
+                disabled={isSavingUserEdit}
                 onClick={() => {
                   setShowAddModal(false);
                   setEditingUser(null);
+                  setLoginPassword('');
+                  setShowLoginPassword(false);
+                  setPasswordUpdateError(null);
                 }}
                 className="text-stone-400 hover:text-stone-600"
               >
@@ -857,12 +928,71 @@ export default function UsersTab({
                 )}
               </div>
 
+              {/* LOGIN PASSWORD (Super Admin Only — Edit User Authorization) */}
+              {editingUser && isSuperAdmin && (
+                <div className="rounded-xl border border-stone-200 bg-stone-50/90 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="edit-user-login-password"
+                      className="text-[10px] font-black text-stone-800 tracking-wider uppercase flex items-center gap-1.5"
+                    >
+                      <KeyRound size={12} className="text-[#593622]" />
+                      <span>Login Password</span>
+                    </label>
+                    <span className="bg-amber-100 text-amber-900 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border border-amber-200">
+                      Super Admin Only
+                    </span>
+                  </div>
+                  <div className="relative">
+                    <Lock className="absolute left-3 top-2.5 text-stone-400" size={13} />
+                    <input
+                      id="edit-user-login-password"
+                      type={showLoginPassword ? 'text' : 'password'}
+                      value={loginPassword}
+                      onChange={(e) => {
+                        setLoginPassword(e.target.value);
+                        if (passwordUpdateError) setPasswordUpdateError(null);
+                      }}
+                      autoComplete="new-password"
+                      minLength={8}
+                      maxLength={128}
+                      placeholder="Leave blank to keep existing password"
+                      className="w-full pl-8 pr-9 py-2 bg-white border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowLoginPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-2 text-stone-400 hover:text-stone-700 cursor-pointer"
+                      aria-label={showLoginPassword ? 'Hide login password' : 'Show login password'}
+                      title={showLoginPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showLoginPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-stone-500 leading-snug">
+                    Enter a new password (min. 8 characters) to assign or reset Email/Password sign-in. Google Sign-In remains preserved, and passwords are never overwritten when left blank.
+                  </p>
+                  {passwordUpdateError && (
+                    <p
+                      id="edit-user-password-error"
+                      className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5"
+                    >
+                      {passwordUpdateError}
+                    </p>
+                  )}
+                </div>
+              )}
+
               <div className="flex gap-2 justify-end pt-3 border-t border-stone-100">
                 <button
                   type="button"
+                  disabled={isSavingUserEdit}
                   onClick={() => {
                     setShowAddModal(false);
                     setEditingUser(null);
+                    setLoginPassword('');
+                    setShowLoginPassword(false);
+                    setPasswordUpdateError(null);
                   }}
                   className="px-4 py-2 rounded-xl border text-stone-500 font-bold hover:bg-stone-50"
                 >
@@ -870,9 +1000,10 @@ export default function UsersTab({
                 </button>
                 <button
                   type="submit"
-                  className="bg-[#593622] hover:bg-[#402414] text-white font-bold px-4 py-2 rounded-xl shadow-sm cursor-pointer"
+                  disabled={isSavingUserEdit}
+                  className="bg-[#593622] hover:bg-[#402414] text-white font-bold px-4 py-2 rounded-xl shadow-sm cursor-pointer disabled:opacity-60"
                 >
-                  {editingUser ? 'Save Settings' : 'Create Account'}
+                  {isSavingUserEdit ? 'Saving...' : editingUser ? 'Save Settings' : 'Create Account'}
                 </button>
               </div>
             </form>

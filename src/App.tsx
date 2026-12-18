@@ -1014,7 +1014,7 @@ export default function App() {
     saveAuditLogToFirebase(auditLog);
   };
 
-  const handleUpdateUser = (updatedUser: User) => {
+  const handleUpdateUser = async (updatedUser: User): Promise<void> => {
     const previousUser = db.users.find((u) => u.id === updatedUser.id);
     const updatedUsers = db.users.map((u) => (u.id === updatedUser.id ? updatedUser : u));
     const auditLog: AuditLog = {
@@ -1037,15 +1037,15 @@ export default function App() {
     }
 
     if (currentUser) {
-      saveUserWithActivityToFirebase(updatedUser, currentUser, false).catch(console.error);
+      await saveUserWithActivityToFirebase(updatedUser, currentUser, false).catch(console.error);
     } else {
-      saveUserToFirebase(updatedUser);
+      await saveUserToFirebase(updatedUser);
     }
-    syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
+    void syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
     if (updatedUser.auth_uid) {
-      syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser).catch(() => {});
+      void syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser).catch(() => {});
     }
-    saveAuditLogToFirebase(auditLog);
+    void saveAuditLogToFirebase(auditLog);
   };
 
   const handleDeleteUser = async (userId: string) => {

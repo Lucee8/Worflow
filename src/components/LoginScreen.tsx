@@ -370,7 +370,7 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
       return;
     }
     if (!password) {
-      setErrorMessage('Please enter your password (or use "Activate Account" if signing in for the first time).');
+      setErrorMessage('Please enter your password.');
       return;
     }
 
@@ -390,9 +390,8 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
       }
 
       await authPersistenceReady;
-
-      // Sign in with Firebase Auth first so fresh browsers can read /userAuthMap and /users/{userId}
       const cred = await signInWithEmailAndPassword(auth, inputEmail, password);
+
       const matched =
         (await resolveAuthenticatedUserFromFirebase(cred.user.uid, cred.user.email || inputEmail)) ||
         preCheckMatch;
@@ -458,15 +457,15 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
         setOfferActivationForEmail(inputEmail);
         setErrorMessage(
           code === 'auth/user-not-found'
-            ? `Account "${inputEmail}" has not been activated yet. Set your initial password using "Activate Account".`
-            : 'Invalid email/password. If this is your first login, switch to "Activate Account" to configure your password.'
+            ? `Account "${inputEmail}" has not been activated yet. Ask your Super Admin to assign your login password or use "Activate" below.`
+            : 'Invalid email or password. If your login password has not been assigned yet, ask your Super Admin or use "Activate".'
         );
         return;
       }
 
-      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential' || code === 'auth/user-not-found') {
         await logAudit('LOGIN_DENIED', inputEmail, localUser?.role, 'Invalid password attempt.');
-        setErrorMessage('Incorrect password. Please try again or use Forgot Password to send a reset link.');
+        setErrorMessage('Incorrect email or password. Please try again or use Reset to send a password reset link.');
         return;
       }
 
@@ -579,7 +578,7 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
       if (code === 'auth/user-not-found') {
         setOfferActivationForEmail(targetEmail);
         setErrorMessage(
-          `Account "${targetEmail}" hasn't completed first-time password setup yet. Use "Activate Account" to create a password.`
+          `Account "${targetEmail}" hasn't completed password setup yet. Ask your Super Admin or use "Activate Account".`
         );
         return;
       }
@@ -625,7 +624,7 @@ export default function LoginScreen({ users, onLoginSuccess, initialNotice = nul
                 </div>
               </div>
 
-              {/* Mode Switcher Tabs: Sign In | Activate Account | Reset Password */}
+              {/* Mode Switcher Tabs */}
               <div className="grid grid-cols-3 gap-1 bg-stone-100 p-1 rounded-xl border border-stone-200/80 text-[11px] font-bold">
                 <button
                   type="button"

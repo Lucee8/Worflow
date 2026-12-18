@@ -4,6 +4,7 @@
  */
 
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import {
@@ -18,10 +19,17 @@ import {
   executeUpsertHardwareUserPermissions,
   HardwareServerFirestoreLike,
 } from './hardwareServerOps.js';
+import {
+  executeSetStaffLoginPassword,
+  ServerStaffPasswordError,
+  StaffPasswordAuthAdminLike,
+  StaffPasswordFirestoreLike,
+} from './setStaffLoginPassword.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
 const adminDb = databaseId && databaseId !== '(default)' ? getFirestore(app, databaseId) : getFirestore(app);
+const adminAuth = getAuth(app);
 
 export const softDeleteCRMQuotation = onCall({ region: 'us-central1' }, async (request) => {
   try {
@@ -145,6 +153,30 @@ export const flagLinkedHardwareJobsForOrderEvent = onCall({ region: 'us-central1
       throw new HttpsError(err.code, err.message);
     }
     const message = err instanceof Error ? err.message : 'Failed to flag linked Hardware jobs.';
+    throw new HttpsError('internal', message);
+  }
+});
+
+export const setStaffLoginPassword = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeSetStaffLoginPassword(
+      request.auth
+        ? {
+            uid: request.auth.uid,
+            token: request.auth.token as { email?: string; email_verified?: boolean },
+          }
+        : null,
+      (request.data || {}) as { userId?: unknown; newPassword?: unknown },
+      {
+        db: adminDb as unknown as StaffPasswordFirestoreLike,
+        auth: adminAuth as unknown as StaffPasswordAuthAdminLike,
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerStaffPasswordError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Failed to set staff login password.';
     throw new HttpsError('internal', message);
   }
 });
