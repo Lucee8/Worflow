@@ -39,7 +39,10 @@ import {
 import { auth } from '../db/firebase';
 import { sendPasswordResetEmail } from 'firebase/auth';
 import { isSuperAdminUser } from '../permissions';
-import { setStaffLoginPasswordRemote } from '../db/staffAuthService';
+import {
+  formatStaffPasswordUpdateError,
+  setStaffLoginPasswordRemote,
+} from '../db/staffAuthService';
 
 interface UsersTabProps {
   users: User[];
@@ -303,28 +306,28 @@ export default function UsersTab({
     try {
       await Promise.resolve(onUpdateUser(updated));
       if (hasExplicitNewPassword) {
-        const result = await setStaffLoginPasswordRemote({
-          userId: updated.id,
-          newPassword: loginPassword,
-        });
-        setResetFeedback({
-          email: updated.email,
-          status: 'success',
-          message:
-            result.action === 'updated_existing_uid'
-              ? `Updated Email/Password login for ${updated.email} on existing UID${result.preservedGoogleProvider ? ' (Google Sign-In preserved)' : ''}.`
-              : `Created Email/Password login for ${updated.email} and linked UID to staff record.`,
-        });
-        setTimeout(() => setResetFeedback(null), 5000);
+        try {
+          const result = await setStaffLoginPasswordRemote({
+            userId: updated.id,
+            newPassword: loginPassword,
+          });
+          setResetFeedback({
+            email: updated.email,
+            status: 'success',
+            message:
+              result.action === 'updated_existing_uid'
+                ? `Updated Email/Password login for ${updated.email} on existing UID${result.preservedGoogleProvider ? ' (Google Sign-In preserved)' : ''}.`
+                : `Created Email/Password login for ${updated.email} and linked UID to staff record.`,
+          });
+          setTimeout(() => setResetFeedback(null), 5000);
+        } catch (passwordErr) {
+          setPasswordUpdateError(formatStaffPasswordUpdateError(passwordErr));
+          return;
+        }
       }
       setLoginPassword('');
       setShowLoginPassword(false);
       setEditingUser(null);
-    } catch (err: any) {
-      setPasswordUpdateError(
-        err?.message ||
-          'User details saved, but updating the Firebase login password failed. Ensure Cloud Functions are deployed and try again.'
-      );
     } finally {
       setIsSavingUserEdit(false);
     }

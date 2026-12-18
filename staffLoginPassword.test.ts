@@ -13,6 +13,7 @@ import {
   type StaffPasswordQueryRef,
 } from './functions/src/setStaffLoginPassword';
 import { isSuperAdminUser } from './src/permissions';
+import { formatStaffPasswordUpdateError } from './src/db/staffAuthService';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -499,4 +500,56 @@ test('isSuperAdminUser helper grants access only to active super_admin and activ
     isSuperAdminUser({ role: 'super_admin', email: 'super@gmail.com', status: 'SUSPENDED', is_active: false }),
     false
   );
+});
+
+test('formatStaffPasswordUpdateError maps internal/missing deployment, permissions, invalid input, and server failures without leaking secrets', () => {
+  // 1. Raw Firebase Functions SDK "internal" (undeployed endpoint / CORS 404)
+  const rawInternal = Object.assign(new Error('internal'), { code: 'functions/internal' });
+  const msgInternal = formatStaffPasswordUpdateError(rawInternal);
+  assert.notEqual(msgInternal, 'internal');
+  assert.match(msgInternal, /not deployed or could not be reached/i);
+  assert.match(msgInternal, /profile changes were saved/i);
+
+  // 2. Unimplemented / endpoint not-found
+  const notFoundEndpoint = Object.assign(new Error('not-found'), { code: 'functions/not-found' });
+  assert.match(formatStaffPasswordUpdateError(notFoundEndpoint), /not deployed yet/i);
+
+  // 3. Target staff user missing
+  const missingUser = Object.assign(new Error('Staff user "user_123" not found.'), {
+    code: 'functions/not-found',
+  });
+  assert.match(formatStaffPasswordUpdateError(missingUser), /staff profile could not be found/i);
+
+  // 4. Permission / session errors
+  const denied = Object.assign(new Error('Only Super Admin allowed'), { code: 'functions/permission-denied' });
+  assert.match(formatStaffPasswordUpdateError(denied), /permission denied/i);
+
+  const unauth = Object.assign(new Error('Unauthenticated'), { code: 'functions/unauthenticated' });
+  assert.match(formatStaffPasswordUpdateError(unauth), /sign out, sign back in/i);
+
+  // 5. Invalid input / failed precondition
+  const badPassword = Object.assign(new Error('Login password must be between 8 and 128 characters.'), {
+    code: 'functions/invalid-argument',
+  });
+  assert.match(formatStaffPasswordUpdateError(badPassword), /8 to 128 characters/i);
+
+  const placeholderEmail = Object.assign(new Error('Placeholder @example.com emails cannot be provisioned.'), {
+    code: 'functions/failed-precondition',
+  });
+  assert.match(formatStaffPasswordUpdateError(placeholderEmail), /@example\.com/i);
+
+  // 6. Unexpected server error must scrub technical stack/IAM strings & passwords
+  const serverCrash = Object.assign(
+    new Error('7 PERMISSION_DENIED on service account secrets/vaibhavmestry@938 at projects/myworkshop-orderflow'),
+    { code: 'functions/internal' }
+  );
+  const crashMsg = formatStaffPasswordUpdateError(serverCrash);
+  assert.match(crashMsg, /unexpected server failure/i);
+  assert.equal(crashMsg.includes('vaibhavmestry@938'), false);
+  assert.equal(crashMsg.includes('PERMISSION_DENIED'), false);
+  assert.equal(crashMsg.includes('projects/'), false);
+
+  // 7. Network / unavailable errors
+  const offlineErr = Object.assign(new Error('Failed to fetch'), { code: 'functions/unavailable' });
+  assert.match(formatStaffPasswordUpdateError(offlineErr), /internet connection/i);
 });
