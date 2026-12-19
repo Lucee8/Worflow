@@ -6,7 +6,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CNCJobImage, User } from '../types';
 import { auth } from '../db/firebase';
-import { prepareCNCJobImageForUpload, validateCNCJobImageFile } from '../db/firebaseStorage';
+import {
+  PreparedInlineCNCJobImage,
+  compressImageToInlineDataUrl,
+  isInlineCNCJobImageUrl,
+  validateCNCJobImageFile,
+} from '../db/firebaseStorage';
 import {
   AlertCircle,
   CheckCircle2,
@@ -25,6 +30,7 @@ export interface StagedCNCJobImage {
   tempId: string;
   file: File;
   previewUrl: string;
+  inlineDataUrl?: string;
   fileName: string;
   size: number;
   contentType: string;
@@ -42,6 +48,7 @@ interface CNCJobImagesProps {
   maxImages?: number;
   uploadError?: string | null;
   onAddFiles: (files: File[]) => void;
+  onAddPreparedImages?: (items: PreparedInlineCNCJobImage[]) => void;
   onRemoveExistingImage: (imageId: string) => void;
   onRemovePendingImage: (tempId: string) => void;
   onClearError?: () => void;
@@ -57,7 +64,7 @@ type UnifiedPreviewItem =
       uploadedAt?: string;
       uploadedBy?: string;
       statusLabel: string;
-      externalUrl: string;
+      externalUrl?: string;
     }
   | {
       kind: 'pending';
@@ -86,10 +93,12 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
   maxImages = 20,
   uploadError = null,
   onAddFiles,
+  onAddPreparedImages,
   onRemoveExistingImage,
   onRemovePendingImage,
   onClearError,
 }) => {
+  const inputId = useRef(`cnc-job-img-input-${Math.random().toString(36).slice(2, 9)}`).current;
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isPreparingFiles, setIsPreparingFiles] = useState(false);
@@ -117,7 +126,7 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
       uploadedAt: img.uploadedAt,
       uploadedBy: img.uploadedBy,
       statusLabel: 'Saved',
-      externalUrl: img.imageUrl,
+      externalUrl: isInlineCNCJobImageUrl(img.imageUrl) ? undefined : img.imageUrl,
     })),
     ...pendingImages.map((img) => ({
       kind: 'pending' as const,
@@ -156,11 +165,12 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
 
     setIsPreparingFiles(true);
     const validFiles: File[] = [];
+    const preparedInline: PreparedInlineCNCJobImage[] = [];
     const errors: string[] = [];
 
     try {
       for (const file of incoming) {
-        if (validFiles.length >= availableSlots) {
+        if (preparedInline.length >= availableSlots || validFiles.length >= availableSlots) {
           errors.push(`Limit reached: only ${availableSlots} more image(s) can be added (max ${maxImages}).`);
           break;
         }
@@ -169,8 +179,13 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
           allowOversizeForCompression: true,
         });
         try {
-          const prepared = await prepareCNCJobImageForUpload(file);
-          validFiles.push(prepared.file);
+          if (onAddPreparedImages) {
+            const compressed = await compressImageToInlineDataUrl(file);
+            preparedInline.push(compressed);
+          } else {
+            const compressed = await compressImageToInlineDataUrl(file);
+            validFiles.push(compressed.file);
+          }
         } catch (prepErr: any) {
           errors.push(
             prepErr?.message || quickCheck.error || `Invalid image "${file.name}".`
@@ -181,7 +196,9 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
       if (errors.length > 0) {
         setValidationError(errors[0]);
       }
-      if (validFiles.length > 0) {
+      if (onAddPreparedImages && preparedInline.length > 0) {
+        onAddPreparedImages(preparedInline);
+      } else if (validFiles.length > 0) {
         onAddFiles(validFiles);
       }
     } finally {
@@ -220,10 +237,11 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
   return (
     <div className="space-y-2.5">
       <input
+        id={inputId}
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif"
+        accept="image/*"
         className="hidden"
         disabled={!canManage}
         onChange={(e) => {
@@ -338,30 +356,28 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
         </div>
       )}
 
-      {/* Drag & Drop Zone */}
+      {/* Drag & Drop Zone (label-wrapped like Quotations for reliable mobile camera/gallery picker) */}
       {!readOnly && isRoleAuthorized && (
-        <div
+        <label
+          htmlFor={inputId}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          onClick={() => {
-            if (canManage) fileInputRef.current?.click();
-          }}
           className={`border-2 border-dashed rounded-xl p-3 text-center transition flex flex-col items-center justify-center gap-1.5 ${
             !canManage
-              ? 'border-stone-200 bg-stone-100/70 opacity-70 cursor-not-allowed'
+              ? 'border-stone-200 bg-stone-100/70 opacity-70 cursor-not-allowed pointer-events-none'
               : isDragging
               ? 'border-teal-500 bg-teal-50/90 ring-2 ring-teal-300 cursor-pointer'
               : 'border-stone-200 hover:border-teal-300 bg-white/70 hover:bg-teal-50/30 cursor-pointer'
           }`}
         >
-          <div className="w-8 h-8 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center border border-teal-100">
+          <div className="w-8 h-8 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center border border-teal-100 pointer-events-none">
             {isPreparingFiles ? <Loader2 size={15} className="animate-spin" /> : <ImageIcon size={15} />}
           </div>
-          <div>
+          <div className="pointer-events-none">
             <span className="text-xs font-bold text-teal-950 block">
               {isPreparingFiles ? (
-                'Preparing mobile image(s)...'
+                'Compressing and attaching images...'
               ) : (
                 <>
                   Drag &amp; Drop job images here, or <span className="text-teal-700 underline">Browse</span>
@@ -369,10 +385,10 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
               )}
             </span>
             <span className="text-[10px] text-stone-500 block">
-              Supports JPG, JPEG, PNG, WEBP, HEIC • Multiple images • Up to 15MB each
+              JPG, PNG, WEBP, HEIC &amp; Phone Camera • Auto-compressed • Multiple images
             </span>
           </div>
-        </div>
+        </label>
       )}
 
       {/* Empty State or Thumbnail Previews */}

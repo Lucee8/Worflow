@@ -1049,3 +1049,195 @@ export async function deleteCNCJobImageFromStorage(storagePath?: string): Promis
   }
   return deleteCNCProgramFileFromStorage(storagePath);
 }
+
+export const CNC_INLINE_IMAGE_MAX_DATA_URL_LENGTH = 350_000;
+export const CNC_INLINE_IMAGE_TOTAL_BUDGET_CHARS = 650_000;
+
+export interface PreparedInlineCNCJobImage {
+  file: File;
+  fileName: string;
+  contentType: 'image/jpeg';
+  dataUrl: string;
+  sizeBytes: number;
+}
+
+export function isInlineCNCJobImagePath(storagePath?: string | null): boolean {
+  return typeof storagePath === 'string' && storagePath.startsWith('inline:');
+}
+
+export function isInlineCNCJobImageUrl(url?: string | null): boolean {
+  if (typeof url !== 'string') return false;
+  return (
+    url.startsWith('data:image/jpeg;base64,') ||
+    url.startsWith('data:image/png;base64,') ||
+    url.startsWith('data:image/webp;base64,')
+  );
+}
+
+function estimateBase64Bytes(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return 0;
+  const b64 = dataUrl.slice(commaIdx + 1);
+  return Math.max(0, Math.round((b64.length * 3) / 4));
+}
+
+function renderDrawableToJpegDataUrl(
+  source: CanvasImageSource,
+  srcWidth: number,
+  srcHeight: number,
+  maxDim: number,
+  quality: number
+): string {
+  let width = Math.max(1, srcWidth || 800);
+  let height = Math.max(1, srcHeight || 600);
+  if (width > maxDim || height > maxDim) {
+    if (width > height) {
+      height = Math.round((height * maxDim) / width);
+      width = maxDim;
+    } else {
+      width = Math.round((width * maxDim) / height);
+      height = maxDim;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, width);
+  canvas.height = Math.max(1, height);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Image compression canvas is unavailable on this browser.');
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
+/**
+ * Compresses a selected/captured mobile or desktop photo into an inline JPEG data URL
+ * using the same reliable approach as CRM Quotation product photos:
+ *   1) maxDim 800px @ JPEG 0.65
+ *   2) if > 110,000 chars (~80 KB), re-compress to maxDim 600px @ JPEG 0.50
+ *   3) if > 220,000 chars, re-compress to maxDim 480px @ JPEG 0.42
+ * Validates real image bytes first and rejects SVG/PDF/executables/corrupt files.
+ */
+export async function compressImageToInlineDataUrl(
+  file: File
+): Promise<PreparedInlineCNCJobImage> {
+  if (!file || typeof file !== 'object') {
+    throw new Error('Invalid image file selected.');
+  }
+  if (file.size === 0) {
+    throw new Error(
+      `Image "${file.name || 'photo'}" is empty (0 bytes). Please retake or select a valid photo.`
+    );
+  }
+
+  const headerBytes = await readFileHeaderBytes(file, 32);
+  const detected = headerBytes ? detectImageFormatFromBytes(headerBytes) : null;
+  if (detected === 'UNSUPPORTED_BINARY') {
+    throw new Error(
+      `Invalid file content in "${file.name}". Only real JPG, PNG, WEBP, or HEIC images are permitted.`
+    );
+  }
+
+  const initialCheck = validateCNCJobImageFile(file, {
+    allowHeic: true,
+    allowOversizeForCompression: true,
+  });
+  if (!initialCheck.isValid && !detected) {
+    throw new Error(initialCheck.error || `Unsupported image "${file.name}".`);
+  }
+
+  if (typeof document === 'undefined' || typeof FileReader === 'undefined') {
+    throw new Error('Image compression requires a browser environment.');
+  }
+
+  let drawable: { width: number; height: number; source: CanvasImageSource; cleanup: () => void } | null = null;
+
+  // Try ImageBitmap first (great for large mobile camera shots & EXIF auto-orientation)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      drawable = {
+        width: bitmap.width,
+        height: bitmap.height,
+        source: bitmap,
+        cleanup: () => {
+          try {
+            bitmap.close();
+          } catch {
+            // ignore
+          }
+        },
+      };
+    } catch {
+      drawable = null;
+    }
+  }
+
+  // Fallback to FileReader.readAsDataURL + HTMLImageElement (exact CRM Quotation pattern)
+  if (!drawable) {
+    const rawDataUrl = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = (e) => resolve(typeof e.target?.result === 'string' ? e.target.result : '');
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(file);
+    });
+    if (!rawDataUrl) {
+      throw new Error(`Could not read image "${file.name}". Please retake or choose another photo.`);
+    }
+    const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new window.Image();
+      img.onload = () => {
+        if (!img.naturalWidth || !img.naturalHeight) {
+          reject(new Error('Image dimensions missing'));
+          return;
+        }
+        resolve(img);
+      };
+      img.onerror = () => reject(new Error('Image decode failed'));
+      img.src = rawDataUrl;
+    }).catch(() => {
+      throw new Error(
+        `Could not decode "${file.name}" on this browser. Please select JPG, PNG, or WEBP (or set iPhone Camera > Formats to "Most Compatible").`
+      );
+    });
+    drawable = {
+      width: imgEl.naturalWidth || imgEl.width || 800,
+      height: imgEl.naturalHeight || imgEl.height || 600,
+      source: imgEl,
+      cleanup: () => {},
+    };
+  }
+
+  try {
+    let dataUrl = renderDrawableToJpegDataUrl(drawable.source, drawable.width, drawable.height, 800, 0.65);
+    if (dataUrl.length > 110_000) {
+      dataUrl = renderDrawableToJpegDataUrl(drawable.source, drawable.width, drawable.height, 600, 0.50);
+    }
+    if (dataUrl.length > 220_000) {
+      dataUrl = renderDrawableToJpegDataUrl(drawable.source, drawable.width, drawable.height, 480, 0.42);
+    }
+
+    if (!dataUrl.startsWith('data:image/jpeg;base64,')) {
+      throw new Error(`Failed to compress "${file.name}" into JPEG format.`);
+    }
+    if (dataUrl.length > CNC_INLINE_IMAGE_MAX_DATA_URL_LENGTH) {
+      throw new Error(
+        `Image "${file.name}" is still too large after compression. Please crop it or pick a smaller photo.`
+      );
+    }
+
+    const fileName = buildNormalizedImageFileName(file.name, 'image/jpeg');
+    const sizeBytes = estimateBase64Bytes(dataUrl);
+    return {
+      file,
+      fileName,
+      contentType: 'image/jpeg',
+      dataUrl,
+      sizeBytes,
+    };
+  } finally {
+    drawable.cleanup();
+  }
+}

@@ -45,8 +45,11 @@ import {
   matchesQueueMachineFilter,
 } from './src/components/cncQueueDateTimeFilter';
 import {
+  CNC_INLINE_IMAGE_MAX_DATA_URL_LENGTH,
   deleteCNCJobImageFromStorage,
   detectImageFormatFromBytes,
+  isInlineCNCJobImagePath,
+  isInlineCNCJobImageUrl,
   normalizeMobileImageMimeType,
   prepareCNCJobImageForUpload,
   validateCNCJobImageFile,
@@ -856,5 +859,138 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
     assert.equal(svcSrc.includes('diagnoseCNCJobWriteRuleIssue('), true);
     assert.equal(svcSrc.includes("doc(db, 'userAuthMap', auth.currentUser.uid)"), true);
     assert.equal(tabSrc.includes('saveErr?.firebaseReason'), true);
+  });
+
+  it('supports CRM-style inline compressed images safely across helpers, sanitizer, diagnostics, rules, and UI', () => {
+    const validJpegDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/';
+    const validPngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB';
+    const validWebpDataUrl = 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAv';
+    const badSvgDataUrl = 'data:image/svg+xml;base64,PHN2Zy8+';
+    const badHtmlDataUrl = 'data:text/html;base64,PHNjcmlwdD4=';
+    const oversizeJpegDataUrl = `data:image/jpeg;base64,${'A'.repeat(CNC_INLINE_IMAGE_MAX_DATA_URL_LENGTH)}`;
+
+    assert.equal(isInlineCNCJobImagePath('inline:cnc_job_1/img_1'), true);
+    assert.equal(isInlineCNCJobImagePath('cnc-job-images/cnc_job_1/img_1.jpg'), false);
+    assert.equal(isInlineCNCJobImageUrl(validJpegDataUrl), true);
+    assert.equal(isInlineCNCJobImageUrl(validPngDataUrl), true);
+    assert.equal(isInlineCNCJobImageUrl(validWebpDataUrl), true);
+    assert.equal(isInlineCNCJobImageUrl(badSvgDataUrl), false);
+    assert.equal(isInlineCNCJobImageUrl(badHtmlDataUrl), false);
+    assert.equal(isInlineCNCJobImageUrl('https://firebasestorage.googleapis.com/v0/b/app/o/x.jpg'), false);
+
+    // Sanitizer retains valid inline + legacy Storage images, strips SVG/oversized inline & Storage data: URLs
+    const sanitized = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        job_images: [
+          makeSampleImage('img_inline_ok', {
+            contentType: 'image/jpeg',
+            storagePath: 'inline:cnc_job_1/img_inline_ok',
+            imageUrl: validJpegDataUrl,
+            size: 32000,
+          }),
+          makeSampleImage('img_storage_ok'),
+          makeSampleImage('img_svg_blocked', {
+            contentType: 'image/svg+xml',
+            storagePath: 'inline:cnc_job_1/img_svg_blocked',
+            imageUrl: badSvgDataUrl,
+          }),
+          makeSampleImage('img_oversize_blocked', {
+            contentType: 'image/jpeg',
+            storagePath: 'inline:cnc_job_1/img_oversize_blocked',
+            imageUrl: oversizeJpegDataUrl,
+          }),
+          makeSampleImage('img_storage_data_blocked', {
+            contentType: 'image/jpeg',
+            storagePath: 'cnc-job-images/cnc_job_1/bad.jpg',
+            imageUrl: validJpegDataUrl,
+          }),
+        ],
+      }) as CNCJob & Record<string, unknown>
+    );
+    assert.deepEqual(
+      sanitized.job_images?.map((img) => img.id),
+      ['img_inline_ok', 'img_storage_ok']
+    );
+
+    // Diagnostics accept valid inline + Storage images, flag invalid/oversize/budget breaches
+    assert.equal(
+      diagnoseCNCJobWriteRuleIssue({
+        jobId: 'cnc_job_1',
+        sanitizedJob: sanitized,
+        prevData: { id: 'cnc_job_1', status: 'In Progress' },
+        actorId: 'u_admin',
+        actorRole: 'admin',
+        authMap: { userId: 'u_admin', role: 'admin', status: 'ACTIVE' },
+        authMapLookupSucceeded: true,
+      }),
+      null
+    );
+    assert.equal(
+      diagnoseCNCJobWriteRuleIssue({
+        jobId: 'cnc_job_1',
+        sanitizedJob: makeBaseJob({
+          job_images: [
+            makeSampleImage('img_bad_svg', {
+              storagePath: 'inline:cnc_job_1/img_bad_svg',
+              imageUrl: badSvgDataUrl,
+            }),
+          ],
+        }),
+        prevData: { id: 'cnc_job_1', status: 'In Progress' },
+        actorId: 'u_admin',
+        actorRole: 'admin',
+        authMap: { userId: 'u_admin', role: 'admin', status: 'ACTIVE' },
+        authMapLookupSucceeded: true,
+      }),
+      'invalid_inline_image_url'
+    );
+    assert.equal(
+      diagnoseCNCJobWriteRuleIssue({
+        jobId: 'cnc_job_1',
+        sanitizedJob: makeBaseJob({
+          job_images: [
+            makeSampleImage('img_big_1', {
+              storagePath: 'inline:cnc_job_1/img_big_1',
+              imageUrl: `data:image/jpeg;base64,${'A'.repeat(300_000)}`,
+            }),
+            makeSampleImage('img_big_2', {
+              storagePath: 'inline:cnc_job_1/img_big_2',
+              imageUrl: `data:image/jpeg;base64,${'A'.repeat(300_000)}`,
+            }),
+            makeSampleImage('img_big_3', {
+              storagePath: 'inline:cnc_job_1/img_big_3',
+              imageUrl: `data:image/jpeg;base64,${'A'.repeat(200_000)}`,
+            }),
+          ],
+        }),
+        prevData: { id: 'cnc_job_1', status: 'In Progress' },
+        actorId: 'u_admin',
+        actorRole: 'admin',
+        authMap: { userId: 'u_admin', role: 'admin', status: 'ACTIVE' },
+        authMapLookupSucceeded: true,
+      }),
+      'inline_images_too_large'
+    );
+
+    // Contract checks on firestore.rules, CNCJobImages.tsx, and CNCWorkshopTab.tsx
+    const firestoreRules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    const jobImagesSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CNCJobImages.tsx'), 'utf8');
+    const tabSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CNCWorkshopTab.tsx'), 'utf8');
+
+    assert.equal(firestoreRules.includes("sp[0:7] == 'inline:'"), true);
+    assert.equal(firestoreRules.includes("url[0:23] == 'data:image/jpeg;base64,'"), true);
+    assert.equal(firestoreRules.includes("url[0:22] == 'data:image/png;base64,'"), true);
+    assert.equal(firestoreRules.includes("url[0:23] == 'data:image/webp;base64,'"), true);
+    assert.equal(firestoreRules.includes("sp[0:15] == 'cnc-job-images/'"), true);
+    assert.equal(firestoreRules.includes('data:image/svg'), false);
+    assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(firestoreRules), false);
+
+    assert.equal(jobImagesSrc.includes('accept="image/*"'), true);
+    assert.equal(jobImagesSrc.includes('<label'), true);
+    assert.equal(jobImagesSrc.includes('compressImageToInlineDataUrl('), true);
+
+    assert.equal(tabSrc.includes('handleAddPreparedJobImages'), true);
+    assert.equal(tabSrc.includes('inline:${safeJobIdForPath}/${imageId}'), true);
+    assert.equal(tabSrc.includes("startsWith('blob:')"), true);
   });
 });

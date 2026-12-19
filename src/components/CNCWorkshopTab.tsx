@@ -43,6 +43,9 @@ import {
   uploadCNCJobImage,
   deleteCNCJobImageFromStorage,
   listCNCJobImagesFromStorage,
+  CNC_INLINE_IMAGE_TOTAL_BUDGET_CHARS,
+  PreparedInlineCNCJobImage,
+  isInlineCNCJobImagePath,
   UploadProgressInfo
 } from '../db/firebaseStorage';
 import type { UploadTask } from 'firebase/storage';
@@ -493,7 +496,7 @@ export default function CNCWorkshopTab({
 
   const revokePendingImageUrls = (items: StagedCNCJobImage[]) => {
     for (const item of items) {
-      if (item.previewUrl) {
+      if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
         try {
           URL.revokeObjectURL(item.previewUrl);
         } catch {
@@ -521,6 +524,47 @@ export default function CNCWorkshopTab({
     setRemovedJobImages([]);
     setJobImageUploadError(null);
     setIsJobModalOpen(false);
+  };
+
+  const handleAddPreparedJobImages = (items: PreparedInlineCNCJobImage[]) => {
+    if (items.length === 0) return;
+    setJobImageUploadError(null);
+    const existingInlineChars = existingJobImages.reduce(
+      (sum, img) => sum + (isInlineCNCJobImagePath(img.storagePath) ? img.imageUrl.length : 0),
+      0
+    );
+    setPendingJobImages((prev) => {
+      const availableSlots = Math.max(0, 20 - (existingJobImages.length + prev.length));
+      if (availableSlots <= 0) return prev;
+      let usedChars =
+        existingInlineChars +
+        prev.reduce((sum, img) => sum + (img.inlineDataUrl ? img.inlineDataUrl.length : 0), 0);
+      const accepted: StagedCNCJobImage[] = [];
+      let exceededBudget = false;
+      for (const item of items.slice(0, availableSlots)) {
+        if (usedChars + item.dataUrl.length > CNC_INLINE_IMAGE_TOTAL_BUDGET_CHARS) {
+          exceededBudget = true;
+          break;
+        }
+        usedChars += item.dataUrl.length;
+        accepted.push({
+          tempId: `img_stage_${generateUUID().split('-')[0]}`,
+          file: item.file,
+          previewUrl: item.dataUrl,
+          inlineDataUrl: item.dataUrl,
+          fileName: item.fileName,
+          size: item.sizeBytes,
+          contentType: item.contentType,
+          status: 'pending' as const,
+        });
+      }
+      if (exceededBudget) {
+        setJobImageUploadError(
+          'Photo limit reached for this job to keep saving fast and reliable. Remove an older photo to add more.'
+        );
+      }
+      return accepted.length > 0 ? [...prev, ...accepted] : prev;
+    });
   };
 
   const handleAddPendingJobImages = (files: File[]) => {
@@ -2130,35 +2174,71 @@ export default function CNCWorkshopTab({
 
     setIsSavingJobForm(true);
 
-    // Upload any newly staged Job Images to Firebase Storage under cnc-job-images/{jobId}/
-    // Keep staged entries in pendingJobImages and DO NOT mutate existingJobImages until Firestore save succeeds;
-    // on any upload error or Firestore save error, delete newly uploaded Storage files so no orphans remain.
+    // Prepare newly staged Job Images:
+    // - Inline compressed JPEG data URLs (same reliable logic as CRM Quotations) save straight into Firestore with NO Storage upload.
+    // - Fallback raw files (if any) still upload via Firebase Storage with rollback on failure.
     const uploadedInThisAttempt: Array<{ staged: StagedCNCJobImage; record: CNCJobImage }> = [];
     const rollbackUploadedAttemptImages = async () => {
-      if (uploadedInThisAttempt.length === 0) return;
+      const storageEntries = uploadedInThisAttempt.filter((entry) =>
+        entry.record.storagePath.startsWith('cnc-job-images/')
+      );
+      if (storageEntries.length === 0) return;
       await Promise.allSettled(
-        uploadedInThisAttempt.map((entry) =>
+        storageEntries.map((entry) =>
           deleteCNCJobImageFromStorage(entry.record.storagePath)
         )
       );
     };
 
     if (pendingJobImages.length > 0) {
-      if (!auth.currentUser && typeof auth.authStateReady === 'function') {
-        await auth.authStateReady().catch(() => {});
-      }
-      if (!auth.currentUser) {
-        const authMsg =
-          'Authentication required [auth/not-authenticated]: Please sign in with an active Firebase session to upload job images.';
-        setJobImageUploadError(authMsg);
-        setJobFormError(authMsg);
-        setIsSavingJobForm(false);
-        return;
+      const needsStorageUpload = pendingJobImages.some((item) => !item.inlineDataUrl);
+      if (needsStorageUpload) {
+        if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+          await auth.authStateReady().catch(() => {});
+        }
+        if (!auth.currentUser) {
+          const authMsg =
+            'Authentication required [auth/not-authenticated]: Please sign in with an active Firebase session to upload job images.';
+          setJobImageUploadError(authMsg);
+          setJobFormError(authMsg);
+          setIsSavingJobForm(false);
+          return;
+        }
       }
 
+      let inlineBudgetUsed = existingJobImages.reduce(
+        (sum, img) => sum + (isInlineCNCJobImagePath(img.storagePath) ? img.imageUrl.length : 0),
+        0
+      );
+      const safeJobIdForPath = (jobId || 'new_job').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
       const stagedSnapshot = [...pendingJobImages];
       for (const staged of stagedSnapshot) {
         const imageId = `img_${generateUUID().split('-')[0]}`;
+
+        if (staged.inlineDataUrl) {
+          if (inlineBudgetUsed + staged.inlineDataUrl.length > CNC_INLINE_IMAGE_TOTAL_BUDGET_CHARS) {
+            const budgetMsg =
+              'Photo limit reached for this job to stay within Firestore document size. Remove an older photo and retry.';
+            setJobImageUploadError(budgetMsg);
+            setJobFormError(budgetMsg);
+            setIsSavingJobForm(false);
+            return;
+          }
+          inlineBudgetUsed += staged.inlineDataUrl.length;
+          const inlineRecord: CNCJobImage = {
+            id: imageId,
+            fileName: staged.fileName,
+            contentType: 'image/jpeg',
+            storagePath: `inline:${safeJobIdForPath}/${imageId}`,
+            imageUrl: staged.inlineDataUrl,
+            size: staged.size,
+            uploadedAt: nowIso,
+            uploadedBy: (currentUser.name || currentUser.id || '').slice(0, 120),
+          };
+          uploadedInThisAttempt.push({ staged, record: inlineRecord });
+          continue;
+        }
+
         setPendingJobImages((prev) =>
           prev.map((item) =>
             item.tempId === staged.tempId
@@ -7125,6 +7205,7 @@ export default function CNCWorkshopTab({
                     isSaving={isSavingJobForm}
                     uploadError={jobImageUploadError}
                     onAddFiles={handleAddPendingJobImages}
+                    onAddPreparedImages={handleAddPreparedJobImages}
                     onRemoveExistingImage={handleRemoveExistingJobImage}
                     onRemovePendingImage={handleRemovePendingJobImage}
                     onClearError={() => setJobImageUploadError(null)}
@@ -7222,7 +7303,11 @@ export default function CNCWorkshopTab({
                   {isSavingJobForm ? (
                     <>
                       <Loader2 size={14} className="animate-spin" />
-                      <span>{pendingJobImages.length > 0 ? 'Uploading & Saving...' : 'Saving...'}</span>
+                      <span>
+                        {pendingJobImages.some((img) => !img.inlineDataUrl)
+                          ? 'Uploading & Saving...'
+                          : 'Saving...'}
+                      </span>
                     </>
                   ) : (
                     <>

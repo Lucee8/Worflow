@@ -174,20 +174,35 @@ service cloud.firestore {
     }
 
     function isValidCncJobImageItem(img) {
+      let k = img.keys();
+      let sp = img.storagePath;
+      let url = img.imageUrl;
       return img is map
-        && img.keys().hasAll(['id', 'fileName', 'storagePath', 'imageUrl'])
-        && img.keys().hasOnly([
+        && k.hasAll(['id', 'fileName', 'storagePath', 'imageUrl'])
+        && k.hasOnly([
           'id', 'fileName', 'contentType', 'storagePath', 'imageUrl',
           'size', 'uploadedAt', 'uploadedBy'
         ])
         && img.id is string && img.id.size() >= 1 && img.id.size() <= 128
         && img.fileName is string && img.fileName.size() >= 1 && img.fileName.size() <= 255
-        && img.storagePath is string && img.storagePath.size() >= 16 && img.storagePath.size() <= 512 && img.storagePath[0:15] == 'cnc-job-images/'
-        && img.imageUrl is string && img.imageUrl.size() >= 1 && img.imageUrl.size() <= 2048
-        && (!img.keys().hasAny(['contentType']) || (img.contentType is string && img.contentType.size() <= 64))
-        && (!img.keys().hasAny(['size']) || (img.size is number && img.size >= 0 && img.size <= 52428800))
-        && (!img.keys().hasAny(['uploadedAt']) || (img.uploadedAt is string && img.uploadedAt.size() <= 64))
-        && (!img.keys().hasAny(['uploadedBy']) || (img.uploadedBy is string && img.uploadedBy.size() <= 120));
+        && sp is string && sp.size() >= 8 && sp.size() <= 512
+        && url is string && url.size() >= 1
+        && (
+          (sp.size() >= 16 && sp[0:15] == 'cnc-job-images/' && url.size() <= 2048)
+          || (
+            sp[0:7] == 'inline:'
+            && url.size() <= 350000
+            && (
+              (url.size() >= 24 && url[0:23] == 'data:image/jpeg;base64,')
+              || (url.size() >= 23 && url[0:22] == 'data:image/png;base64,')
+              || (url.size() >= 24 && url[0:23] == 'data:image/webp;base64,')
+            )
+          )
+        )
+        && (!k.hasAny(['contentType']) || (img.contentType is string && img.contentType.size() <= 64))
+        && (!k.hasAny(['size']) || (img.size is number && img.size >= 0 && img.size <= 52428800))
+        && (!k.hasAny(['uploadedAt']) || (img.uploadedAt is string && img.uploadedAt.size() <= 64))
+        && (!k.hasAny(['uploadedBy']) || (img.uploadedBy is string && img.uploadedBy.size() <= 120));
     }
 
     function isValidCncJobImageList(images) {

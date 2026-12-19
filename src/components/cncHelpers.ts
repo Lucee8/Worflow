@@ -1412,7 +1412,19 @@
             const fileName = coerceBoundedString(img.fileName, 255);
             const contentType = coerceBoundedString(img.contentType, 64) || 'image/jpeg';
             const storagePath = coerceBoundedString(img.storagePath, 512);
-            const imageUrl = coerceBoundedString(img.imageUrl, 2048);
+            const rawImageUrl = typeof img.imageUrl === 'string' ? img.imageUrl : '';
+            const isInlinePath = Boolean(storagePath && storagePath.startsWith('inline:') && storagePath.length >= 8);
+            const isAllowedInlineUrl =
+              rawImageUrl.startsWith('data:image/jpeg;base64,') ||
+              rawImageUrl.startsWith('data:image/png;base64,') ||
+              rawImageUrl.startsWith('data:image/webp;base64,');
+            const imageUrl = isInlinePath
+              ? isAllowedInlineUrl && rawImageUrl.length <= 350_000
+                ? rawImageUrl
+                : undefined
+              : rawImageUrl.startsWith('data:')
+              ? undefined
+              : coerceBoundedString(rawImageUrl, 2048);
             const size = coerceFiniteNumber(img.size, 0, 52428800) ?? 0;
             const uploadedAt = coerceTimestampToIsoString(img.uploadedAt) || new Date().toISOString();
             const uploadedBy = coerceBoundedString(img.uploadedBy, 120);
@@ -1667,22 +1679,42 @@
       if (sanitizedJob.job_images.length > 20) {
         reasons.push(`too_many_images:${sanitizedJob.job_images.length}`);
       } else {
+        let totalInlineChars = 0;
         for (const img of sanitizedJob.job_images) {
+          const isInline =
+            typeof img.storagePath === 'string' &&
+            img.storagePath.length >= 8 &&
+            img.storagePath.length <= 512 &&
+            img.storagePath.startsWith('inline:');
+          const isStorage =
+            typeof img.storagePath === 'string' &&
+            img.storagePath.length >= 16 &&
+            img.storagePath.length <= 512 &&
+            img.storagePath.startsWith('cnc-job-images/');
+          const isSafeInlineDataUrl =
+            typeof img.imageUrl === 'string' &&
+            (img.imageUrl.startsWith('data:image/jpeg;base64,') ||
+              img.imageUrl.startsWith('data:image/png;base64,') ||
+              img.imageUrl.startsWith('data:image/webp;base64,'));
+
           if (!img.id || img.id.length > 128) reasons.push('invalid_image_id');
           else if (!img.fileName || img.fileName.length > 255) reasons.push('invalid_image_name');
-          else if (
-            !img.storagePath ||
-            img.storagePath.length < 16 ||
-            img.storagePath.length > 512 ||
-            !img.storagePath.startsWith('cnc-job-images/')
-          ) {
+          else if (!isStorage && !isInline) {
             reasons.push('invalid_image_path');
-          } else if (!img.imageUrl || img.imageUrl.length > 2048) {
+          } else if (isStorage && (!img.imageUrl || img.imageUrl.length > 2048)) {
             reasons.push('invalid_image_url');
+          } else if (isInline && (!isSafeInlineDataUrl || img.imageUrl.length > 350_000)) {
+            reasons.push('invalid_inline_image_url');
           } else if (typeof img.size !== 'number' || img.size < 0 || img.size > 52428800) {
             reasons.push('invalid_image_size');
           }
-          if (reasons.length > 0 && reasons[reasons.length - 1].startsWith('invalid_image_')) break;
+          if (isInline && typeof img.imageUrl === 'string') {
+            totalInlineChars += img.imageUrl.length;
+          }
+          if (reasons.length > 0 && reasons[reasons.length - 1].startsWith('invalid_')) break;
+        }
+        if (totalInlineChars > 750_000) {
+          reasons.push('inline_images_too_large');
         }
       }
     }
