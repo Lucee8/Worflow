@@ -2144,9 +2144,12 @@ export default function CNCWorkshopTab({
     };
 
     if (pendingJobImages.length > 0) {
+      if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+        await auth.authStateReady().catch(() => {});
+      }
       if (!auth.currentUser) {
         const authMsg =
-          'Authentication required: Please sign in with an active Firebase session to upload job images.';
+          'Authentication required [auth/not-authenticated]: Please sign in with an active Firebase session to upload job images.';
         setJobImageUploadError(authMsg);
         setJobFormError(authMsg);
         setIsSavingJobForm(false);
@@ -2185,7 +2188,7 @@ export default function CNCWorkshopTab({
             imageUrl: uploaded.imageUrl,
             size: uploaded.size,
             uploadedAt: uploaded.uploadedAt,
-            uploadedBy: currentUser.name || currentUser.id,
+            uploadedBy: (currentUser.name || currentUser.id || '').slice(0, 120),
           };
 
           uploadedInThisAttempt.push({ staged, record: newRecord });
@@ -2198,7 +2201,21 @@ export default function CNCWorkshopTab({
           );
         } catch (imgErr: any) {
           await rollbackUploadedAttemptImages();
-          const errMsg = imgErr?.message || `Failed to upload image "${staged.fileName}".`;
+          const errStage = imgErr?.firebaseStage || 'storage';
+          const errCode = imgErr?.code ? ` [${errStage}/${imgErr.code}]` : '';
+          console.error('[CNC Job Images] Upload attempt failed:', {
+            stage: errStage,
+            code: imgErr?.code || 'unknown',
+            jobId,
+            uid: auth.currentUser?.uid || null,
+            fileName: staged.fileName,
+            fileType: staged.file.type,
+            fileSize: staged.file.size,
+            error: imgErr,
+          });
+          const errMsg = `${imgErr?.message || `Failed to upload image "${staged.fileName}".`}${
+            errCode && !(imgErr?.message || '').includes(imgErr?.code || '') ? errCode : ''
+          }`;
           setPendingJobImages((prev) =>
             prev.map((item) =>
               item.tempId === staged.tempId
@@ -2372,10 +2389,30 @@ export default function CNCWorkshopTab({
           )
         );
       }
-      console.error('Failed saving CNC job or program file metadata:', saveErr);
-      const saveErrMsg =
+      const errStage = saveErr?.firebaseStage || 'firestore';
+      const errOp = saveErr?.firebaseOperation || 'save_cnc_job';
+      const errCode = saveErr?.code || 'unknown';
+      const errPath = saveErr?.firebasePath || `cncJobs/${jobToSave.id}`;
+      console.error('Failed saving CNC job or program file metadata:', {
+        stage: errStage,
+        operation: errOp,
+        code: errCode,
+        path: errPath,
+        uid: auth.currentUser?.uid || null,
+        userRole: currentUser?.role || null,
+        jobId: jobToSave.id,
+        operatorId: jobToSave.operator_id || null,
+        imageCount: finalJobImages.length,
+        error: saveErr,
+      });
+      const baseMsg =
         saveErr?.message ||
         'Unable to save CNC job or program file metadata. Please check your permissions and retry.';
+      const stageSuffix =
+        errCode !== 'unknown' && !baseMsg.includes(errCode)
+          ? ` [${errStage}/${errOp}: ${errCode}]`
+          : '';
+      const saveErrMsg = `${baseMsg}${stageSuffix}`;
       if (uploadedInThisAttempt.length > 0 || shouldPersistJobImages) {
         setJobImageUploadError(saveErrMsg);
       }

@@ -43,9 +43,13 @@ import {
 } from './src/components/cncQueueDateTimeFilter';
 import {
   deleteCNCJobImageFromStorage,
+  detectImageFormatFromBytes,
+  normalizeMobileImageMimeType,
+  prepareCNCJobImageForUpload,
   validateCNCJobImageFile,
   validateCNCProgramFile,
 } from './src/db/firebaseStorage';
+import { shouldAttemptAuthMapSyncForOperator } from './src/components/mrpSubscriptionGating';
 
 function makeMockFile(name: string, type: string, sizeBytes = 1024): File {
   const bytes = new Uint8Array(Math.min(sizeBytes, 16));
@@ -549,5 +553,183 @@ describe('CNC Machine Running Time Workflow (Optional Stop Time & Multi-Session)
       true
     );
     assert.equal(sumCNCJobMachiningMinutesInRange(jobs[0], null, null), 0);
+  });
+});
+
+describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)', () => {
+  function makeBinaryMockFile(name: string, type: string, header: number[], sizeBytes?: number): File {
+    const bytes = new Uint8Array(header);
+    const file = new File([bytes], name, { type });
+    if (sizeBytes !== undefined && file.size !== sizeBytes) {
+      Object.defineProperty(file, 'size', { value: sizeBytes });
+    }
+    return file;
+  }
+
+  const JPEG_HEADER = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01];
+  const PNG_HEADER = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d];
+  const WEBP_HEADER = [0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50];
+  const HEIC_HEADER = [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63];
+  const HEIF_MIF1_HEADER = [0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31, 0x00, 0x00, 0x00, 0x00];
+  const PDF_HEADER = [0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37];
+  const EXE_HEADER = [0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00];
+  const SVG_HEADER = Array.from(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>'));
+
+  it('detects actual binary image formats and rejects disguised non-image binaries', () => {
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(JPEG_HEADER)), 'image/jpeg');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(PNG_HEADER)), 'image/png');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(WEBP_HEADER)), 'image/webp');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(HEIC_HEADER)), 'image/heic');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(HEIF_MIF1_HEADER)), 'image/heic');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(PDF_HEADER)), 'UNSUPPORTED_BINARY');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(EXE_HEADER)), 'UNSUPPORTED_BINARY');
+    assert.equal(detectImageFormatFromBytes(new Uint8Array(SVG_HEADER)), 'UNSUPPORTED_BINARY');
+  });
+
+  it('normalizes mobile MIME aliases and rejects empty 0-byte cloud placeholders', () => {
+    assert.equal(normalizeMobileImageMimeType('image/jpg'), 'image/jpeg');
+    assert.equal(normalizeMobileImageMimeType('image/pjpeg'), 'image/jpeg');
+    assert.equal(normalizeMobileImageMimeType('image/x-png'), 'image/png');
+    assert.equal(normalizeMobileImageMimeType('image/heif; charset=binary'), 'image/heic');
+    assert.equal(normalizeMobileImageMimeType('application/octet-stream'), '');
+    assert.equal(normalizeMobileImageMimeType(''), '');
+
+    const emptyFile = makeBinaryMockFile('IMG_0001.JPG', 'image/jpeg', [], 0);
+    const emptyRes = validateCNCJobImageFile(emptyFile);
+    assert.equal(emptyRes.isValid, false);
+    assert.match(emptyRes.error || '', /empty \(0 bytes\)/i);
+  });
+
+  it('prepares laptop & mobile JPEG/PNG/WEBP files including missing MIME, extensionless Android picker files, and mismatched extensions', async () => {
+    // Laptop JPEG with standard MIME
+    const laptopJpg = makeBinaryMockFile('front_panel.jpg', 'image/jpeg', JPEG_HEADER);
+    const prepLaptop = await prepareCNCJobImageForUpload(laptopJpg);
+    assert.equal(prepLaptop.contentType, 'image/jpeg');
+    assert.equal(prepLaptop.file.type, 'image/jpeg');
+    assert.equal(prepLaptop.fileName, 'front_panel.jpg');
+
+    // Mobile JPEG with empty MIME type
+    const mobileNoMime = makeBinaryMockFile('IMG_2026.JPG', '', JPEG_HEADER);
+    const prepNoMime = await prepareCNCJobImageForUpload(mobileNoMime);
+    assert.equal(prepNoMime.contentType, 'image/jpeg');
+    assert.equal(prepNoMime.file.type, 'image/jpeg');
+    assert.equal(prepNoMime.fileName, 'IMG_2026.jpg');
+
+    // Android Chrome octet-stream with PNG bytes
+    const androidOctet = makeBinaryMockFile('photo_101.png', 'application/octet-stream', PNG_HEADER);
+    const prepOctet = await prepareCNCJobImageForUpload(androidOctet);
+    assert.equal(prepOctet.contentType, 'image/png');
+    assert.equal(prepOctet.file.type, 'image/png');
+
+    // Android Photo Picker extensionless WEBP
+    const androidNoExt = makeBinaryMockFile('1000048291', 'image/webp', WEBP_HEADER);
+    const prepNoExt = await prepareCNCJobImageForUpload(androidNoExt);
+    assert.equal(prepNoExt.contentType, 'image/webp');
+    assert.equal(prepNoExt.fileName, '1000048291.webp');
+
+    // Real PNG bytes renamed to .jpg -> normalized to actual PNG format
+    const renamedPng = makeBinaryMockFile('renamed.jpg', 'image/jpeg', PNG_HEADER);
+    const prepRenamed = await prepareCNCJobImageForUpload(renamedPng);
+    assert.equal(prepRenamed.contentType, 'image/png');
+    assert.equal(prepRenamed.fileName, 'renamed.png');
+  });
+
+  it('validates HEIC handling cleanly and rejects spoofed PDF/EXE/SVG files disguised as .jpg', async () => {
+    const heicFile = makeBinaryMockFile('IMG_5678.HEIC', 'image/heic', HEIC_HEADER);
+    assert.equal(validateCNCJobImageFile(heicFile, { allowHeic: true }).isValid, true);
+    assert.equal(validateCNCJobImageFile(heicFile, { allowHeic: false }).isValid, false);
+
+    // Outside a browser canvas, HEIC conversion throws an actionable error instead of uploading invalid bytes
+    await assert.rejects(
+      () => prepareCNCJobImageForUpload(heicFile),
+      /HEIC\/HEIF image/i
+    );
+
+    // Disguised non-images must always fail closed
+    for (const [name, header] of [
+      ['fake_pdf.jpg', PDF_HEADER],
+      ['fake_exe.png', EXE_HEADER],
+      ['fake_svg.webp', SVG_HEADER],
+    ] as const) {
+      await assert.rejects(
+        () => prepareCNCJobImageForUpload(makeBinaryMockFile(name, 'image/jpeg', [...header])),
+        /Invalid file content/i
+      );
+    }
+  });
+
+  it('clears legacy null operator-editable fields using deleteField sentinel and reconciles User-ID login_id authMap sessions', () => {
+    const SENTINEL = { __deleteField: true };
+    const nextJob = sanitizeCNCJobForFirestore(
+      makeBaseJob({
+        job_images: [makeSampleImage('img_mob_1')],
+      }) as CNCJob & Record<string, unknown>
+    );
+    const patch = buildOperatorCNCJobUpdatePatch(
+      nextJob,
+      {
+        ...makeBaseJob(),
+        design_file_url: null,
+        stop_time: null,
+        amount: 2500,
+      },
+      () => SENTINEL
+    );
+    assert.deepEqual(patch.design_file_url, SENTINEL);
+    assert.deepEqual(patch.stop_time, SENTINEL);
+    assert.ok(Array.isArray(patch.job_images));
+    assert.equal('amount' in patch, false);
+
+    const operatorUser: User = {
+      id: 'op_swapnil',
+      login_id: 'swapnil.cnc',
+      login_id_normalized: 'swapnil.cnc',
+      name: 'Swapnil Operator',
+      email: 'swapnil@realmail.com',
+      role: 'cnc_operator',
+      initials: 'SW',
+      status: 'ACTIVE',
+      is_active: true,
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    assert.equal(
+      shouldAttemptAuthMapSyncForOperator({
+        firebaseAuthUid: 'uid_op_1',
+        firebaseAuthEmail: 'swapnil.cnc@staff.bhisesworkshop.local',
+        currentUser: operatorUser,
+        authMapLoaded: true,
+        authMap: null,
+      }),
+      true
+    );
+    assert.equal(
+      shouldAttemptAuthMapSyncForOperator({
+        firebaseAuthUid: 'uid_op_1',
+        firebaseAuthEmail: 'other.op@staff.bhisesworkshop.local',
+        currentUser: operatorUser,
+        authMapLoaded: true,
+        authMap: null,
+      }),
+      false
+    );
+  });
+
+  it('guards mobile firestore.rules pre-create operator read and keeps CNCJobImages FileList snapshot and hardened Storage rules snippet', () => {
+    const firestoreRules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    const storageRules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
+    const jobImagesSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CNCJobImages.tsx'), 'utf8');
+
+    assert.equal(
+      firestoreRules.includes('resource == null || existing().operator_id == staffUserId()'),
+      true
+    );
+    assert.equal(jobImagesSrc.includes('Array.from(e.target.files)'), true);
+    assert.equal(
+      jobImagesSrc.includes("request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')"),
+      true
+    );
+    assert.equal(storageRules.includes('request.resource.size <= 15 * 1024 * 1024'), true);
+    assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(storageRules), false);
+    assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(firestoreRules), false);
   });
 });

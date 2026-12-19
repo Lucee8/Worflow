@@ -414,53 +414,412 @@ export function uploadJobProgramFile(
   });
 }
 
-const SUPPORTED_JOB_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'] as const;
+const SUPPORTED_JOB_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'] as const;
+const NORMALIZED_UPLOAD_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const SUPPORTED_JOB_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
   'image/jpg',
+  'image/pjpeg',
   'image/png',
+  'image/x-png',
   'image/webp',
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
 ]);
 const MAX_JOB_IMAGE_SIZE_BYTES = 15 * 1024 * 1024; // 15MB per image
+const MAX_NORMALIZABLE_IMAGE_BYTES = 35 * 1024 * 1024; // Upper safety bound for client-side mobile conversion/compression
 
-export function validateCNCJobImageFile(file: File): { isValid: boolean; contentType?: string; error?: string } {
+export type NormalizedJobImageMime = 'image/jpeg' | 'image/png' | 'image/webp';
+export type DetectedImageFormat = NormalizedJobImageMime | 'image/heic';
+
+export function normalizeMobileImageMimeType(rawMime?: string | null): string {
+  const mime = (rawMime || '').trim().toLowerCase().split(';')[0].trim();
+  if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+    return '';
+  }
+  if (mime === 'image/jpg' || mime === 'image/pjpeg') return 'image/jpeg';
+  if (mime === 'image/x-png') return 'image/png';
+  if (mime === 'image/heif' || mime === 'image/heic-sequence' || mime === 'image/heif-sequence') {
+    return 'image/heic';
+  }
+  return mime;
+}
+
+function getFileExtensionLower(fileName: string): string {
+  const trimmed = (fileName || '').trim().toLowerCase();
+  const lastDot = trimmed.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === trimmed.length - 1) return '';
+  return trimmed.slice(lastDot);
+}
+
+/**
+ * Inspects actual binary magic bytes of an image header rather than trusting filename extensions.
+ * Returns null if bytes are all-zero/empty (e.g. lightweight synthetic mocks) or unrecognized,
+ * and returns 'UNSUPPORTED_BINARY' when bytes match a known non-image or disallowed format (PDF/ZIP/EXE/GIF/SVG).
+ */
+export function detectImageFormatFromBytes(
+  bytes: Uint8Array
+): DetectedImageFormat | 'UNSUPPORTED_BINARY' | null {
+  if (!bytes || bytes.length < 4) return null;
+
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+
+  // ISO Base Media File Format (HEIC / HEIF): ....ftyp<brand>
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    const brandChars = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+    const tailBrands =
+      bytes.length >= 16
+        ? String.fromCharCode(...Array.from(bytes.slice(8, Math.min(bytes.length, 32)))).toLowerCase()
+        : brandChars;
+    if (
+      ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heis', 'hevm', 'hevs'].some(
+        (b) => brandChars === b || tailBrands.includes(b)
+      )
+    ) {
+      return 'image/heic';
+    }
+  }
+
+  // Explicitly reject disguised executables, documents, archives, GIFs, or SVG XML payloads
+  if (
+    // %PDF
+    (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) ||
+    // MZ (Windows PE/EXE)
+    (bytes[0] === 0x4d && bytes[1] === 0x5a) ||
+    // ELF
+    (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) ||
+    // PK\x03\x04 (ZIP/DOCX/XLSX)
+    (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) ||
+    // GIF8
+    (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38)
+  ) {
+    return 'UNSUPPORTED_BINARY';
+  }
+
+  const asciiPrefix = String.fromCharCode(...Array.from(bytes.slice(0, Math.min(bytes.length, 24))))
+    .trimStart()
+    .toLowerCase();
+  if (asciiPrefix.startsWith('<svg') || asciiPrefix.startsWith('<?xml') || asciiPrefix.startsWith('<!doctype')) {
+    return 'UNSUPPORTED_BINARY';
+  }
+
+  return null;
+}
+
+function buildNormalizedImageFileName(originalName: string, mime: NormalizedJobImageMime): string {
+  const targetExt = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+  const raw = (originalName || '').trim();
+  if (!raw) {
+    return `cnc_job_photo_${Date.now()}${targetExt}`;
+  }
+  const lastDot = raw.lastIndexOf('.');
+  const existingExt = lastDot > 0 ? raw.slice(lastDot).toLowerCase() : '';
+  const stem = (lastDot > 0 ? raw.slice(0, lastDot) : raw).slice(0, 170) || `cnc_photo_${Date.now()}`;
+  if (
+    (mime === 'image/jpeg' && (existingExt === '.jpg' || existingExt === '.jpeg')) ||
+    (mime === 'image/png' && existingExt === '.png') ||
+    (mime === 'image/webp' && existingExt === '.webp')
+  ) {
+    return `${stem}${existingExt}`;
+  }
+  return `${stem}${targetExt}`;
+}
+
+async function readFileHeaderBytes(file: Blob, maxBytes = 32): Promise<Uint8Array | null> {
+  try {
+    const slice = file.slice(0, maxBytes);
+    if (typeof slice.arrayBuffer === 'function') {
+      const buf = await slice.arrayBuffer();
+      return new Uint8Array(buf);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function convertImageFileToNormalizedJpeg(
+  file: File,
+  options?: { maxDimension?: number; maxBytes?: number }
+): Promise<File> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') {
+    throw new Error(
+      `HEIC/HEIF image "${file.name}" cannot be converted outside a browser environment. Please upload JPG, PNG, or WEBP.`
+    );
+  }
+
+  let drawable: { width: number; height: number; source: CanvasImageSource; cleanup: () => void } | null = null;
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      drawable = {
+        width: bitmap.width,
+        height: bitmap.height,
+        source: bitmap,
+        cleanup: () => {
+          try {
+            bitmap.close();
+          } catch {
+            // ignore
+          }
+        },
+      };
+    } catch {
+      drawable = null;
+    }
+  }
+
+  if (!drawable) {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = objectUrl;
+      });
+      drawable = {
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        source: img,
+        cleanup: () => URL.revokeObjectURL(objectUrl),
+      };
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+      throw new Error(
+        `HEIC/HEIF image "${file.name}" could not be decoded on this browser. Please select JPG, PNG, or WEBP (or set iPhone Camera > Formats to "Most Compatible").`
+      );
+    }
+  }
+
+  try {
+    const maxDim = options?.maxDimension ?? 2560;
+    const scale =
+      drawable.width > maxDim || drawable.height > maxDim
+        ? Math.min(maxDim / drawable.width, maxDim / drawable.height)
+        : 1;
+    const targetW = Math.max(1, Math.round(drawable.width * scale));
+    const targetH = Math.max(1, Math.round(drawable.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable for image normalization.');
+    }
+    // Fill white background before JPEG conversion so transparent images never render black
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(drawable.source, 0, 0, targetW, targetH);
+
+    const maxBytes = options?.maxBytes ?? MAX_JOB_IMAGE_SIZE_BYTES;
+    for (const quality of [0.9, 0.8, 0.68, 0.55]) {
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
+      );
+      if (blob && blob.size <= maxBytes) {
+        const normalizedName = buildNormalizedImageFileName(file.name, 'image/jpeg');
+        return new File([blob], normalizedName, {
+          type: 'image/jpeg',
+          lastModified: file.lastModified || Date.now(),
+        });
+      }
+    }
+
+    throw new Error(`Normalized image "${file.name}" still exceeds the 15MB limit.`);
+  } finally {
+    drawable.cleanup();
+  }
+}
+
+export function validateCNCJobImageFile(
+  file: File,
+  options?: { allowHeic?: boolean; allowOversizeForCompression?: boolean }
+): { isValid: boolean; contentType?: DetectedImageFormat; error?: string } {
   if (!file) {
     return { isValid: false, error: 'No image file selected.' };
   }
 
+  if (typeof file.size === 'number' && file.size === 0) {
+    return {
+      isValid: false,
+      error: `Image "${file.name || 'selected file'}" is empty (0 bytes). If it is stored in iCloud/Google Photos, download it first and retry.`,
+    };
+  }
+
   const nameLower = (file.name || '').trim().toLowerCase();
-  const matchedExt = SUPPORTED_JOB_IMAGE_EXTENSIONS.find((ext) => nameLower.endsWith(ext));
-  const mimeLower = (file.type || '').trim().toLowerCase();
+  const ext = getFileExtensionLower(nameLower);
+  const matchedExt = SUPPORTED_JOB_IMAGE_EXTENSIONS.find((candidate) => nameLower.endsWith(candidate));
+  const rawMimeLower = (file.type || '').trim().toLowerCase().split(';')[0].trim();
+  const normalizedMime = normalizeMobileImageMimeType(rawMimeLower);
 
-  if (!matchedExt) {
+  // Reject explicit non-image MIME types (e.g. application/x-msdownload, application/pdf)
+  if (
+    rawMimeLower &&
+    rawMimeLower !== 'application/octet-stream' &&
+    rawMimeLower !== 'binary/octet-stream' &&
+    !SUPPORTED_JOB_IMAGE_MIME_TYPES.has(rawMimeLower)
+  ) {
     return {
       isValid: false,
-      error: `Unsupported image format "${file.name}". Please upload JPG, JPEG, PNG, or WEBP images.`,
+      error: `Unsupported image MIME type (${file.type}) for "${file.name}". Please upload JPG, JPEG, PNG, WEBP, or HEIC images.`,
     };
   }
 
-  if (mimeLower && !SUPPORTED_JOB_IMAGE_MIME_TYPES.has(mimeLower)) {
+  // Reject explicit non-image extensions like .dxf, .nc, .pdf, .exe
+  if (ext && !matchedExt) {
     return {
       isValid: false,
-      error: `Unsupported image MIME type (${file.type}) for "${file.name}". Please upload JPG, JPEG, PNG, or WEBP images.`,
+      error: `Unsupported image format "${file.name}". Please upload JPG, JPEG, PNG, WEBP, or HEIC images.`,
     };
   }
 
-  if (file.size > MAX_JOB_IMAGE_SIZE_BYTES) {
+  // Android Photo Picker / mobile content URIs may omit the file extension while supplying a valid image MIME type
+  if (!matchedExt && !normalizedMime) {
     return {
       isValid: false,
-      error: `Image "${file.name}" exceeds the 15MB size limit.`,
+      error: `Unsupported image format "${file.name}". Please upload JPG, JPEG, PNG, WEBP, or HEIC images.`,
     };
   }
 
-  const resolvedContentType =
-    mimeLower === 'image/png' || matchedExt === '.png'
+  if (options?.allowHeic === false && (matchedExt === '.heic' || matchedExt === '.heif' || normalizedMime === 'image/heic')) {
+    return {
+      isValid: false,
+      error: `HEIC image "${file.name}" must be converted to JPEG before upload.`,
+    };
+  }
+
+  const maxSize = options?.allowOversizeForCompression ? MAX_NORMALIZABLE_IMAGE_BYTES : MAX_JOB_IMAGE_SIZE_BYTES;
+  if (file.size > maxSize) {
+    return {
+      isValid: false,
+      error: `Image "${file.name}" exceeds the ${options?.allowOversizeForCompression ? '35MB' : '15MB'} size limit.`,
+    };
+  }
+
+  const resolvedContentType: DetectedImageFormat =
+    normalizedMime === 'image/heic' || matchedExt === '.heic' || matchedExt === '.heif'
+      ? 'image/heic'
+      : normalizedMime === 'image/png' || matchedExt === '.png'
       ? 'image/png'
-      : mimeLower === 'image/webp' || matchedExt === '.webp'
+      : normalizedMime === 'image/webp' || matchedExt === '.webp'
       ? 'image/webp'
       : 'image/jpeg';
 
   return { isValid: true, contentType: resolvedContentType };
+}
+
+/**
+ * Inspects binary magic bytes, converts iPhone/Android HEIC/HEIF photos (or >15MB mobile photos)
+ * into browser-universal JPEG when needed, and guarantees normalized File name & MIME type
+ * matching Firebase Storage rules (`image/(jpeg|jpg|png|webp)`).
+ */
+export async function prepareCNCJobImageForUpload(
+  file: File
+): Promise<{ file: File; contentType: NormalizedJobImageMime; fileName: string; wasConverted: boolean }> {
+  const initialCheck = validateCNCJobImageFile(file, {
+    allowHeic: true,
+    allowOversizeForCompression: typeof document !== 'undefined',
+  });
+
+  const headerBytes = await readFileHeaderBytes(file, 32);
+  const detectedFromBytes = headerBytes ? detectImageFormatFromBytes(headerBytes) : null;
+
+  if (detectedFromBytes === 'UNSUPPORTED_BINARY') {
+    throw new Error(
+      `Invalid file content in "${file.name}". Only real JPG, PNG, WEBP, or HEIC images are permitted.`
+    );
+  }
+
+  // If binary signature is recognized, trust actual image format over missing/wrong mobile filename or MIME
+  if (!initialCheck.isValid && (!detectedFromBytes || file.size > MAX_NORMALIZABLE_IMAGE_BYTES)) {
+    throw new Error(initialCheck.error || `Unsupported image "${file.name}".`);
+  }
+
+  const actualFormat: DetectedImageFormat =
+    detectedFromBytes || initialCheck.contentType || 'image/jpeg';
+
+  let workingFile = file;
+  let finalMime: NormalizedJobImageMime;
+  let wasConverted = false;
+
+  if (actualFormat === 'image/heic' || workingFile.size > MAX_JOB_IMAGE_SIZE_BYTES) {
+    workingFile = await convertImageFileToNormalizedJpeg(workingFile);
+    finalMime = 'image/jpeg';
+    wasConverted = true;
+  } else {
+    finalMime = actualFormat;
+  }
+
+  if (workingFile.size > MAX_JOB_IMAGE_SIZE_BYTES) {
+    throw new Error(`Image "${file.name}" exceeds the 15MB size limit.`);
+  }
+
+  const normalizedFileName = buildNormalizedImageFileName(workingFile.name || file.name, finalMime);
+  const currentExt = getFileExtensionLower(workingFile.name || '');
+
+  if (
+    workingFile.type !== finalMime ||
+    workingFile.name !== normalizedFileName ||
+    !NORMALIZED_UPLOAD_EXTENSIONS.has(currentExt)
+  ) {
+    if (typeof File !== 'undefined') {
+      workingFile = new File([workingFile], normalizedFileName, {
+        type: finalMime,
+        lastModified: workingFile.lastModified || Date.now(),
+      });
+    }
+  }
+
+  return {
+    file: workingFile,
+    contentType: finalMime,
+    fileName: normalizedFileName,
+    wasConverted,
+  };
 }
 
 export interface CNCJobImageUploadResult {
@@ -474,11 +833,11 @@ export interface CNCJobImageUploadResult {
 }
 
 /**
- * Uploads an individual CNC job image (JPG, JPEG, PNG, WEBP) to Firebase Storage
- * under dedicated path: cnc-job-images/{jobId}/{imageId}_{fileName}
+ * Uploads an individual CNC job image (JPG, JPEG, PNG, WEBP, or normalized HEIC -> JPEG)
+ * to Firebase Storage under dedicated path: cnc-job-images/{jobId}/{imageId}_{fileName}
  * Kept completely separate from cnc-programs/.
  */
-export function uploadCNCJobImage(
+export async function uploadCNCJobImage(
   file: File,
   jobId: string,
   imageId: string,
@@ -487,9 +846,13 @@ export function uploadCNCJobImage(
     onTaskCreated?: (task: UploadTask) => void;
   }
 ): Promise<CNCJobImageUploadResult> {
-  const validation = validateCNCJobImageFile(file);
-  if (!validation.isValid) {
-    return Promise.reject(new Error(validation.error || 'Invalid image format.'));
+  const prepared = await prepareCNCJobImageForUpload(file);
+  const normalizedFile = prepared.file;
+  const contentType = prepared.contentType;
+  const finalFileName = prepared.fileName;
+
+  if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+    await auth.authStateReady().catch(() => {});
   }
 
   if (!auth.currentUser) {
@@ -498,25 +861,39 @@ export function uploadCNCJobImage(
     );
     authErr.code = 'auth/not-authenticated';
     authErr.name = 'FirebaseAuthRequiredError';
-    return Promise.reject(authErr);
+    authErr.firebaseStage = 'auth';
+    throw authErr;
   }
 
-  const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const safeJobId = (jobId || 'new_job').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const safeImageId = (imageId || `img_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+  // Ensure mobile Safari/Chrome backgrounded tabs have a fresh Firebase Auth ID token before Storage upload
+  try {
+    if (typeof auth.currentUser.getIdToken === 'function') {
+      await auth.currentUser.getIdToken();
+    }
+  } catch (tokenErr: any) {
+    const authErr: any = new Error(
+      'Your sign-in session expired on this device. Please sign in again and retry the image upload.'
+    );
+    authErr.code = tokenErr?.code || 'auth/user-token-expired';
+    authErr.firebaseStage = 'auth';
+    throw authErr;
+  }
+
+  const cleanName = finalFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-180) || `image_${Date.now()}.jpg`;
+  const safeJobId = (jobId || 'new_job').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const safeImageId = (imageId || `img_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
   const storagePath = `cnc-job-images/${safeJobId}/${safeImageId}_${cleanName}`;
   const storageRef = ref(storage, storagePath);
-  const contentType = validation.contentType || 'image/jpeg';
 
   return new Promise((resolve, reject) => {
     try {
-      const uploadTask = uploadBytesResumable(storageRef, file, {
+      const uploadTask = uploadBytesResumable(storageRef, normalizedFile, {
         contentType,
         customMetadata: {
-          originalName: file.name,
+          originalName: finalFileName.slice(0, 200),
           jobId: safeJobId,
           imageId: safeImageId,
-          fileSize: String(file.size),
+          fileSize: String(normalizedFile.size),
           uploadedAt: new Date().toISOString(),
         },
       });
@@ -545,6 +922,7 @@ export function uploadCNCJobImage(
           console.error('[Firebase Storage] CNC Job image upload failed:', error.code, error.message);
           const customErr = new Error(userMessage);
           (customErr as any).code = error.code;
+          (customErr as any).firebaseStage = 'storage';
           reject(customErr);
         },
         async () => {
@@ -554,28 +932,34 @@ export function uploadCNCJobImage(
             if (options?.onProgress) {
               options.onProgress({
                 percent: 100,
-                bytesTransferred: file.size,
-                totalBytes: file.size,
+                bytesTransferred: normalizedFile.size,
+                totalBytes: normalizedFile.size,
               });
             }
             resolve({
               id: safeImageId,
-              fileName: file.name,
+              fileName: finalFileName,
               contentType,
               storagePath,
               imageUrl,
-              size: file.size,
+              size: normalizedFile.size,
               uploadedAt,
             });
           } catch (urlErr: any) {
             console.error('[Firebase Storage] Failed to get job image download URL:', urlErr);
-            reject(new Error(diagnoseStorageError(urlErr)));
+            const customErr = new Error(diagnoseStorageError(urlErr));
+            (customErr as any).code = urlErr?.code;
+            (customErr as any).firebaseStage = 'storage';
+            reject(customErr);
           }
         }
       );
     } catch (err: any) {
       console.error('[Firebase Storage] Job image upload start error:', err);
-      reject(new Error(diagnoseStorageError(err)));
+      const customErr = new Error(diagnoseStorageError(err));
+      (customErr as any).code = err?.code;
+      (customErr as any).firebaseStage = 'storage';
+      reject(customErr);
     }
   });
 }

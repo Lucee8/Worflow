@@ -1425,14 +1425,20 @@
    */
   export function buildOperatorCNCJobUpdatePatch(
     sanitizedJob: CNCJob,
-    prevData?: Record<string, unknown>
+    prevData?: Record<string, unknown>,
+    deleteFieldSentinel?: () => unknown
   ): Record<string, unknown> {
     const src = sanitizedJob as unknown as Record<string, unknown>;
     const patch: Record<string, unknown> = {};
     for (const key of CNC_OPERATOR_EDITABLE_KEYS) {
-      if (!(key in src) || src[key] === undefined) continue;
-      const nextVal = src[key];
       const prevVal = prevData ? prevData[key] : undefined;
+      if (!(key in src) || src[key] === undefined) {
+        if (prevVal === null && deleteFieldSentinel) {
+          patch[key] = deleteFieldSentinel();
+        }
+        continue;
+      }
+      const nextVal = src[key];
       const isEqual =
         typeof nextVal === 'object' || typeof prevVal === 'object'
           ? JSON.stringify(nextVal ?? null) === JSON.stringify(prevVal ?? null)

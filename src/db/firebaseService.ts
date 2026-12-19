@@ -13,6 +13,7 @@ import {
   getDoc,
   getDocFromServer,
   deleteDoc,
+  deleteField,
   updateDoc,
   query,
   where,
@@ -1816,10 +1817,15 @@ export async function syncResequencedCRMCustomersToFirestore(
 
 export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Promise<void> {
   const path = `cncJobs/${job.id}`;
+  let failingOperation = 'write';
   try {
     const baseSanitized = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>);
     const jobRef = doc(db, 'cncJobs', baseSanitized.id);
     if (actor && auth.currentUser) {
+      if (typeof auth.currentUser.getIdToken === 'function') {
+        await auth.currentUser.getIdToken().catch(() => {});
+      }
+      failingOperation = 'read_existing_job';
       let existingSnap;
       try {
         existingSnap = await getDocFromServer(jobRef);
@@ -1839,8 +1845,13 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
           : 'UPDATE';
       const isOperator = isOperatorRole(actor.role);
       const operatorPatch = !isNew && isOperator
-        ? buildOperatorCNCJobUpdatePatch(payloadToWrite, prevData)
+        ? buildOperatorCNCJobUpdatePatch(payloadToWrite, prevData, () => deleteField())
         : null;
+      failingOperation = isNew
+        ? 'create_cnc_job_batch'
+        : operatorPatch
+          ? 'update_cnc_job_operator_batch'
+          : 'update_cnc_job_batch';
       await commitMutationWithActivity(
         (batch) => {
           if (operatorPatch) {
@@ -1866,8 +1877,15 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
       );
       return;
     }
+    failingOperation = 'set_cnc_job_unauthenticated';
     await setDoc(jobRef, cleanUndefined(baseSanitized));
   } catch (error) {
+    if (error && typeof error === 'object') {
+      const tagged = error as { firebaseStage?: string; firebaseOperation?: string; firebasePath?: string };
+      if (!tagged.firebaseStage) tagged.firebaseStage = 'firestore';
+      if (!tagged.firebaseOperation) tagged.firebaseOperation = failingOperation;
+      if (!tagged.firebasePath) tagged.firebasePath = path;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
   }

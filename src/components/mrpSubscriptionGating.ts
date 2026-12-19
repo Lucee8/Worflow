@@ -158,7 +158,16 @@ export function shouldAttemptAuthMapSyncForOperator(params: {
 
   const sessionEmail = String(firebaseAuthEmail || '').trim().toLowerCase();
   const userEmail = String(currentUser.email || '').trim().toLowerCase();
-  if (sessionEmail && userEmail && sessionEmail !== userEmail) {
+  const userLoginNorm = String(currentUser.login_id_normalized || currentUser.login_id || '')
+    .trim()
+    .toLowerCase();
+  const isInternalLoginEmail = sessionEmail.endsWith('@staff.bhisesworkshop.local');
+  if (isInternalLoginEmail) {
+    const loginLocal = sessionEmail.slice(0, -'@staff.bhisesworkshop.local'.length);
+    if (userLoginNorm && loginLocal !== userLoginNorm) {
+      return false;
+    }
+  } else if (sessionEmail && userEmail && sessionEmail !== userEmail) {
     return false;
   }
 

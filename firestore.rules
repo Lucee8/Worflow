@@ -1571,7 +1571,7 @@ service cloud.firestore {
     match /cncJobs/{jobId} {
       allow get: if isValidId(jobId) && (
         isCNCManager()
-        || (isActiveOperator() && existing().operator_id == staffUserId())
+        || (isActiveOperator() && (resource == null || existing().operator_id == staffUserId()))
       );
       allow list: if isCNCManager()
         || (isActiveOperator() && resource.data.operator_id == staffUserId());
