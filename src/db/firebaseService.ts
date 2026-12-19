@@ -25,8 +25,16 @@ import { httpsCallable } from 'firebase/functions';
 import { db, auth, functions, handleFirestoreError, OperationType, isFirebaseTransientError } from './firebase';
 import { AppState } from './store';
 import { User, Customer, Order, StatusLog, Material, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool, CNCProgramFile, TrashModule, TrashEntityType } from '../types';
-import { sha256Hex, isOperatorRole, sanitizeCNCJobForFirestore, buildOperatorCNCJobUpdatePatch } from '../components/cncHelpers';
-import { canMoveModuleRecordToTrash, canSoftDeleteCRMQuotation } from '../permissions';
+import {
+  sha256Hex,
+  isAdminRole,
+  isOperatorRole,
+  sanitizeCNCJobForFirestore,
+  buildOperatorCNCJobUpdatePatch,
+  buildCNCJobManagerUpdatePatch,
+  diagnoseCNCJobWriteRuleIssue,
+} from '../components/cncHelpers';
+import { canMoveModuleRecordToTrash, canSoftDeleteCRMQuotation, isOwnerEmail } from '../permissions';
 import {
   AuthMapIdentitySnapshot,
   shouldAttemptAuthMapSyncForOperator,
@@ -667,6 +675,7 @@ export async function refreshWorkerWorkspaceCollections(): Promise<Partial<AppSt
 }
 
 // Helper to transitively strip out "undefined" fields which are unsupported by firestore
+// Preserves Date (ISO), Firestore Timestamp instances, and FieldValue sentinels (e.g. deleteField / serverTimestamp)
 function cleanUndefined<T>(obj: T): T {
   if (obj === null || obj === undefined) return obj;
   if (obj instanceof Date) return obj.toISOString() as unknown as T;
@@ -676,6 +685,19 @@ function cleanUndefined<T>(obj: T): T {
       .map(item => cleanUndefined(item)) as unknown as T;
   }
   if (typeof obj === 'object') {
+    const maybeSpecial = obj as { toDate?: unknown; seconds?: unknown; nanoseconds?: unknown; _methodName?: unknown };
+    if (
+      (typeof maybeSpecial.toDate === 'function' &&
+        typeof maybeSpecial.seconds === 'number' &&
+        typeof maybeSpecial.nanoseconds === 'number') ||
+      typeof maybeSpecial._methodName === 'string'
+    ) {
+      return obj;
+    }
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== null && proto !== Object.prototype) {
+      return obj;
+    }
     const cleaned: any = {};
     for (const key of Object.keys(obj)) {
       const val = (obj as any)[key];
@@ -1818,13 +1840,49 @@ export async function syncResequencedCRMCustomersToFirestore(
 export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Promise<void> {
   const path = `cncJobs/${job.id}`;
   let failingOperation = 'write';
+  let prevData: Record<string, unknown> | undefined;
+  let payloadToWrite: CNCJob = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>);
+  let appliedPatch: Record<string, unknown> | null = null;
+  let authMapSnapshot: AuthMapIdentitySnapshot | null = null;
+  let authMapLookupSucceeded = false;
+
   try {
-    const baseSanitized = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>);
+    const baseSanitized = payloadToWrite;
     const jobRef = doc(db, 'cncJobs', baseSanitized.id);
     if (actor && auth.currentUser) {
       if (typeof auth.currentUser.getIdToken === 'function') {
         await auth.currentUser.getIdToken().catch(() => {});
       }
+
+      // Read server-authoritative /userAuthMap/{uid} binding (self-read permitted by rules)
+      // so role-bound activity events and update-patch strategy never drift from Firestore rules.
+      try {
+        const mapSnap = await getDoc(doc(db, 'userAuthMap', auth.currentUser.uid));
+        authMapLookupSucceeded = true;
+        authMapSnapshot = mapSnap.exists()
+          ? (mapSnap.data() as AuthMapIdentitySnapshot)
+          : null;
+      } catch {
+        authMapLookupSucceeded = false;
+      }
+
+      const isVerifiedOwnerSession = Boolean(
+        auth.currentUser.emailVerified && isOwnerEmail(auth.currentUser.email)
+      );
+      const isMatchingActiveAuthMap = Boolean(
+        authMapSnapshot &&
+          String(authMapSnapshot.status || '').toUpperCase() === 'ACTIVE' &&
+          authMapSnapshot.userId === actor.id &&
+          typeof authMapSnapshot.role === 'string' &&
+          authMapSnapshot.role.trim().length > 0
+      );
+      const effectiveRole = isMatchingActiveAuthMap
+        ? String(authMapSnapshot!.role)
+        : actor.role;
+      const activityActor: User = isMatchingActiveAuthMap
+        ? { ...actor, role: authMapSnapshot!.role as User['role'] }
+        : actor;
+
       failingOperation = 'read_existing_job';
       let existingSnap;
       try {
@@ -1833,8 +1891,8 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
         existingSnap = await getDoc(jobRef);
       }
       const isNew = !existingSnap.exists();
-      const prevData = existingSnap.exists() ? (existingSnap.data() as Record<string, unknown>) : undefined;
-      const payloadToWrite = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>, {
+      prevData = existingSnap.exists() ? (existingSnap.data() as Record<string, unknown>) : undefined;
+      payloadToWrite = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>, {
         preservedCreatedAt: prevData?.created_at,
       });
       const prevStatus = typeof prevData?.status === 'string' ? prevData.status : undefined;
@@ -1843,25 +1901,37 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
         : prevStatus !== payloadToWrite.status
           ? 'STATUS_CHANGE'
           : 'UPDATE';
-      const isOperator = isOperatorRole(actor.role);
+      const isOperator = isOperatorRole(effectiveRole);
+      const isAdminEffective = isVerifiedOwnerSession || isAdminRole(effectiveRole);
+
       const operatorPatch = !isNew && isOperator
         ? buildOperatorCNCJobUpdatePatch(payloadToWrite, prevData, () => deleteField())
         : null;
+      const managerPatch = !isNew && !isOperator && !isAdminEffective
+        ? buildCNCJobManagerUpdatePatch(payloadToWrite, prevData, () => deleteField())
+        : null;
+      appliedPatch = operatorPatch || managerPatch;
+
       failingOperation = isNew
         ? 'create_cnc_job_batch'
         : operatorPatch
           ? 'update_cnc_job_operator_batch'
-          : 'update_cnc_job_batch';
+          : managerPatch
+            ? 'update_cnc_job_manager_batch'
+            : 'update_cnc_job_batch';
+
       await commitMutationWithActivity(
         (batch) => {
           if (operatorPatch) {
-            batch.update(jobRef, operatorPatch);
+            batch.update(jobRef, cleanUndefined(operatorPatch));
+          } else if (managerPatch) {
+            batch.update(jobRef, cleanUndefined(managerPatch));
           } else {
             batch.set(jobRef, cleanUndefined(payloadToWrite));
           }
         },
         {
-          actor,
+          actor: activityActor,
           module: 'cnc_workshop',
           action,
           entityType: 'cnc_job',
@@ -1881,10 +1951,30 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
     await setDoc(jobRef, cleanUndefined(baseSanitized));
   } catch (error) {
     if (error && typeof error === 'object') {
-      const tagged = error as { firebaseStage?: string; firebaseOperation?: string; firebasePath?: string };
+      const tagged = error as {
+        firebaseStage?: string;
+        firebaseOperation?: string;
+        firebasePath?: string;
+        firebaseReason?: string;
+      };
       if (!tagged.firebaseStage) tagged.firebaseStage = 'firestore';
       if (!tagged.firebaseOperation) tagged.firebaseOperation = failingOperation;
       if (!tagged.firebasePath) tagged.firebasePath = path;
+      if (isPermissionDeniedError(error) && !tagged.firebaseReason) {
+        const diagnosed = diagnoseCNCJobWriteRuleIssue({
+          jobId: payloadToWrite.id,
+          sanitizedJob: payloadToWrite,
+          prevData,
+          patch: appliedPatch,
+          actorId: actor?.id,
+          actorRole: actor?.role,
+          authMap: authMapSnapshot,
+          authMapLookupSucceeded,
+        });
+        if (diagnosed) {
+          tagged.firebaseReason = diagnosed;
+        }
+      }
     }
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;

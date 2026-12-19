@@ -16,11 +16,14 @@ import {
 } from './src/types';
 import {
   CNC_JOB_ALLOWED_FIRESTORE_KEYS,
+  CNC_MANAGER_RESTRICTED_KEYS,
   CNC_OPERATOR_EDITABLE_KEYS,
   CNC_SESSION_RUNNING_LABEL,
+  buildCNCJobManagerUpdatePatch,
   buildOperatorCNCJobUpdatePatch,
   calculateMachineRunningTime,
   computeOperatorJobStats,
+  diagnoseCNCJobWriteRuleIssue,
   evaluateTimeSessions,
   getJobRunningMinutes,
   getJobRunningTimeDisplay,
@@ -60,7 +63,7 @@ function makeMockFile(name: string, type: string, sizeBytes = 1024): File {
   return file;
 }
 
-function makeSampleImage(id = 'img_1'): CNCJobImage {
+function makeSampleImage(id = 'img_1', overrides: Partial<CNCJobImage> = {}): CNCJobImage {
   return {
     id,
     fileName: `carving_${id}.png`,
@@ -70,6 +73,7 @@ function makeSampleImage(id = 'img_1'): CNCJobImage {
     size: 204800,
     uploadedAt: '2026-12-16T10:00:00.000Z',
     uploadedBy: 'Swapnil',
+    ...overrides,
   };
 }
 
@@ -731,5 +735,126 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
     assert.equal(storageRules.includes('request.resource.size <= 15 * 1024 * 1024'), true);
     assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(storageRules), false);
     assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(firestoreRules), false);
+  });
+
+  it('prevents non-Admin CNC Manager image updates from touching restricted billing/audit keys, locked amounts, id, or created_at', () => {
+    const DELETE_SENTINEL = { __deleteField: true };
+    const newImg = makeSampleImage('img_cam_1', {
+      fileName: 'image.jpg',
+      size: 848896,
+      storagePath: 'cnc-job-images/cnc_job_064/img_cam_1_image.jpg',
+    });
+
+    const prevData: Record<string, unknown> = {
+      id: 'cnc_job_064',
+      job_number: 'CNC-2026-064',
+      job_date: '2026-12-19',
+      job_type: 'Carving',
+      status: 'In Progress',
+      machine_name: 'Small',
+      amount: 1500,
+      billing_status: 'invoiced',
+      billing_date: '19-12-2026', // legacy non-YYYY-MM-DD restricted field
+      invoiced_amount: 1500,
+      paid_amount: null, // legacy null restricted field
+      payment_transactions: [{ id: 'tx_1', amount: 500, note: null }],
+      status_correction_reason: null,
+      notes: 'Original notes',
+      legacy_unused_field: 'old_val',
+      created_at: ' 2026-12-19T08:00:00.000Z ',
+    };
+
+    const sanitized = sanitizeCNCJobForFirestore(
+      {
+        ...prevData,
+        job_images: [newImg],
+        updated_at: '2026-12-19T10:40:00.000Z',
+      } as CNCJob & Record<string, unknown>,
+      { preservedCreatedAt: prevData.created_at }
+    );
+
+    // Exact created_at string preserved (no trimming that would fail firestore.rules equality)
+    assert.equal(sanitized.created_at, ' 2026-12-19T08:00:00.000Z ');
+
+    const patch = buildCNCJobManagerUpdatePatch(sanitized, prevData, () => DELETE_SENTINEL);
+    assert.deepEqual(patch.job_images, [newImg]);
+    assert.equal('id' in patch, false);
+    assert.equal('created_at' in patch, false);
+    assert.equal('amount' in patch, false);
+    for (const rKey of CNC_MANAGER_RESTRICTED_KEYS) {
+      assert.equal(rKey in patch, false, `restricted key "${rKey}" must not be in manager update patch`);
+    }
+    assert.deepEqual(patch.legacy_unused_field, DELETE_SENTINEL);
+  });
+
+  it('preserves Firestore Timestamp-like created_at in sanitizeCNCJobForFirestore and diagnoses permission-denied causes accurately', () => {
+    const tsLike = {
+      seconds: 1766131200,
+      nanoseconds: 500,
+      toDate: () => new Date(1766131200 * 1000),
+    };
+    const sanitized = sanitizeCNCJobForFirestore(
+      makeBaseJob({ id: 'cnc_job_ts' }) as CNCJob & Record<string, unknown>,
+      { preservedCreatedAt: tsLike }
+    );
+    assert.equal(sanitized.created_at, tsLike);
+
+    // Role mismatch & legacy null restricted field detection
+    const reason1 = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_064',
+      sanitizedJob: makeBaseJob({
+        id: 'cnc_job_064',
+        job_images: [makeSampleImage('img_cam_1', { fileName: 'image.jpg' })],
+      }),
+      prevData: { id: 'cnc_job_064', billing_status: null, status: 'In Progress' },
+      patch: { job_images: [makeSampleImage('img_cam_1', { fileName: 'image.jpg' })] },
+      actorId: 'u_mgr',
+      actorRole: 'cnc_workshop',
+      authMap: { userId: 'u_mgr', role: 'cnc_manager', status: 'ACTIVE' },
+      authMapLookupSucceeded: true,
+    });
+    assert.ok(reason1?.includes('auth_map_role_mismatch:map=cnc_manager,ui=cnc_workshop'));
+    assert.ok(reason1?.includes('legacy_null_billing_status'));
+
+    // Completed status downgrade & locked amount diff detection
+    const reason2 = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_064',
+      sanitizedJob: makeBaseJob({ id: 'cnc_job_064', status: 'In Progress' }),
+      prevData: { id: 'cnc_job_064', status: 'Completed', billing_status: 'paid', amount: 1200 },
+      patch: { status: 'In Progress', amount: 1500 },
+      actorId: 'u_mgr',
+      actorRole: 'cnc_workshop',
+      authMap: { userId: 'u_mgr', role: 'cnc_workshop', status: 'ACTIVE' },
+      authMapLookupSucceeded: true,
+    });
+    assert.ok(reason2?.includes('completed_status_downgrade'));
+    assert.ok(reason2?.includes('locked_amount_diff'));
+
+    // Invalid image path detection
+    const reason3 = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_064',
+      sanitizedJob: makeBaseJob({
+        id: 'cnc_job_064',
+        job_images: [makeSampleImage('img_bad', { storagePath: 'wrong-folder/bad.jpg' })],
+      }),
+      prevData: { id: 'cnc_job_064', status: 'In Progress' },
+      actorId: 'u_admin',
+      actorRole: 'admin',
+      authMap: { userId: 'u_admin', role: 'admin', status: 'ACTIVE' },
+      authMapLookupSucceeded: true,
+    });
+    assert.equal(reason3, 'invalid_image_path');
+  });
+
+  it('keeps firebaseService cleanUndefined Timestamp-safe and wires userAuthMap role alignment + diagnostics for CNC saves', () => {
+    const svcSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/db/firebaseService.ts'), 'utf8');
+    const tabSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CNCWorkshopTab.tsx'), 'utf8');
+
+    assert.equal(svcSrc.includes('typeof maybeSpecial._methodName === \'string\''), true);
+    assert.equal(svcSrc.includes('Object.getPrototypeOf(obj)'), true);
+    assert.equal(svcSrc.includes('buildCNCJobManagerUpdatePatch('), true);
+    assert.equal(svcSrc.includes('diagnoseCNCJobWriteRuleIssue('), true);
+    assert.equal(svcSrc.includes("doc(db, 'userAuthMap', auth.currentUser.uid)"), true);
+    assert.equal(tabSrc.includes('saveErr?.firebaseReason'), true);
   });
 });

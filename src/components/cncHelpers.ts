@@ -1053,7 +1053,19 @@
     'design_file_size', 'design_file_uploaded_at', 'image_url', 'job_images', 'completed_at', 'completion_date', 'updated_at',
   ] as const;
 
+  export const CNC_MANAGER_RESTRICTED_KEYS = [
+    'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
+    'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+    'status_correction_reason', 'status_corrected_by', 'status_corrected_at',
+  ] as const;
+
   const CNC_JOB_ALLOWED_KEY_SET: ReadonlySet<string> = new Set(CNC_JOB_ALLOWED_FIRESTORE_KEYS);
+  const CNC_MANAGER_RESTRICTED_KEY_SET: ReadonlySet<string> = new Set(CNC_MANAGER_RESTRICTED_KEYS);
+  const CNC_LOCKED_BILLING_STATUSES: ReadonlySet<string> = new Set([
+    'invoiced',
+    'partially_paid',
+    'paid',
+  ]);
 
   function stripNullsAndUndefinedDeep<T>(value: T): T {
     if (Array.isArray(value)) {
@@ -1160,6 +1172,13 @@
 
     if (options?.preservedCreatedAt !== undefined) {
       if (isFirestoreTimestampLike(options.preservedCreatedAt)) {
+        out.created_at = options.preservedCreatedAt;
+      } else if (
+        typeof options.preservedCreatedAt === 'string' &&
+        options.preservedCreatedAt.length > 0 &&
+        options.preservedCreatedAt.length <= 64
+      ) {
+        // Preserve exact existing string (without trimming) so firestore.rules equality check passes
         out.created_at = options.preservedCreatedAt;
       } else {
         const preservedStr = coerceTimestampToIsoString(options.preservedCreatedAt);
@@ -1454,5 +1473,220 @@
           : new Date().toISOString();
     }
     return patch;
+  }
+
+  /**
+   * Builds a minimal partial update patch for non-Admin CNC Managers (`cnc_workshop` / `cnc_manager`).
+   * Never touches restricted billing/audit keys (even if legacy docs contain `null` or extra subfields)
+   * and omits `amount` when unchanged on locked/invoiced jobs so `affectedKeys()` rules pass cleanly.
+   */
+  export function buildCNCJobManagerUpdatePatch(
+    sanitizedJob: CNCJob,
+    prevData?: Record<string, unknown>,
+    deleteFieldSentinel?: () => unknown
+  ): Record<string, unknown> {
+    const src = sanitizedJob as unknown as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    const prevBillingStatus =
+      prevData && typeof prevData.billing_status === 'string' ? prevData.billing_status : '';
+    const isAmountLocked = CNC_LOCKED_BILLING_STATUSES.has(prevBillingStatus);
+
+    const areValuesEqual = (a: unknown, b: unknown): boolean => {
+      if (a === b) return true;
+      if (typeof a === 'object' || typeof b === 'object') {
+        try {
+          return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    for (const key of CNC_JOB_ALLOWED_FIRESTORE_KEYS) {
+      if (key === 'id' || key === 'created_at') continue;
+      if (CNC_MANAGER_RESTRICTED_KEY_SET.has(key)) continue;
+
+      const prevVal = prevData ? prevData[key] : undefined;
+      if (key === 'amount' && isAmountLocked) {
+        // Never touch `amount` on invoiced/paid jobs when value is unchanged
+        continue;
+      }
+
+      if (!(key in src) || src[key] === undefined) {
+        if (prevData && key in prevData && prevVal === null && deleteFieldSentinel) {
+          patch[key] = deleteFieldSentinel();
+        }
+        continue;
+      }
+
+      const nextVal = src[key];
+      if (!areValuesEqual(nextVal, prevVal)) {
+        patch[key] = nextVal;
+      }
+    }
+
+    // Remove legacy unknown keys outside `isValidCncJob(...).hasOnly(...)`
+    if (prevData && deleteFieldSentinel) {
+      for (const prevKey of Object.keys(prevData)) {
+        if (!CNC_JOB_ALLOWED_KEY_SET.has(prevKey)) {
+          patch[prevKey] = deleteFieldSentinel();
+        }
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      patch.updated_at =
+        typeof src.updated_at === 'string' && src.updated_at
+          ? src.updated_at
+          : new Date().toISOString();
+    }
+    return patch;
+  }
+
+  /**
+   * Read-only diagnostic helper identifying likely Firestore Security Rules denials
+   * on CNC job updates without exposing secrets or personal data.
+   */
+  export function diagnoseCNCJobWriteRuleIssue(params: {
+    jobId: string;
+    sanitizedJob: CNCJob;
+    prevData?: Record<string, unknown>;
+    patch?: Record<string, unknown> | null;
+    actorId?: string | null;
+    actorRole?: string | null;
+    authMap?: {
+      userId?: string;
+      role?: string;
+      status?: string;
+    } | null;
+    authMapLookupSucceeded?: boolean;
+  }): string | null {
+    const {
+      jobId,
+      sanitizedJob,
+      prevData,
+      patch,
+      actorId,
+      actorRole,
+      authMap,
+      authMapLookupSucceeded,
+    } = params;
+
+    const reasons: string[] = [];
+    const normActorRole = normalizeUserRole(actorRole);
+
+    if (authMapLookupSucceeded) {
+      if (!authMap) {
+        reasons.push('auth_map_missing');
+      } else {
+        if (String(authMap.status || '').toUpperCase() !== 'ACTIVE') {
+          reasons.push(`auth_map_inactive:${String(authMap.status || 'unknown').toLowerCase()}`);
+        }
+        if (actorId && authMap.userId && authMap.userId !== actorId) {
+          reasons.push('auth_map_user_mismatch');
+        }
+        const mapRole = normalizeUserRole(authMap.role);
+        if (normActorRole && mapRole && mapRole !== normActorRole) {
+          reasons.push(`auth_map_role_mismatch:map=${mapRole},ui=${normActorRole}`);
+        }
+      }
+    }
+
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) {
+      reasons.push('invalid_job_id');
+    }
+
+    const effectiveRole = normalizeUserRole(authMap?.role || actorRole);
+    const isAdminEffective = effectiveRole === 'admin' || effectiveRole === 'super_admin';
+
+    if (prevData) {
+      if (prevData.id !== undefined && prevData.id !== jobId) {
+        reasons.push('immutable_id_mismatch');
+      }
+      if (typeof prevData.created_at === 'string' && prevData.created_at !== sanitizedJob.created_at) {
+        reasons.push('created_at_mismatch');
+      } else if (
+        prevData.created_at !== undefined &&
+        typeof prevData.created_at !== 'string' &&
+        !isFirestoreTimestampLike(prevData.created_at)
+      ) {
+        reasons.push('created_at_invalid_type');
+      }
+
+      if (!isAdminEffective && prevData.status === 'Completed' && sanitizedJob.status !== 'Completed') {
+        reasons.push('completed_status_downgrade');
+      }
+
+      for (const rKey of CNC_MANAGER_RESTRICTED_KEYS) {
+        if (rKey in prevData && prevData[rKey] === null) {
+          reasons.push(`legacy_null_${rKey}`);
+          break;
+        }
+      }
+
+      if (
+        prevData.billing_status !== undefined &&
+        prevData.billing_status !== null &&
+        !(CNC_ALLOWED_BILLING_STATUSES as readonly string[]).includes(String(prevData.billing_status))
+      ) {
+        reasons.push('invalid_existing_billing_status');
+      }
+
+      if (
+        !isAdminEffective &&
+        typeof prevData.billing_status === 'string' &&
+        CNC_LOCKED_BILLING_STATUSES.has(prevData.billing_status) &&
+        patch &&
+        'amount' in patch
+      ) {
+        reasons.push('locked_amount_diff');
+      }
+
+      if (
+        !isAdminEffective &&
+        typeof prevData.billing_status === 'string' &&
+        CNC_LOCKED_BILLING_STATUSES.has(prevData.billing_status) &&
+        prevData.amount !== undefined &&
+        typeof prevData.amount !== 'number'
+      ) {
+        reasons.push('locked_amount_invalid_type');
+      }
+
+      if (!isAdminEffective && patch) {
+        for (const key of Object.keys(patch)) {
+          if (CNC_MANAGER_RESTRICTED_KEY_SET.has(key)) {
+            reasons.push(`restricted_field_diff:${key}`);
+            break;
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(sanitizedJob.job_images)) {
+      if (sanitizedJob.job_images.length > 20) {
+        reasons.push(`too_many_images:${sanitizedJob.job_images.length}`);
+      } else {
+        for (const img of sanitizedJob.job_images) {
+          if (!img.id || img.id.length > 128) reasons.push('invalid_image_id');
+          else if (!img.fileName || img.fileName.length > 255) reasons.push('invalid_image_name');
+          else if (
+            !img.storagePath ||
+            img.storagePath.length < 16 ||
+            img.storagePath.length > 512 ||
+            !img.storagePath.startsWith('cnc-job-images/')
+          ) {
+            reasons.push('invalid_image_path');
+          } else if (!img.imageUrl || img.imageUrl.length > 2048) {
+            reasons.push('invalid_image_url');
+          } else if (typeof img.size !== 'number' || img.size < 0 || img.size > 52428800) {
+            reasons.push('invalid_image_size');
+          }
+          if (reasons.length > 0 && reasons[reasons.length - 1].startsWith('invalid_image_')) break;
+        }
+      }
+    }
+
+    return reasons.length > 0 ? reasons.slice(0, 3).join(',') : null;
   }
 

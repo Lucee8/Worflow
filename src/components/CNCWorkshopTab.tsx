@@ -2393,10 +2393,12 @@ export default function CNCWorkshopTab({
       const errOp = saveErr?.firebaseOperation || 'save_cnc_job';
       const errCode = saveErr?.code || 'unknown';
       const errPath = saveErr?.firebasePath || `cncJobs/${jobToSave.id}`;
+      const errReason = typeof saveErr?.firebaseReason === 'string' ? saveErr.firebaseReason : '';
       console.error('Failed saving CNC job or program file metadata:', {
         stage: errStage,
         operation: errOp,
         code: errCode,
+        reason: errReason || null,
         path: errPath,
         uid: auth.currentUser?.uid || null,
         userRole: currentUser?.role || null,
@@ -2410,7 +2412,9 @@ export default function CNCWorkshopTab({
         'Unable to save CNC job or program file metadata. Please check your permissions and retry.';
       const stageSuffix =
         errCode !== 'unknown' && !baseMsg.includes(errCode)
-          ? ` [${errStage}/${errOp}: ${errCode}]`
+          ? ` [${errStage}/${errOp}: ${errCode}${errReason ? ` | ${errReason}` : ''}]`
+          : errReason
+          ? ` [${errReason}]`
           : '';
       const saveErrMsg = `${baseMsg}${stageSuffix}`;
       if (uploadedInThisAttempt.length > 0 || shouldPersistJobImages) {
