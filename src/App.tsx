@@ -98,26 +98,40 @@ import { subscribeMyHardwarePermissions } from './db/hardwarePermissionService';
 import { createEmptyHardwarePermissions, hasAnyHardwareViewCapability } from './components/hardwarePermissions';
 import { usePreventNumberInputScroll } from './hooks/usePreventNumberInputScroll';
 
+// Retry transient dynamic-import fetch errors once (e.g. during server restarts or brief network drops)
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    try {
+      return await importer();
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return importer();
+    }
+  });
+}
+
 // Lazy-loaded feature tabs, detail views & modals for code-splitting
-const SimulationHUD = React.lazy(() => import('./components/SimulationHUD'));
-const DashboardTab = React.lazy(() => import('./components/DashboardTab'));
-const OrdersTab = React.lazy(() => import('./components/OrdersTab'));
-const OrderForm = React.lazy(() => import('./components/OrderForm'));
-const OrderDetailsView = React.lazy(() => import('./components/OrderDetailsView'));
-const CalendarTab = React.lazy(() => import('./components/CalendarTab'));
-const UsersTab = React.lazy(() => import('./components/UsersTab'));
-const WorkerDashboard = React.lazy(() => import('./components/WorkerDashboard'));
-const CustomersTab = React.lazy(() => import('./components/CustomersTab'));
-const DetailOrderFormTab = React.lazy(() => import('./components/DetailOrderFormTab'));
-const MaterialRequirementPlanning = React.lazy(() => import('./components/MaterialRequirementPlanning'));
-const HardwareManagementModule = React.lazy(() => import('./components/hardware/HardwareManagementModule'));
-const CRMTab = React.lazy(() => import('./components/CRMTab'));
-const CNCWorkshopTab = React.lazy(() => import('./components/CNCWorkshopTab'));
-const CloudSyncModal = React.lazy(() => import('./components/CloudSyncModal'));
-const PaymentPortal = React.lazy(() => import('./components/PaymentPortal'));
-const CarpenterReportsTab = React.lazy(() => import('./components/CarpenterReportsTab'));
-const WoodManagementTab = React.lazy(() => import('./components/WoodManagementTab'));
-const CarpenterProfileDashboard = React.lazy(() => import('./components/CarpenterProfileDashboard'));
+const SimulationHUD = lazyWithRetry(() => import('./components/SimulationHUD'));
+const DashboardTab = lazyWithRetry(() => import('./components/DashboardTab'));
+const OrdersTab = lazyWithRetry(() => import('./components/OrdersTab'));
+const OrderForm = lazyWithRetry(() => import('./components/OrderForm'));
+const OrderDetailsView = lazyWithRetry(() => import('./components/OrderDetailsView'));
+const CalendarTab = lazyWithRetry(() => import('./components/CalendarTab'));
+const UsersTab = lazyWithRetry(() => import('./components/UsersTab'));
+const WorkerDashboard = lazyWithRetry(() => import('./components/WorkerDashboard'));
+const CustomersTab = lazyWithRetry(() => import('./components/CustomersTab'));
+const DetailOrderFormTab = lazyWithRetry(() => import('./components/DetailOrderFormTab'));
+const MaterialRequirementPlanning = lazyWithRetry(() => import('./components/MaterialRequirementPlanning'));
+const HardwareManagementModule = lazyWithRetry(() => import('./components/hardware/HardwareManagementModule'));
+const CRMTab = lazyWithRetry(() => import('./components/CRMTab'));
+const CNCWorkshopTab = lazyWithRetry(() => import('./components/CNCWorkshopTab'));
+const CloudSyncModal = lazyWithRetry(() => import('./components/CloudSyncModal'));
+const PaymentPortal = lazyWithRetry(() => import('./components/PaymentPortal'));
+const CarpenterReportsTab = lazyWithRetry(() => import('./components/CarpenterReportsTab'));
+const WoodManagementTab = lazyWithRetry(() => import('./components/WoodManagementTab'));
+const CarpenterProfileDashboard = lazyWithRetry(() => import('./components/CarpenterProfileDashboard'));
 
 import { reconcileQuotationsAndCustomers, resolveQuotationCustomer, detectCategoryFromFurnitureItem } from './utils';
 import { createCanonicalLastSeenTimestamp, parseLastSeenTimestamp } from './utils/lastSeen';

@@ -173,17 +173,8 @@ service cloud.firestore {
         && (!data.keys().hasAny(['updated_at']) || (data.updated_at is string && data.updated_at.size() <= 64));
     }
 
-    function isValidCncJobImageItem(img) {
-      let k = img.keys();
-      let sp = img.storagePath;
-      let url = img.imageUrl;
-      return img is map
-        && k.hasAll(['id', 'fileName', 'storagePath', 'imageUrl'])
-        && k.hasOnly([
-          'id', 'fileName', 'contentType', 'storagePath', 'imageUrl',
-          'size', 'uploadedAt', 'uploadedBy'
-        ])
-        && img.id is string && img.id.size() >= 1 && img.id.size() <= 128
+    function isValidCncJobImageFields(img, sp, url) {
+      return img.id is string && img.id.size() >= 1 && img.id.size() <= 128
         && img.fileName is string && img.fileName.size() >= 1 && img.fileName.size() <= 255
         && sp is string && sp.size() >= 8 && sp.size() <= 512
         && url is string && url.size() >= 1
@@ -192,47 +183,73 @@ service cloud.firestore {
           || (
             sp[0:7] == 'inline:'
             && url.size() <= 350000
+            && url.size() >= 24
             && (
-              (url.size() >= 24 && url[0:23] == 'data:image/jpeg;base64,')
-              || (url.size() >= 23 && url[0:22] == 'data:image/png;base64,')
-              || (url.size() >= 24 && url[0:23] == 'data:image/webp;base64,')
+              url[0:23] == 'data:image/jpeg;base64,'
+              || url[0:22] == 'data:image/png;base64,'
+              || url[0:23] == 'data:image/webp;base64,'
             )
           )
         )
-        && (!k.hasAny(['contentType']) || (img.contentType is string && img.contentType.size() <= 64))
-        && (!k.hasAny(['size']) || (img.size is number && img.size >= 0 && img.size <= 52428800))
-        && (!k.hasAny(['uploadedAt']) || (img.uploadedAt is string && img.uploadedAt.size() <= 64))
-        && (!k.hasAny(['uploadedBy']) || (img.uploadedBy is string && img.uploadedBy.size() <= 120));
+        && (!('contentType' in img) || (img.contentType is string && img.contentType.size() <= 64))
+        && (!('size' in img) || (img.size is number && img.size >= 0 && img.size <= 52428800))
+        && (!('uploadedAt' in img) || (img.uploadedAt is string && img.uploadedAt.size() <= 64))
+        && (!('uploadedBy' in img) || (img.uploadedBy is string && img.uploadedBy.size() <= 120));
+    }
+
+    function isValidCncJobImageMap(img) {
+      let k = img.keys();
+      return k.hasAll(['id', 'fileName', 'storagePath', 'imageUrl'])
+        && k.hasOnly([
+          'id', 'fileName', 'contentType', 'storagePath', 'imageUrl',
+          'size', 'uploadedAt', 'uploadedBy'
+        ])
+        && isValidCncJobImageFields(img, img.storagePath, img.imageUrl);
+    }
+
+    function isValidCncJobImageItem(img) {
+      return img is map && isValidCncJobImageMap(img);
+    }
+
+    function isValidCncJobImageSlot(images, prev, hasPrevList, i) {
+      return (hasPrevList && i < prev.size() && images[i] == prev[i])
+        || isValidCncJobImageItem(images[i]);
+    }
+
+    function isValidCncJobImageChunk(images, n, prev, hasPrevList, start) {
+      return (n <= start || isValidCncJobImageSlot(images, prev, hasPrevList, start))
+        && (n <= start + 1 || isValidCncJobImageSlot(images, prev, hasPrevList, start + 1))
+        && (n <= start + 2 || isValidCncJobImageSlot(images, prev, hasPrevList, start + 2))
+        && (n <= start + 3 || isValidCncJobImageSlot(images, prev, hasPrevList, start + 3));
+    }
+
+    function isValidCncJobImageListItems(images, n, prev, hasPrevList) {
+      return n <= 20
+        && (n == 0 || isValidCncJobImageChunk(images, n, prev, hasPrevList, 0))
+        && (n <= 4 || isValidCncJobImageChunk(images, n, prev, hasPrevList, 4))
+        && (n <= 8 || isValidCncJobImageChunk(images, n, prev, hasPrevList, 8))
+        && (n <= 12 || isValidCncJobImageChunk(images, n, prev, hasPrevList, 12))
+        && (n <= 16 || isValidCncJobImageChunk(images, n, prev, hasPrevList, 16));
     }
 
     function isValidCncJobImageList(images) {
-      return images is list
-        && images.size() <= 20
-        && (images.size() <= 0 || isValidCncJobImageItem(images[0]))
-        && (images.size() <= 1 || isValidCncJobImageItem(images[1]))
-        && (images.size() <= 2 || isValidCncJobImageItem(images[2]))
-        && (images.size() <= 3 || isValidCncJobImageItem(images[3]))
-        && (images.size() <= 4 || isValidCncJobImageItem(images[4]))
-        && (images.size() <= 5 || isValidCncJobImageItem(images[5]))
-        && (images.size() <= 6 || isValidCncJobImageItem(images[6]))
-        && (images.size() <= 7 || isValidCncJobImageItem(images[7]))
-        && (images.size() <= 8 || isValidCncJobImageItem(images[8]))
-        && (images.size() <= 9 || isValidCncJobImageItem(images[9]))
-        && (images.size() <= 10 || isValidCncJobImageItem(images[10]))
-        && (images.size() <= 11 || isValidCncJobImageItem(images[11]))
-        && (images.size() <= 12 || isValidCncJobImageItem(images[12]))
-        && (images.size() <= 13 || isValidCncJobImageItem(images[13]))
-        && (images.size() <= 14 || isValidCncJobImageItem(images[14]))
-        && (images.size() <= 15 || isValidCncJobImageItem(images[15]))
-        && (images.size() <= 16 || isValidCncJobImageItem(images[16]))
-        && (images.size() <= 17 || isValidCncJobImageItem(images[17]))
-        && (images.size() <= 18 || isValidCncJobImageItem(images[18]))
-        && (images.size() <= 19 || isValidCncJobImageItem(images[19]));
+      return images is list && isValidCncJobImageListItems(images, images.size(), [], false);
     }
 
-    function isValidCncJob(data) {
-      return data.keys().hasAll(['id', 'job_date', 'job_type', 'status', 'created_at'])
-        && data.keys().hasOnly([
+    function isValidCncJobImageListUpdateWithPrev(images, prev) {
+      return prev is list && prev == images
+        ? (images is list && images.size() <= 20)
+        : (images is list && isValidCncJobImageListItems(images, images.size(), prev, prev is list));
+    }
+
+    function isValidCncJobImageListUpdate(images, prevData) {
+      return isValidCncJobImageListUpdateWithPrev(images, prevData.get('job_images', []));
+    }
+
+    function isValidCncJobCore(data) {
+      let k = data.keys();
+      return k.hasAll(['id', 'job_date', 'job_type', 'status', 'created_at'])
+        && k.hasOnly([
           'id', 'order_id', 'article_no', 'customer_name', 'jobName', 'job_number', 'job_date',
           'completion_date', 'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
           'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
@@ -250,21 +267,21 @@ service cloud.firestore {
         ])
         && isValidId(data.id)
         && isValidDateStr(data.job_date)
-        && (!data.keys().hasAny(['completion_date']) || data.completion_date == '' || isValidDateStr(data.completion_date))
-        && (!data.keys().hasAny(['billing_status']) || data.billing_status in ['uninvoiced', 'invoiced', 'partially_paid', 'paid'])
-        && (!data.keys().hasAny(['billing_date']) || data.billing_date == '' || isValidDateStr(data.billing_date))
-        && (!data.keys().hasAny(['invoiced_amount']) || (data.invoiced_amount is number && data.invoiced_amount >= 0 && data.invoiced_amount <= 10000000))
-        && (!data.keys().hasAny(['invoice_ref']) || (data.invoice_ref is string && data.invoice_ref.size() <= 120))
-        && (!data.keys().hasAny(['invoiced_at']) || (data.invoiced_at is string && data.invoiced_at.size() <= 64))
-        && (!data.keys().hasAny(['invoiced_by']) || (data.invoiced_by is string && data.invoiced_by.size() <= 128))
-        && (!data.keys().hasAny(['paid_amount']) || (data.paid_amount is number && data.paid_amount >= 0 && data.paid_amount <= 10000000))
-        && (!data.keys().hasAny(['payment_transactions']) || (data.payment_transactions is list && data.payment_transactions.size() <= 100))
-        && (!data.keys().hasAny(['status_correction_reason']) || (data.status_correction_reason is string && data.status_correction_reason.size() <= 500))
-        && (!data.keys().hasAny(['status_corrected_by']) || (data.status_corrected_by is string && data.status_corrected_by.size() <= 128))
-        && (!data.keys().hasAny(['status_corrected_at']) || (data.status_corrected_at is string && data.status_corrected_at.size() <= 64))
-        && (!data.keys().hasAny(['date_review_status']) || data.date_review_status in ['verified', 'needs_review'])
-        && (!data.keys().hasAny(['is_deleted']) || data.is_deleted is bool)
-        && (!data.keys().hasAny(['deleted_at']) || (data.deleted_at is string && data.deleted_at.size() <= 64))
+        && (!('completion_date' in data) || data.completion_date == '' || isValidDateStr(data.completion_date))
+        && (!('billing_status' in data) || data.billing_status in ['uninvoiced', 'invoiced', 'partially_paid', 'paid'])
+        && (!('billing_date' in data) || data.billing_date == '' || isValidDateStr(data.billing_date))
+        && (!('invoiced_amount' in data) || (data.invoiced_amount is number && data.invoiced_amount >= 0 && data.invoiced_amount <= 10000000))
+        && (!('invoice_ref' in data) || (data.invoice_ref is string && data.invoice_ref.size() <= 120))
+        && (!('invoiced_at' in data) || (data.invoiced_at is string && data.invoiced_at.size() <= 64))
+        && (!('invoiced_by' in data) || (data.invoiced_by is string && data.invoiced_by.size() <= 128))
+        && (!('paid_amount' in data) || (data.paid_amount is number && data.paid_amount >= 0 && data.paid_amount <= 10000000))
+        && (!('payment_transactions' in data) || (data.payment_transactions is list && data.payment_transactions.size() <= 100))
+        && (!('status_correction_reason' in data) || (data.status_correction_reason is string && data.status_correction_reason.size() <= 500))
+        && (!('status_corrected_by' in data) || (data.status_corrected_by is string && data.status_corrected_by.size() <= 128))
+        && (!('status_corrected_at' in data) || (data.status_corrected_at is string && data.status_corrected_at.size() <= 64))
+        && (!('date_review_status' in data) || data.date_review_status in ['verified', 'needs_review'])
+        && (!('is_deleted' in data) || data.is_deleted is bool)
+        && (!('deleted_at' in data) || (data.deleted_at is string && data.deleted_at.size() <= 64))
         && data.job_type in [
           'Cutting', 'Carving', 'Turning', 'Pillar',
           'Jali Cutting', '3D Relief', 'Grooving', 'Engraving',
@@ -272,20 +289,24 @@ service cloud.firestore {
         ]
         && data.status in ['Pending', 'Queued', 'In Progress', 'Completed', 'Rework']
         && ((data.created_at is string && data.created_at.size() <= 64) || data.created_at is timestamp)
-        && (!data.keys().hasAny(['customer_name']) || (data.customer_name is string && data.customer_name.size() <= 160))
-        && (!data.keys().hasAny(['jobName']) || (data.jobName is string && data.jobName.size() <= 160))
-        && (!data.keys().hasAny(['machine_name']) || (data.machine_name is string && data.machine_name.size() >= 1 && data.machine_name.size() <= 60))
-        && (!data.keys().hasAny(['operator_id']) || (data.operator_id is string && data.operator_id.size() <= 128))
-        && (!data.keys().hasAny(['operator_name']) || (data.operator_name is string && data.operator_name.size() <= 120))
-        && (!data.keys().hasAny(['start_time']) || data.start_time == '' || isValid24hTime(data.start_time))
-        && (!data.keys().hasAny(['stop_time']) || data.stop_time == '' || isValid24hTime(data.stop_time))
-        && (!data.keys().hasAny(['machine_running_time']) || (data.machine_running_time is string && data.machine_running_time.size() <= 16))
-        && (!data.keys().hasAny(['is_overnight']) || data.is_overnight is bool)
-        && (!data.keys().hasAny(['time_sessions']) || (data.time_sessions is list && data.time_sessions.size() <= 50))
-        && (!data.keys().hasAny(['job_images']) || isValidCncJobImageList(data.job_images))
-        && (!data.keys().hasAny(['amount']) || (data.amount is number && data.amount >= 0 && data.amount <= 10000000))
-        && (!data.keys().hasAny(['run_time_minutes']) || (data.run_time_minutes is number && data.run_time_minutes >= 0 && data.run_time_minutes <= 100000))
-        && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 2000));
+        && (!('customer_name' in data) || (data.customer_name is string && data.customer_name.size() <= 160))
+        && (!('jobName' in data) || (data.jobName is string && data.jobName.size() <= 160))
+        && (!('machine_name' in data) || (data.machine_name is string && data.machine_name.size() >= 1 && data.machine_name.size() <= 60))
+        && (!('operator_id' in data) || (data.operator_id is string && data.operator_id.size() <= 128))
+        && (!('operator_name' in data) || (data.operator_name is string && data.operator_name.size() <= 120))
+        && (!('start_time' in data) || data.start_time == '' || isValid24hTime(data.start_time))
+        && (!('stop_time' in data) || data.stop_time == '' || isValid24hTime(data.stop_time))
+        && (!('machine_running_time' in data) || (data.machine_running_time is string && data.machine_running_time.size() <= 16))
+        && (!('is_overnight' in data) || data.is_overnight is bool)
+        && (!('time_sessions' in data) || (data.time_sessions is list && data.time_sessions.size() <= 50))
+        && (!('amount' in data) || (data.amount is number && data.amount >= 0 && data.amount <= 10000000))
+        && (!('run_time_minutes' in data) || (data.run_time_minutes is number && data.run_time_minutes >= 0 && data.run_time_minutes <= 100000))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000));
+    }
+
+    function isValidCncJob(data) {
+      return isValidCncJobCore(data)
+        && (!('job_images' in data) || isValidCncJobImageList(data.job_images));
     }
 
     function isValidCncProgramFile(data) {
@@ -1615,7 +1636,8 @@ service cloud.firestore {
           )
         );
       allow update: if isValidId(jobId)
-        && isValidCncJob(incoming())
+        && isValidCncJobCore(incoming())
+        && (!('job_images' in incoming()) || isValidCncJobImageListUpdate(incoming().job_images, existing()))
         && incoming().id == jobId
         && (!('id' in existing()) || incoming().id == existing().id)
         && (!('created_at' in existing()) || !(existing().created_at is string) || incoming().created_at == existing().created_at)

@@ -1079,4 +1079,108 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
     assert.ok(badFieldReason?.includes('invalid_job_date'));
     assert.ok(badFieldReason?.includes('invalid_start_time'));
   });
+
+  it('keeps update_cnc_job_batch rules under Firestore expression budget with guarded image validation across 0, single, and multiple images', () => {
+    const firestoreRules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+    // 1. Eager `let` bindings must NOT run before `img is map` in isValidCncJobImageItem
+    const imgItemFn = firestoreRules.match(/function isValidCncJobImageItem\(img\)\s*\{[\s\S]*?\n    \}/)?.[0] || '';
+    assert.equal(imgItemFn.includes('return img is map && isValidCncJobImageMap(img);'), true);
+    assert.equal(imgItemFn.includes('let '), false);
+
+    // 2. isValidCncJobCore caches data.keys() once and avoids repeated !data.keys().hasAny(...)
+    const coreFn = firestoreRules.match(/function isValidCncJobCore\(data\)\s*\{[\s\S]*?\n    \}/)?.[0] || '';
+    assert.ok(coreFn.length > 0, 'isValidCncJobCore must exist');
+    assert.equal((coreFn.match(/data\.keys\(\)/g) || []).length, 1);
+    assert.equal((coreFn.match(/hasAny\(/g) || []).length, 0);
+
+    // 3. All 63 allowed keys in firestore.rules still match CNC_JOB_ALLOWED_FIRESTORE_KEYS 1-to-1
+    const hasOnlyMatch = coreFn.match(/hasOnly\(\[([\s\S]*?)\]\)/);
+    assert.ok(hasOnlyMatch, 'isValidCncJobCore must enforce hasOnly allowlist');
+    const ruleKeys = [...hasOnlyMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    assert.equal(ruleKeys.length, CNC_JOB_ALLOWED_FIRESTORE_KEYS.length);
+    assert.deepEqual(
+      [...ruleKeys].sort(),
+      [...CNC_JOB_ALLOWED_FIRESTORE_KEYS].sort()
+    );
+
+    // 4. allow update uses chunked diff-aware image validation; allow create remains full validation
+    assert.equal(firestoreRules.includes('isValidCncJobImageListUpdate(incoming().job_images, existing())'), true);
+    assert.equal(firestoreRules.includes('function isValidCncJobImageChunk('), true);
+    assert.equal(firestoreRules.includes('function isValidCncJobImageSlot('), true);
+    assert.equal(firestoreRules.includes('prev is list && prev == images'), true);
+    assert.equal(firestoreRules.includes('prev is list && i < prev.size() && images[i] == prev[i]'), false);
+    assert.equal(firestoreRules.includes('hasPrevList && i < prev.size() && images[i] == prev[i]'), true);
+
+    // 5. Controlled 4-case payload comparison matching update_cnc_job_batch
+    const existingStorageImg = makeSampleImage('img_legacy_1', {
+      fileName: 'old_photo.jpg',
+      contentType: 'image/jpeg',
+      storagePath: 'cnc-job-images/cnc_job_92bf0697/img_legacy_1_old_photo.jpg',
+      imageUrl: 'https://firebasestorage.googleapis.com/v0/b/myworkshop-orderflow.firebasestorage.app/o/cnc-job-images%2Fcnc_job_92bf0697%2Fimg_legacy_1_old_photo.jpg?alt=media&token=abc',
+    });
+    const newInlineImg1 = makeSampleImage('img_new_1', {
+      fileName: 'camera_1.jpg',
+      contentType: 'image/jpeg',
+      storagePath: 'inline:cnc_job_92bf0697/img_new_1',
+      imageUrl: `data:image/jpeg;base64,${'A'.repeat(40_000)}`,
+      size: 30_000,
+    });
+    const newInlineImg2 = makeSampleImage('img_new_2', {
+      fileName: 'camera_2.jpg',
+      contentType: 'image/jpeg',
+      storagePath: 'inline:cnc_job_92bf0697/img_new_2',
+      imageUrl: `data:image/jpeg;base64,${'B'.repeat(40_000)}`,
+      size: 30_000,
+    });
+    const badSvgImg = makeSampleImage('img_bad_svg', {
+      fileName: 'evil.svg',
+      contentType: 'image/svg+xml',
+      storagePath: 'inline:cnc_job_92bf0697/img_bad_svg',
+      imageUrl: 'data:image/svg+xml;base64,PHN2Zy8+',
+    });
+
+    const prevJob = makeBaseJob({
+      id: 'cnc_job_92bf0697',
+      operator_id: 'user_be604f44',
+      job_images: [existingStorageImg],
+    });
+
+    const scenarios: Array<[string, CNCJob]> = [
+      ['no image changes', makeBaseJob({ id: 'cnc_job_92bf0697', operator_id: 'user_be604f44', notes: 'Updated note' })],
+      ['one existing Storage image', makeBaseJob({ id: 'cnc_job_92bf0697', operator_id: 'user_be604f44', job_images: [existingStorageImg] })],
+      ['one newly selected inline image', makeBaseJob({ id: 'cnc_job_92bf0697', operator_id: 'user_be604f44', job_images: [newInlineImg1] })],
+      ['multiple mixed images', makeBaseJob({ id: 'cnc_job_92bf0697', operator_id: 'user_be604f44', job_images: [existingStorageImg, newInlineImg1, newInlineImg2] })],
+    ];
+
+    for (const [label, candidate] of scenarios) {
+      const sanitized = sanitizeCNCJobForFirestore(candidate as CNCJob & Record<string, unknown>, {
+        preservedCreatedAt: prevJob.created_at,
+      });
+      const reason = diagnoseCNCJobWriteRuleIssue({
+        jobId: 'cnc_job_92bf0697',
+        sanitizedJob: sanitized,
+        prevData: prevJob as unknown as Record<string, unknown>,
+        actorId: 'user_sa',
+        actorRole: 'super_admin',
+        authUid: 'rzHZXH4RQrdgYFGELoPpgue2iXg2',
+        authMap: { userId: 'user_sa', role: 'super_admin', status: 'ACTIVE' },
+        authMapLookupSucceeded: true,
+      });
+      assert.equal(reason, null, `Scenario "${label}" should pass diagnostics`);
+    }
+
+    // 6. Malicious SVG inline image is still rejected when newly added or modified
+    const badReason = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_92bf0697',
+      sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697', job_images: [existingStorageImg, badSvgImg] }),
+      prevData: prevJob as unknown as Record<string, unknown>,
+      actorId: 'user_sa',
+      actorRole: 'super_admin',
+      authMap: { userId: 'user_sa', role: 'super_admin', status: 'ACTIVE' },
+      authMapLookupSucceeded: true,
+    });
+    assert.equal(badReason, 'invalid_inline_image_url');
+  });
 });
+
