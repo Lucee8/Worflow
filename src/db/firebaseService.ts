@@ -1845,6 +1845,8 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
   let appliedPatch: Record<string, unknown> | null = null;
   let authMapSnapshot: AuthMapIdentitySnapshot | null = null;
   let authMapLookupSucceeded = false;
+  let authMapLookupErrorCode: string | null = null;
+  let activityActorRoleForDiag: string | null = actor?.role ?? null;
 
   try {
     const baseSanitized = payloadToWrite;
@@ -1862,8 +1864,12 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
         authMapSnapshot = mapSnap.exists()
           ? (mapSnap.data() as AuthMapIdentitySnapshot)
           : null;
-      } catch {
+      } catch (mapErr) {
         authMapLookupSucceeded = false;
+        authMapLookupErrorCode =
+          typeof (mapErr as { code?: unknown })?.code === 'string'
+            ? (mapErr as { code: string }).code
+            : 'read_error';
       }
 
       const isVerifiedOwnerSession = Boolean(
@@ -1882,12 +1888,16 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
       const activityActor: User = isMatchingActiveAuthMap
         ? { ...actor, role: authMapSnapshot!.role as User['role'] }
         : actor;
+      activityActorRoleForDiag = activityActor.role;
 
       failingOperation = 'read_existing_job';
       let existingSnap;
       try {
         existingSnap = await getDocFromServer(jobRef);
-      } catch {
+      } catch (serverReadErr) {
+        if (isPermissionDeniedError(serverReadErr)) {
+          throw serverReadErr;
+        }
         existingSnap = await getDoc(jobRef);
       }
       const isNew = !existingSnap.exists();
@@ -1956,10 +1966,28 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
         firebaseOperation?: string;
         firebasePath?: string;
         firebaseReason?: string;
+        firebaseAuthContext?: Record<string, unknown>;
       };
       if (!tagged.firebaseStage) tagged.firebaseStage = 'firestore';
       if (!tagged.firebaseOperation) tagged.firebaseOperation = failingOperation;
       if (!tagged.firebasePath) tagged.firebasePath = path;
+      if (!tagged.firebaseAuthContext) {
+        tagged.firebaseAuthContext = {
+          authUid: auth.currentUser?.uid || null,
+          authEmail: auth.currentUser?.email || null,
+          authEmailVerified: auth.currentUser ? Boolean(auth.currentUser.emailVerified) : null,
+          actorId: actor?.id || null,
+          actorRole: actor?.role || null,
+          actorAuthUid: actor?.auth_uid || null,
+          activityRole: activityActorRoleForDiag,
+          authMapLookupSucceeded,
+          authMapLookupErrorCode,
+          authMapExists: authMapLookupSucceeded ? Boolean(authMapSnapshot) : null,
+          authMapUserId: authMapSnapshot?.userId || null,
+          authMapRole: authMapSnapshot?.role || null,
+          authMapStatus: authMapSnapshot?.status || null,
+        };
+      }
       if (isPermissionDeniedError(error) && !tagged.firebaseReason) {
         const diagnosed = diagnoseCNCJobWriteRuleIssue({
           jobId: payloadToWrite.id,
@@ -1968,8 +1996,14 @@ export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Pr
           patch: appliedPatch,
           actorId: actor?.id,
           actorRole: actor?.role,
+          actorAuthUid: actor?.auth_uid,
+          activityRole: activityActorRoleForDiag,
+          authUid: auth.currentUser?.uid || null,
+          authEmail: auth.currentUser?.email || null,
+          authEmailVerified: auth.currentUser ? Boolean(auth.currentUser.emailVerified) : null,
           authMap: authMapSnapshot,
           authMapLookupSucceeded,
+          authMapLookupErrorCode,
         });
         if (diagnosed) {
           tagged.firebaseReason = diagnosed;

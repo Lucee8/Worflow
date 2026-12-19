@@ -233,10 +233,10 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   const errInfo: FirestoreErrorInfo = {
     error: errMessage,
     authInfo: {
-      userId: auth.currentUser?.uid || 'offline-simulated-user',
-      email: auth.currentUser?.email || 'admin@bhisesworkshop.com',
-      emailVerified: auth.currentUser?.emailVerified || true,
-      isAnonymous: auth.currentUser?.isAnonymous || false,
+      userId: auth.currentUser?.uid || null,
+      email: auth.currentUser?.email || null,
+      emailVerified: auth.currentUser ? Boolean(auth.currentUser.emailVerified) : null,
+      isAnonymous: auth.currentUser?.isAnonymous ?? null,
       tenantId: auth.currentUser?.tenantId || null,
       providerInfo: auth.currentUser?.providerData?.map(provider => ({
         providerId: provider.providerId,

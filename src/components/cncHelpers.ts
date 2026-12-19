@@ -1567,12 +1567,18 @@
     patch?: Record<string, unknown> | null;
     actorId?: string | null;
     actorRole?: string | null;
+    actorAuthUid?: string | null;
+    activityRole?: string | null;
+    authUid?: string | null;
+    authEmail?: string | null;
+    authEmailVerified?: boolean | null;
     authMap?: {
       userId?: string;
       role?: string;
       status?: string;
     } | null;
     authMapLookupSucceeded?: boolean;
+    authMapLookupErrorCode?: string | null;
   }): string | null {
     const {
       jobId,
@@ -1581,12 +1587,26 @@
       patch,
       actorId,
       actorRole,
+      actorAuthUid,
+      activityRole,
+      authUid,
+      authEmail,
+      authEmailVerified,
       authMap,
       authMapLookupSucceeded,
+      authMapLookupErrorCode,
     } = params;
 
     const reasons: string[] = [];
     const normActorRole = normalizeUserRole(actorRole);
+
+    if (authMapLookupErrorCode) {
+      reasons.push(`auth_map_read_failed:${authMapLookupErrorCode}`);
+    }
+
+    if (authUid && actorAuthUid && authUid !== actorAuthUid) {
+      reasons.push('actor_uid_mismatch');
+    }
 
     if (authMapLookupSucceeded) {
       if (!authMap) {
@@ -1602,11 +1622,71 @@
         if (normActorRole && mapRole && mapRole !== normActorRole) {
           reasons.push(`auth_map_role_mismatch:map=${mapRole},ui=${normActorRole}`);
         }
+        const normActivityRole = normalizeUserRole(activityRole);
+        const isVerifiedOwnerAuth = Boolean(
+          authEmailVerified === true &&
+            typeof authEmail === 'string' &&
+            authEmail.trim().toLowerCase() === 'luceecode@gmail.com'
+        );
+        if (
+          normActivityRole &&
+          mapRole &&
+          normActivityRole !== mapRole &&
+          !(isVerifiedOwnerAuth && (normActivityRole === 'admin' || normActivityRole === 'super_admin'))
+        ) {
+          reasons.push(`activity_role_mismatch:map=${mapRole},activity=${normActivityRole}`);
+        }
       }
+    }
+
+    if (
+      authEmail &&
+      authEmail.trim().toLowerCase() === 'luceecode@gmail.com' &&
+      authEmailVerified === false
+    ) {
+      reasons.push('owner_email_unverified');
     }
 
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) {
       reasons.push('invalid_job_id');
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(sanitizedJob.job_date || ''))) {
+      reasons.push('invalid_job_date');
+    }
+    if (
+      sanitizedJob.completion_date &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(String(sanitizedJob.completion_date))
+    ) {
+      reasons.push('invalid_completion_date');
+    }
+    if (
+      sanitizedJob.start_time &&
+      !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(String(sanitizedJob.start_time))
+    ) {
+      reasons.push('invalid_start_time');
+    }
+    if (
+      sanitizedJob.stop_time &&
+      !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(String(sanitizedJob.stop_time))
+    ) {
+      reasons.push('invalid_stop_time');
+    }
+    if (
+      !(CNC_ALLOWED_JOB_TYPES as readonly string[]).includes(String(sanitizedJob.job_type || ''))
+    ) {
+      reasons.push('invalid_job_type');
+    }
+    if (
+      !(CNC_ALLOWED_STATUSES as readonly string[]).includes(String(sanitizedJob.status || ''))
+    ) {
+      reasons.push('invalid_status');
+    }
+    if (typeof sanitizedJob.notes === 'string' && sanitizedJob.notes.length > 2000) {
+      reasons.push('notes_too_long');
+    }
+    if (Array.isArray(sanitizedJob.time_sessions) && sanitizedJob.time_sessions.length > 50) {
+      reasons.push(`too_many_time_sessions:${sanitizedJob.time_sessions.length}`);
     }
 
     const effectiveRole = normalizeUserRole(authMap?.role || actorRole);

@@ -31,6 +31,7 @@ import { findMatchingLocalStaffUser } from '../db/authSessionHelpers';
 import { normalizeLoginId } from '../db/loginIdUtils';
 import { formatUserIdSignInError, signInWithUserIdAndPassword } from '../db/staffAuthService';
 import { isUserActiveStatus } from './cncHelpers';
+import { isOwnerEmail } from '../permissions';
 import { buildLoginSessionUser } from '../utils/lastSeen';
 
 interface LoginScreenProps {
@@ -94,8 +95,9 @@ export default function LoginScreen({
 
   const finalizeAuthenticatedSession = async (matched: User, firebaseUid: string) => {
     const loginLabel = matched.login_id || normalizeLoginId(userIdInput) || matched.email;
-    const emailLower = (matched.email || '').trim().toLowerCase();
-    const isBootstrapAdmin = emailLower === 'admin@bhisesworkshop.com';
+    const isBootstrapAdmin = Boolean(
+      auth.currentUser?.emailVerified && isOwnerEmail(auth.currentUser?.email)
+    );
     const { updatedUser, metadataPayload } = buildLoginSessionUser(
       matched,
       firebaseUid,

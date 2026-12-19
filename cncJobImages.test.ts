@@ -993,4 +993,90 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
     assert.equal(tabSrc.includes('inline:${safeJobIdForPath}/${imageId}'), true);
     assert.equal(tabSrc.includes("startsWith('blob:')"), true);
   });
+
+  it('guards auth-to-Firestore identity checks for Super Admin, verified owner, unverified owner, and staff diagnostics', () => {
+    const loginSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/LoginScreen.tsx'), 'utf8');
+    const firebaseSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/db/firebase.ts'), 'utf8');
+    const svcSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/db/firebaseService.ts'), 'utf8');
+    const tabSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CNCWorkshopTab.tsx'), 'utf8');
+
+    // LoginScreen checks verified Firebase Auth owner email instead of stale admin@bhisesworkshop.com
+    assert.equal(loginSrc.includes("auth.currentUser?.emailVerified && isOwnerEmail(auth.currentUser?.email)"), true);
+    assert.equal(loginSrc.includes("emailLower === 'admin@bhisesworkshop.com'"), false);
+
+    // firebase.ts must not mask emailVerified=false with `|| true` or fake fallback email
+    assert.equal(firebaseSrc.includes('emailVerified: auth.currentUser?.emailVerified || true'), false);
+    assert.equal(firebaseSrc.includes("email: auth.currentUser?.email || 'admin@bhisesworkshop.com'"), false);
+
+    // firebaseService.ts rethrows permission-denied on getDocFromServer and surfaces auth context
+    assert.equal(svcSrc.includes('if (isPermissionDeniedError(serverReadErr))'), true);
+    assert.equal(svcSrc.includes('authMapLookupErrorCode'), true);
+    assert.equal(svcSrc.includes('tagged.firebaseAuthContext ='), true);
+    assert.equal(tabSrc.includes('authContext: saveErr?.firebaseAuthContext || null'), true);
+
+    // Verified owner (luceecode@gmail.com) with stored role=admin and activityRole=super_admin is allowed
+    assert.equal(
+      diagnoseCNCJobWriteRuleIssue({
+        jobId: 'cnc_job_92bf0697',
+        sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697' }),
+        prevData: { id: 'cnc_job_92bf0697', status: 'In Progress' },
+        actorId: 'user_lucee_gmail',
+        actorRole: 'admin',
+        actorAuthUid: 'uid_owner',
+        activityRole: 'super_admin',
+        authUid: 'uid_owner',
+        authEmail: 'luceecode@gmail.com',
+        authEmailVerified: true,
+        authMap: { userId: 'user_lucee_gmail', role: 'admin', status: 'ACTIVE' },
+        authMapLookupSucceeded: true,
+      }),
+      null
+    );
+
+    // Unverified owner email with activityRole=super_admin vs authMap.role=admin is flagged
+    const unverifiedReason = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_92bf0697',
+      sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697' }),
+      prevData: { id: 'cnc_job_92bf0697', status: 'In Progress' },
+      actorId: 'user_lucee_gmail',
+      actorRole: 'admin',
+      actorAuthUid: 'uid_owner',
+      activityRole: 'super_admin',
+      authUid: 'uid_owner',
+      authEmail: 'luceecode@gmail.com',
+      authEmailVerified: false,
+      authMap: { userId: 'user_lucee_gmail', role: 'admin', status: 'ACTIVE' },
+      authMapLookupSucceeded: true,
+    });
+    assert.ok(unverifiedReason?.includes('activity_role_mismatch:map=admin,activity=super_admin'));
+    assert.ok(unverifiedReason?.includes('owner_email_unverified'));
+
+    // authMap read failure and actor UID mismatch are surfaced instead of returning null
+    const lookupFailReason = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_92bf0697',
+      sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697' }),
+      prevData: { id: 'cnc_job_92bf0697', status: 'In Progress' },
+      actorId: 'u_sa',
+      actorRole: 'super_admin',
+      actorAuthUid: 'stale_uid',
+      authUid: 'live_uid',
+      authMapLookupSucceeded: false,
+      authMapLookupErrorCode: 'permission-denied',
+    });
+    assert.ok(lookupFailReason?.includes('auth_map_read_failed:permission-denied'));
+    assert.ok(lookupFailReason?.includes('actor_uid_mismatch'));
+
+    // Non-image job field validation catches invalid job_date and start_time
+    const badFieldReason = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_92bf0697',
+      sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697', job_date: '19-12-2026', start_time: '9:5' }),
+      prevData: { id: 'cnc_job_92bf0697', status: 'In Progress' },
+      actorId: 'u_sa',
+      actorRole: 'super_admin',
+      authMap: { userId: 'u_sa', role: 'super_admin', status: 'ACTIVE' },
+      authMapLookupSucceeded: true,
+    });
+    assert.ok(badFieldReason?.includes('invalid_job_date'));
+    assert.ok(badFieldReason?.includes('invalid_start_time'));
+  });
 });

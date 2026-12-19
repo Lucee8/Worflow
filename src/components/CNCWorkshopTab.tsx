@@ -2485,6 +2485,7 @@ export default function CNCWorkshopTab({
         jobId: jobToSave.id,
         operatorId: jobToSave.operator_id || null,
         imageCount: finalJobImages.length,
+        authContext: saveErr?.firebaseAuthContext || null,
         error: saveErr,
       });
       const baseMsg =
