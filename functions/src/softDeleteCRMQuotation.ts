@@ -157,11 +157,10 @@ export async function executeSoftDeleteCRMQuotation(
 
   const tokenEmail = typeof auth.token?.email === 'string' ? auth.token.email.trim().toLowerCase() : '';
   const emailVerified = auth.token?.email_verified === true;
-  if (!tokenEmail || !emailVerified) {
-    throw new ServerSoftDeleteError(
-      'permission-denied',
-      'A verified email address is required for this operation.'
-    );
+  const isVerifiedOwner = tokenEmail === OWNER_ACCOUNT_EMAIL && emailVerified;
+
+  if (auth.token?.bhisezStaff === true && auth.token?.staffActive === false) {
+    throw new ServerSoftDeleteError('permission-denied', 'Staff account session is inactive.');
   }
 
   // 2. Input Validation
@@ -172,7 +171,6 @@ export async function executeSoftDeleteCRMQuotation(
 
   // 3. Server-Side Role & Status Verification via /userAuthMap + /users
   const authMapSnap = await deps.db.doc(`userAuthMap/${auth.uid}`).get();
-  const isOwner = tokenEmail === OWNER_ACCOUNT_EMAIL;
 
   let resolvedUserId = '';
   let resolvedRole = '';
@@ -184,13 +182,17 @@ export async function executeSoftDeleteCRMQuotation(
     if (String(mapData.status || '').toUpperCase() !== 'ACTIVE') {
       throw new ServerSoftDeleteError('permission-denied', 'Account mapping is not active.');
     }
+    const mapAuthUid = typeof mapData.auth_uid === 'string' ? mapData.auth_uid.trim() : '';
+    if (mapAuthUid && mapAuthUid !== auth.uid) {
+      throw new ServerSoftDeleteError('permission-denied', 'Auth UID does not match user mapping.');
+    }
     const mapUserId = typeof mapData.userId === 'string' ? mapData.userId.trim() : '';
     const mapRole = typeof mapData.role === 'string' ? mapData.role.trim().toLowerCase() : '';
     const mapEmail = typeof mapData.email === 'string' ? mapData.email.trim().toLowerCase() : '';
     if (!mapUserId || !VALID_DOC_ID_RE.test(mapUserId)) {
       throw new ServerSoftDeleteError('permission-denied', 'Invalid user identity mapping.');
     }
-    if (mapEmail && mapEmail !== tokenEmail) {
+    if (mapEmail && tokenEmail && mapEmail !== tokenEmail) {
       throw new ServerSoftDeleteError('permission-denied', 'Authenticated email does not match user mapping.');
     }
 
@@ -203,23 +205,33 @@ export async function executeSoftDeleteCRMQuotation(
     if (userStatus !== 'ACTIVE' || userData.is_active === false) {
       throw new ServerSoftDeleteError('permission-denied', 'Staff account is inactive or suspended.');
     }
+    const userAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
+    if (userAuthUid && userAuthUid !== auth.uid) {
+      throw new ServerSoftDeleteError('permission-denied', 'Authenticated UID does not match staff record.');
+    }
     const userEmail = typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
-    if (userEmail && userEmail !== tokenEmail) {
+    if (userEmail && tokenEmail && userEmail !== tokenEmail) {
       throw new ServerSoftDeleteError('permission-denied', 'Authenticated email does not match staff record.');
     }
     const userRole = typeof userData.role === 'string' ? userData.role.trim().toLowerCase() : mapRole;
-    if (mapRole && userRole && mapRole !== userRole) {
+    if (
+      mapRole &&
+      userRole &&
+      mapRole !== userRole &&
+      !(isVerifiedOwner && ['admin', 'super_admin'].includes(userRole))
+    ) {
       throw new ServerSoftDeleteError('permission-denied', 'Role mismatch between auth map and staff profile.');
     }
 
     resolvedUserId = mapUserId;
-    resolvedRole = isOwner ? 'super_admin' : userRole || mapRole;
+    resolvedRole = isVerifiedOwner ? 'super_admin' : userRole || mapRole;
     resolvedName =
       (typeof userData.name === 'string' && userData.name.trim()) ||
       (typeof mapData.name === 'string' && mapData.name.trim()) ||
-      tokenEmail;
+      tokenEmail ||
+      mapUserId;
     resolvedEmail = userEmail || mapEmail || tokenEmail;
-  } else if (isOwner) {
+  } else if (isVerifiedOwner) {
     resolvedUserId = 'user_lucee_gmail';
     resolvedRole = 'super_admin';
     resolvedName = 'Owner Administrator';

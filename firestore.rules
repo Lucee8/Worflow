@@ -25,8 +25,9 @@ service cloud.firestore {
 
     function isBootstrapAdmin() {
       return isSignedIn()
+        && ('email' in request.auth.token)
         && request.auth.token.email != null
-        && request.auth.token.email_verified == true
+        && request.auth.token.get('email_verified', false) == true
         && request.auth.token.email.lower() == 'luceecode@gmail.com';
     }
 
@@ -39,8 +40,24 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/userAuthMap/$(request.auth.uid)).data;
     }
 
+    function isTokenActive() {
+      return request.auth.token.get('staffActive', true) != false;
+    }
+
     function isActiveMappedUser() {
-      return hasAuthMap() && authMap().status == 'ACTIVE';
+      return hasAuthMap()
+        && isTokenActive()
+        && authMap().status == 'ACTIVE';
+    }
+
+    function hasActiveRoleIn(roles) {
+      return hasAuthMap()
+        && isTokenActive()
+        && isActiveMapWithRole(authMap(), roles);
+    }
+
+    function isActiveMapWithRole(m, roles) {
+      return m.status == 'ACTIVE' && m.role in roles;
     }
 
     function staffUserId() {
@@ -49,29 +66,73 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isBootstrapAdmin()
-        || (isActiveMappedUser() && authMap().role == 'super_admin');
+        || (hasAuthMap() && isTokenActive() && isActiveMapWithRole(authMap(), ['super_admin']));
     }
 
     function isAdmin() {
       return isBootstrapAdmin()
-        || (isActiveMappedUser() && authMap().role in ['admin', 'super_admin']);
+        || hasActiveRoleIn(['admin', 'super_admin']);
     }
 
     function isCNCManager() {
       return isBootstrapAdmin()
-        || (isActiveMappedUser() && authMap().role in ['admin', 'super_admin', 'cnc_workshop', 'cnc_manager']);
+        || hasActiveRoleIn(['admin', 'super_admin', 'cnc_workshop', 'cnc_manager']);
     }
 
     function isActiveOperator() {
-      return isActiveMappedUser() && authMap().role in ['cnc_operator', 'operator'];
+      return hasActiveRoleIn(['cnc_operator', 'operator']);
     }
 
     function isVerifiedStaff() {
       return isBootstrapAdmin()
-        || (isActiveMappedUser() && authMap().role in [
+        || hasActiveRoleIn([
           'super_admin', 'admin', 'manager', 'wood_tab_manager',
           'cnc_workshop', 'cnc_manager', 'carpenter', 'polish_person', 'qc_staff'
         ]);
+    }
+
+    function isCncJobUpdateAllowed(nextData, prevData) {
+      return isBootstrapAdmin()
+        || (hasAuthMap() && isTokenActive() && isCncJobUpdateForMap(authMap(), nextData, prevData));
+    }
+
+    function isCncJobUpdateForMap(m, nextData, prevData) {
+      let keys = nextData.diff(prevData).affectedKeys();
+      return m.status == 'ACTIVE'
+        && (
+          m.role in ['admin', 'super_admin']
+          || (
+            m.role in ['cnc_workshop', 'cnc_manager']
+            && !keys.hasAny([
+              'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
+              'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+              'status_correction_reason', 'status_corrected_by', 'status_corrected_at'
+            ])
+            && !(
+              prevData.keys().hasAny(['billing_status'])
+              && prevData.billing_status in ['invoiced', 'partially_paid', 'paid']
+              && keys.hasAny(['amount'])
+            )
+            && !(prevData.get('status', '') == 'Completed' && nextData.status != 'Completed')
+          )
+          || (
+            m.role in ['cnc_operator', 'operator']
+            && ('operator_id' in prevData)
+            && prevData.operator_id == m.userId
+            && nextData.operator_id == m.userId
+            && !(prevData.get('status', '') == 'Completed' && nextData.status != 'Completed')
+            && keys.hasOnly([
+              'job_date', 'article_no', 'job_number', 'customer_name', 'jobName', 'job_type', 'machine_name',
+              'tool_id', 'tool_name', 'material',
+              'design_time_minutes', 'design_time_value', 'design_time_unit',
+              'completion_time_minutes', 'completion_time_value', 'completion_time_unit',
+              'run_time_minutes', 'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
+              'status', 'notes', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
+              'program_files_count', 'design_file', 'design_file_url', 'design_file_name',
+              'design_file_size', 'design_file_uploaded_at', 'image_url', 'job_images', 'completed_at', 'completion_date', 'updated_at'
+            ])
+          )
+        );
     }
 
     function isMappedActorMatch(m, userIdField, roleField, isOwner) {
@@ -106,7 +167,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'name', 'email', 'role', 'initials', 'status'])
         && data.keys().hasOnly([
           'id', 'auth_uid', 'login_id', 'login_id_normalized', 'name', 'email', 'role', 'initials', 'status', 'is_active',
-          'password_configured', 'activation_status', 'google_linked', 'last_seen',
+          'password_configured', 'must_change_password', 'password_updated_at', 'activation_status', 'google_linked', 'last_seen',
           'created_at', 'created_by', 'phone', 'hourly_rate', 'notes', 'permissions'
         ])
         && isValidId(data.id)
@@ -125,6 +186,8 @@ service cloud.firestore {
         && (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 40))
         && (!data.keys().hasAny(['is_active']) || data.is_active is bool)
         && (!data.keys().hasAny(['password_configured']) || data.password_configured is bool)
+        && (!data.keys().hasAny(['must_change_password']) || data.must_change_password is bool)
+        && (!data.keys().hasAny(['password_updated_at']) || (data.password_updated_at is string && data.password_updated_at.size() <= 64))
         && (!data.keys().hasAny(['google_linked']) || data.google_linked is bool)
         && (!data.keys().hasAny(['activation_status']) || data.activation_status in ['PENDING_ACTIVATION', 'ACTIVE'])
         && (!data.keys().hasAny(['last_seen']) || (data.last_seen is string && data.last_seen.size() <= 120))
@@ -348,52 +411,619 @@ service cloud.firestore {
     }
 
     // 2B. Hardware V2 & 28-Capability RBAC Helpers
-    function isActiveHardwareStaff() {
-      let m = authMap();
-      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
-      return isSignedIn()
-        && hasAuthMap()
-        && m.status == 'ACTIVE'
+    // Single-pass helpers prevent Firestore's 1,000-expression evaluation limit
+    // while keeping live authMap/user ACTIVE status, auth_uid binding, and staffActive claim checks.
+    function isActiveHardwareUser(u) {
+      return u.status == 'ACTIVE'
+        && u.get('is_active', true) == true
+        && (u.get('auth_uid', '') == '' || u.auth_uid == request.auth.uid);
+    }
+
+    function isValidActiveMap(m) {
+      return m.status == 'ACTIVE'
         && m.auth_uid == request.auth.uid
-        && isValidId(m.userId)
+        && ('userId' in m)
+        && isValidId(m.userId);
+    }
+
+    function isSuperAdminDocs(m, u) {
+      return (m.role == 'super_admin' && u.role == 'super_admin')
+        || (
+          ('email' in request.auth.token)
+          && request.auth.token.email != null
+          && request.auth.token.get('email_verified', false) == true
+          && request.auth.token.email.lower() == 'luceecode@gmail.com'
+          && ('email' in u) && u.email.lower() == 'luceecode@gmail.com'
+          && (!('email' in m) || m.email.lower() == 'luceecode@gmail.com')
+        );
+    }
+
+    function isActiveHardwareStaffFromMap(m) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
         && exists(uPath)
-        && get(uPath).data.status == 'ACTIVE'
-        && (!('is_active' in get(uPath).data) || get(uPath).data.is_active == true)
-        && (!('auth_uid' in get(uPath).data) || get(uPath).data.auth_uid == '' || get(uPath).data.auth_uid == request.auth.uid);
+        && isActiveHardwareUser(get(uPath).data);
+    }
+
+    function isActiveHardwareStaff() {
+      return hasAuthMap()
+        && isTokenActive()
+        && isActiveHardwareStaffFromMap(authMap());
+    }
+
+    function isVerifiedSuperAdminFromMap(m) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isVerifiedSuperAdminPair(m, get(uPath).data);
+    }
+
+    function isVerifiedSuperAdminPair(m, u) {
+      return isActiveHardwareUser(u) && isSuperAdminDocs(m, u);
     }
 
     function isVerifiedHardwareSuperAdmin() {
-      let m = authMap();
-      let u = get(/databases/$(database)/documents/users/$(m.userId)).data;
-      return isActiveHardwareStaff()
-        && (
-          (
-            request.auth.token.email != null
-            && request.auth.token.email_verified == true
-            && request.auth.token.email.lower() == 'luceecode@gmail.com'
-            && u.email.lower() == 'luceecode@gmail.com'
-            && (!('email' in m) || m.email.lower() == 'luceecode@gmail.com')
-          )
-          || (
-            m.role == 'super_admin'
-            && u.role == 'super_admin'
-          )
-        );
+      return hasAuthMap()
+        && isTokenActive()
+        && isVerifiedSuperAdminFromMap(authMap());
     }
 
     function hardwarePermPath(userId) {
       return path('/databases/' + database + '/documents/mrp_hardware_permissions/' + userId);
     }
 
-    function hasHardwareCap(cap) {
-      let m = authMap();
+    function hasCapInPermDoc(pData, cap) {
+      return pData.status == 'ACTIVE' && pData.permissions.get(cap, false) == true;
+    }
+
+    function hasCapInPair(m, u, cap) {
       let pPath = hardwarePermPath(m.userId);
-      return isVerifiedHardwareSuperAdmin()
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (exists(pPath) && hasCapInPermDoc(get(pPath).data, cap))
+        );
+    }
+
+    function hasCapFromMap(m, cap) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && hasCapInPair(m, get(uPath).data, cap);
+    }
+
+    function hasHardwareCap(cap) {
+      return hasAuthMap()
+        && isTokenActive()
+        && hasCapFromMap(authMap(), cap);
+    }
+
+    function hasAnyCapInPerm(pData, caps) {
+      return pData.status == 'ACTIVE'
+        && (
+          (caps.size() > 0 && pData.permissions.get(caps[0], false) == true)
+          || (caps.size() > 1 && pData.permissions.get(caps[1], false) == true)
+          || (caps.size() > 2 && pData.permissions.get(caps[2], false) == true)
+          || (caps.size() > 3 && pData.permissions.get(caps[3], false) == true)
+          || (caps.size() > 4 && pData.permissions.get(caps[4], false) == true)
+          || (caps.size() > 5 && pData.permissions.get(caps[5], false) == true)
+          || (caps.size() > 6 && pData.permissions.get(caps[6], false) == true)
+        );
+    }
+
+    function hasAnyHardwareCap(caps) {
+      return hasAuthMap()
+        && isTokenActive()
+        && hasAnyCapFromMap(authMap(), caps);
+    }
+
+    function hasAnyCapFromMap(m, caps) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && hasAnyCapInPair(m, get(uPath).data, caps);
+    }
+
+    function hasAnyCapInPair(m, u, caps) {
+      let pPath = hardwarePermPath(m.userId);
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (exists(pPath) && hasAnyCapInPerm(get(pPath).data, caps))
+        );
+    }
+
+    function isLedgerGetAllowedForMap(m, txExists, txData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isLedgerGetAllowedForPair(m, get(uPath).data, txExists, txData);
+    }
+
+    function isLedgerGetAllowedForPair(m, u, txExists, txData) {
+      let pPath = hardwarePermPath(m.userId);
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (exists(pPath) && isLedgerGetAllowedForPerm(get(pPath).data, txExists, txData))
+        );
+    }
+
+    function isLedgerGetAllowedForPerm(pData, txExists, txData) {
+      return pData.status == 'ACTIVE'
+        && (
+          pData.permissions.get('ledger.view', false) == true
+          || (
+            !txExists
+            && (
+              pData.permissions.get('purchases.create', false) == true
+              || pData.permissions.get('issues.create', false) == true
+              || pData.permissions.get('returns.create', false) == true
+              || pData.permissions.get('adjustments.create', false) == true
+              || pData.permissions.get('reversals.execute', false) == true
+              || pData.permissions.get('items.migrate_legacy', false) == true
+              || pData.permissions.get('purchases.reverse', false) == true
+            )
+          )
+          || (
+            txExists
+            && (
+              pData.permissions.get('reversals.execute', false) == true
+              || (
+                (txData.tx_type == 'PURCHASE' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'PURCHASE'))
+                && (pData.permissions.get('purchases.view', false) == true || pData.permissions.get('reports.view', false) == true || pData.permissions.get('purchases.reverse', false) == true)
+              )
+              || (
+                (txData.tx_type == 'ISSUE' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'ISSUE'))
+                && (pData.permissions.get('issues.view', false) == true || pData.permissions.get('returns.create', false) == true)
+              )
+              || (
+                (txData.tx_type == 'RETURN' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'RETURN'))
+                && pData.permissions.get('returns.view', false) == true
+              )
+              || (
+                (txData.tx_type == 'ADJUSTMENT' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'ADJUSTMENT'))
+                && pData.permissions.get('adjustments.view', false) == true
+              )
+              || (
+                pData.permissions.get('jobs.view', false) == true
+                && ('job_id' in txData) && txData.job_id is string && txData.job_id.size() > 0
+              )
+            )
+          )
+        );
+    }
+
+    function isLedgerListAllowedForMap(m, txData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isLedgerListAllowedForPair(m, get(uPath).data, txData);
+    }
+
+    function isLedgerListAllowedForPair(m, u, txData) {
+      let pPath = hardwarePermPath(m.userId);
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (exists(pPath) && isLedgerListAllowedForPerm(get(pPath).data, txData))
+        );
+    }
+
+    function isLedgerListAllowedForPerm(pData, txData) {
+      return pData.status == 'ACTIVE'
+        && (
+          pData.permissions.get('ledger.view', false) == true
+          || (
+            (txData.tx_type == 'PURCHASE' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'PURCHASE'))
+            && (pData.permissions.get('purchases.view', false) == true || pData.permissions.get('reports.view', false) == true || pData.permissions.get('purchases.create', false) == true)
+          )
+          || (
+            (txData.tx_type == 'ISSUE' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'ISSUE'))
+            && pData.permissions.get('issues.view', false) == true
+          )
+          || (
+            (txData.tx_type == 'RETURN' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'RETURN'))
+            && pData.permissions.get('returns.view', false) == true
+          )
+          || (
+            (txData.tx_type == 'ADJUSTMENT' || (txData.tx_type == 'REVERSAL' && txData.get('reversed_tx_type', '') == 'ADJUSTMENT'))
+            && pData.permissions.get('adjustments.view', false) == true
+          )
+          || (
+            pData.permissions.get('jobs.view', false) == true
+            && ('job_id' in txData) && txData.job_id is string && txData.job_id.size() > 0
+          )
+        );
+    }
+
+    function isLedgerCreateAllowed(txData) {
+      return hasAuthMap()
+        && isTokenActive()
+        && isLedgerCreateAllowedForMap(authMap(), txData);
+    }
+
+    function isLedgerCreateAllowedForMap(m, txData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isLedgerCreateAllowedForPair(m, get(uPath).data, txData);
+    }
+
+    function isLedgerCreateAllowedForPair(m, u, txData) {
+      let pPath = hardwarePermPath(m.userId);
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (exists(pPath) && get(pPath).data.status == 'ACTIVE' && isLedgerCreateAllowedForPerms(get(pPath).data.permissions, txData))
+        );
+    }
+
+    function isLedgerCreateAllowedForPerms(perms, txData) {
+      return (txData.tx_type == 'OPENING' && (perms.get('items.manage', false) == true || perms.get('items.migrate_legacy', false) == true))
+        || (txData.tx_type == 'PURCHASE' && perms.get('purchases.create', false) == true)
         || (
-          isActiveHardwareStaff()
-          && exists(pPath)
-          && get(pPath).data.status == 'ACTIVE'
-          && get(pPath).data.permissions.get(cap, false) == true
+          txData.tx_type == 'ISSUE'
+          && perms.get('issues.create', false) == true
+          && (txData.stock_after >= 0 || perms.get('issues.override_negative', false) == true)
+        )
+        || (txData.tx_type == 'RETURN' && perms.get('returns.create', false) == true)
+        || (txData.tx_type == 'ADJUSTMENT' && perms.get('adjustments.create', false) == true)
+        || (
+          txData.tx_type == 'REVERSAL'
+          && perms.get('reversals.execute', false) == true
+          && (txData.get('reversed_tx_type', '') != 'PURCHASE' || perms.get('purchases.reverse', false) == true)
+        );
+    }
+
+    function isHardwareItemUpdateAllowed(itemId, nextData, prevData) {
+      return hasAuthMap()
+        && isTokenActive()
+        && isHardwareItemUpdateForMap(authMap(), itemId, nextData, prevData);
+    }
+
+    function isHardwareItemUpdateForMap(m, itemId, nextData, prevData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isHardwareItemUpdateForPair(m, get(uPath).data, itemId, nextData, prevData);
+    }
+
+    function isHardwareItemUpdateForPair(m, u, itemId, nextData, prevData) {
+      let pPath = hardwarePermPath(m.userId);
+      let isSuper = isSuperAdminDocs(m, u);
+      return isActiveHardwareUser(u)
+        && (
+          isSuper
+          ? isHardwareItemUpdateByAction(true, {}, itemId, nextData, prevData)
+          : (exists(pPath) && get(pPath).data.status == 'ACTIVE' && isHardwareItemUpdateByAction(false, get(pPath).data.permissions, itemId, nextData, prevData))
+        );
+    }
+
+    function isHardwareItemUpdateByAction(isSuper, perms, itemId, nextData, prevData) {
+      let keys = nextData.diff(prevData).affectedKeys();
+      return (
+        (isSuper || perms.get('items.manage', false) == true)
+        && keys.hasOnly([
+          'name', 'category', 'item_code', 'item_code_normalized', 'brand',
+          'unit', 'low_threshold', 'supplier', 'default_supplier_id',
+          'updated_at', 'updated_by'
+        ])
+      )
+      || (
+        (isSuper || perms.get('items.archive', false) == true)
+        && nextData.is_archived == true
+        && keys.hasOnly([
+          'is_archived', 'archived_at', 'archived_by', 'archive_reason',
+          'updated_at', 'updated_by'
+        ])
+      )
+      || (
+        nextData.reserved_stock == prevData.get('reserved_stock', 0)
+        && nextData.ledger_sequence >= prevData.get('ledger_sequence', 0) + 1
+        && ('last_ledger_tx_id' in nextData)
+        && isValidId(nextData.last_ledger_tx_id)
+        && nextData.last_ledger_tx_id != prevData.get('last_ledger_tx_id', '')
+        && !exists(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_ledger_tx_id))
+        && existsAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_ledger_tx_id))
+        && isHardwareItemLedgerMatch(isSuper, perms, itemId, nextData, getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_ledger_tx_id)).data)
+      );
+    }
+
+    function isHardwareItemLedgerMatch(isSuper, perms, itemId, nextData, txData) {
+      return txData.item_id == itemId
+        && txData.ledger_sequence == nextData.ledger_sequence
+        && txData.stock_after == nextData.available_stock
+        && (
+          (txData.tx_type == 'OPENING' && (isSuper || perms.get('items.migrate_legacy', false) == true))
+          || (txData.tx_type == 'PURCHASE' && (isSuper || perms.get('purchases.create', false) == true))
+          || (
+            txData.tx_type == 'ISSUE'
+            && (isSuper || perms.get('issues.create', false) == true)
+            && (nextData.available_stock >= 0 || isSuper || perms.get('issues.override_negative', false) == true)
+          )
+          || (txData.tx_type == 'RETURN' && (isSuper || perms.get('returns.create', false) == true))
+          || (txData.tx_type == 'ADJUSTMENT' && (isSuper || perms.get('adjustments.create', false) == true))
+          || (
+            txData.tx_type == 'REVERSAL'
+            && (isSuper || perms.get('reversals.execute', false) == true)
+            && (txData.get('reversed_tx_type', '') != 'PURCHASE' || isSuper || perms.get('purchases.reverse', false) == true)
+          )
+        );
+    }
+
+    function isHardwareJobUpdateAllowed(nextData, prevData) {
+      return (
+        hasAuthMap()
+        && isTokenActive()
+        && isHardwareJobUpdateForMap(authMap(), nextData, prevData)
+      )
+      || (
+        isBootstrapAdmin()
+        && nextData.review_required == true
+        && nextData.get('review_reason', '') is string
+        && nextData.get('review_reason', '').size() >= 3
+        && nextData.get('review_reason', '').size() <= 400
+        && isVerifiedActorUserId(nextData.updated_by)
+        && nextData.diff(prevData).affectedKeys().hasOnly([
+          'review_required', 'review_reason', 'updated_at', 'updated_by'
+        ])
+      );
+    }
+
+    function isHardwareJobUpdateForMap(m, nextData, prevData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isHardwareJobUpdateForPair(m, get(uPath).data, nextData, prevData);
+    }
+
+    function isHardwareJobUpdateForPair(m, u, nextData, prevData) {
+      let pPath = hardwarePermPath(m.userId);
+      let isSuper = isSuperAdminDocs(m, u);
+      let isReviewMgr = isSuper || (m.role in ['admin', 'super_admin', 'manager'] && u.role in ['admin', 'super_admin', 'manager']);
+      return isActiveHardwareUser(u)
+        && (
+          isSuper
+          ? isHardwareJobUpdateByAction(m, true, true, {}, nextData, prevData)
+          : (
+            (isReviewMgr && isHardwareJobReviewFlagUpdate(m, nextData, prevData))
+            || (exists(pPath) && get(pPath).data.status == 'ACTIVE' && isHardwareJobUpdateByAction(m, false, isReviewMgr, get(pPath).data.permissions, nextData, prevData))
+          )
+        );
+    }
+
+    function isHardwareJobReviewFlagUpdate(m, nextData, prevData) {
+      return nextData.review_required == true
+        && nextData.get('review_reason', '') is string
+        && nextData.get('review_reason', '').size() >= 3
+        && nextData.get('review_reason', '').size() <= 400
+        && nextData.updated_by == m.userId
+        && nextData.diff(prevData).affectedKeys().hasOnly([
+          'review_required', 'review_reason', 'updated_at', 'updated_by'
+        ]);
+    }
+
+    function isHardwareJobUpdateByAction(m, isSuper, isReviewMgr, perms, nextData, prevData) {
+      let keys = nextData.diff(prevData).affectedKeys();
+      return (
+        (isSuper || perms.get('jobs.complete', false) == true)
+        && prevData.status == 'Active'
+        && nextData.status == 'Completed'
+        && keys.hasOnly(['status', 'completed_at', 'completed_by', 'updated_at', 'updated_by'])
+      )
+      || (
+        (isSuper || perms.get('jobs.reopen', false) == true)
+        && prevData.status == 'Completed'
+        && nextData.status == 'Active'
+        && nextData.get('reopen_reason', '') is string
+        && nextData.get('reopen_reason', '').size() >= 3
+        && keys.hasOnly(['status', 'reopened_at', 'reopened_by', 'reopen_reason', 'updated_at', 'updated_by'])
+      )
+      || (
+        (isSuper || perms.get('issues.create', false) == true || perms.get('returns.create', false) == true || perms.get('reversals.execute', false) == true)
+        && nextData.status == prevData.status
+        && ('last_ledger_tx_id' in nextData)
+        && isValidId(nextData.last_ledger_tx_id)
+        && existsAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_ledger_tx_id))
+        && keys.hasOnly([
+          'issued_qty_total', 'returned_qty_total', 'net_qty_total',
+          'issued_cost_total', 'returned_cost_total', 'net_hardware_cost',
+          'last_ledger_tx_id', 'updated_at', 'updated_by'
+        ])
+      )
+      || (isReviewMgr && isHardwareJobReviewFlagUpdate(m, nextData, prevData));
+    }
+
+    function isProjectBomUpdateAllowed(nextData, prevData) {
+      return isBootstrapAdmin()
+        || (hasAuthMap() && isTokenActive() && isProjectBomUpdateForMap(authMap(), nextData, prevData));
+    }
+
+    function isProjectBomUpdateForMap(m, nextData, prevData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isProjectBomUpdateForPair(m, get(uPath).data, nextData, prevData);
+    }
+
+    function isProjectBomUpdateForPair(m, u, nextData, prevData) {
+      let pPath = hardwarePermPath(m.userId);
+      return isActiveHardwareUser(u)
+        && (
+          isWoodOperatorFromPair(m, u)
+          || (
+            exists(pPath)
+            && get(pPath).data.status == 'ACTIVE'
+            && (get(pPath).data.permissions.get('issues.create', false) == true || get(pPath).data.permissions.get('returns.create', false) == true)
+            && ('last_hw_tx_id' in nextData)
+            && isValidId(nextData.last_hw_tx_id)
+            && !exists(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_hw_tx_id))
+            && existsAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_hw_tx_id))
+            && getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(nextData.last_hw_tx_id)).data.tx_type in ['ISSUE', 'RETURN']
+            && nextData.items.size() == prevData.items.size()
+            && nextData.diff(prevData).affectedKeys().hasOnly([
+              'items', 'last_hw_tx_id', 'updated_at', 'updated_by'
+            ])
+          )
+        );
+    }
+
+    function isPermDocMutationAllowed(targetUserId, nextData, hasPrev, prevData) {
+      return hasAuthMap()
+        && isTokenActive()
+        && isPermDocMutationForMap(authMap(), targetUserId, nextData, hasPrev, prevData);
+    }
+
+    function isPermDocMutationForMap(m, targetUserId, nextData, hasPrev, prevData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      let tPath = path('/databases/' + database + '/documents/users/' + targetUserId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && exists(tPath)
+        && isPermDocMutationForDocs(m, get(uPath).data, targetUserId, get(tPath).data, nextData, hasPrev, prevData);
+    }
+
+    function isPermDocMutationForDocs(m, u, targetUserId, t, nextData, hasPrev, prevData) {
+      let isSuper = isSuperAdminDocs(m, u);
+      let pPath = hardwarePermPath(m.userId);
+      return isActiveHardwareUser(u)
+        && targetUserId != 'user_lucee_gmail'
+        && t.role != 'super_admin'
+        && (!('email' in t) || t.email.lower() != 'luceecode@gmail.com')
+        && (nextData.status == 'REVOKED' || (t.status == 'ACTIVE' && t.get('is_active', true) == true))
+        && nextData.updated_by == m.userId
+        && (
+          isSuper
+          || (
+            targetUserId != m.userId
+            && exists(pPath)
+            && get(pPath).data.status == 'ACTIVE'
+            && get(pPath).data.permissions.get('permissions.manage', false) == true
+            && isDelegatedPermScopeOk(
+              get(pPath).data.permissions,
+              hasPrev && prevData.status == 'ACTIVE',
+              hasPrev ? prevData.permissions : {},
+              nextData.permissions
+            )
+          )
+        );
+    }
+
+    function isDelegatedPermScopeOk(c, hasActiveBefore, b, a) {
+      return a['permissions.manage'] == (hasActiveBefore ? b['permissions.manage'] : false)
+        && (hasActiveBefore ? isDelegatedUpdateOk(c, b, a) : isDelegatedCreateOk(c, a));
+    }
+
+    function isDelegatedCreateOk(c, a) {
+      return (!a['dashboard.view'] || c['dashboard.view'])
+        && (!a['items.view'] || c['items.view'])
+        && (!a['items.manage'] || c['items.manage'])
+        && (!a['items.archive'] || c['items.archive'])
+        && (!a['items.migrate_legacy'] || c['items.migrate_legacy'])
+        && (!a['suppliers.view'] || c['suppliers.view'])
+        && (!a['suppliers.manage'] || c['suppliers.manage'])
+        && (!a['purchases.view'] || c['purchases.view'])
+        && (!a['purchases.create'] || c['purchases.create'])
+        && (!a['purchases.reverse'] || c['purchases.reverse'])
+        && (!a['issues.view'] || c['issues.view'])
+        && (!a['issues.create'] || c['issues.create'])
+        && (!a['issues.override_negative'] || c['issues.override_negative'])
+        && (!a['jobs.view'] || c['jobs.view'])
+        && (!a['jobs.manage'] || c['jobs.manage'])
+        && (!a['jobs.complete'] || c['jobs.complete'])
+        && (!a['jobs.reopen'] || c['jobs.reopen'])
+        && (!a['returns.view'] || c['returns.view'])
+        && (!a['returns.create'] || c['returns.create'])
+        && (!a['adjustments.view'] || c['adjustments.view'])
+        && (!a['adjustments.create'] || c['adjustments.create'])
+        && (!a['ledger.view'] || c['ledger.view'])
+        && (!a['reports.view'] || c['reports.view'])
+        && (!a['reports.export'] || c['reports.export'])
+        && (!a['reversals.execute'] || c['reversals.execute'])
+        && (!a['staff.view'] || c['staff.view'])
+        && (!a['staff.manage'] || c['staff.manage']);
+    }
+
+    function isDelegatedUpdateOk(c, b, a) {
+      return (b['dashboard.view'] == a['dashboard.view'] || c['dashboard.view'])
+        && (b['items.view'] == a['items.view'] || c['items.view'])
+        && (b['items.manage'] == a['items.manage'] || c['items.manage'])
+        && (b['items.archive'] == a['items.archive'] || c['items.archive'])
+        && (b['items.migrate_legacy'] == a['items.migrate_legacy'] || c['items.migrate_legacy'])
+        && (b['suppliers.view'] == a['suppliers.view'] || c['suppliers.view'])
+        && (b['suppliers.manage'] == a['suppliers.manage'] || c['suppliers.manage'])
+        && (b['purchases.view'] == a['purchases.view'] || c['purchases.view'])
+        && (b['purchases.create'] == a['purchases.create'] || c['purchases.create'])
+        && (b['purchases.reverse'] == a['purchases.reverse'] || c['purchases.reverse'])
+        && (b['issues.view'] == a['issues.view'] || c['issues.view'])
+        && (b['issues.create'] == a['issues.create'] || c['issues.create'])
+        && (b['issues.override_negative'] == a['issues.override_negative'] || c['issues.override_negative'])
+        && (b['jobs.view'] == a['jobs.view'] || c['jobs.view'])
+        && (b['jobs.manage'] == a['jobs.manage'] || c['jobs.manage'])
+        && (b['jobs.complete'] == a['jobs.complete'] || c['jobs.complete'])
+        && (b['jobs.reopen'] == a['jobs.reopen'] || c['jobs.reopen'])
+        && (b['returns.view'] == a['returns.view'] || c['returns.view'])
+        && (b['returns.create'] == a['returns.create'] || c['returns.create'])
+        && (b['adjustments.view'] == a['adjustments.view'] || c['adjustments.view'])
+        && (b['adjustments.create'] == a['adjustments.create'] || c['adjustments.create'])
+        && (b['ledger.view'] == a['ledger.view'] || c['ledger.view'])
+        && (b['reports.view'] == a['reports.view'] || c['reports.view'])
+        && (b['reports.export'] == a['reports.export'] || c['reports.export'])
+        && (b['reversals.execute'] == a['reversals.execute'] || c['reversals.execute'])
+        && (b['staff.view'] == a['staff.view'] || c['staff.view'])
+        && (b['staff.manage'] == a['staff.manage'] || c['staff.manage']);
+    }
+
+    function isWoodItemUpdateAllowed(itemId, nextData, prevData) {
+      return isBootstrapAdmin()
+        || (hasAuthMap() && isTokenActive() && isWoodItemUpdateForMap(authMap(), itemId, nextData, prevData));
+    }
+
+    function isWoodItemUpdateForMap(m, itemId, nextData, prevData) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isWoodItemUpdateForPair(m, get(uPath).data, itemId, nextData, prevData);
+    }
+
+    function isWoodItemUpdateForPair(m, u, itemId, nextData, prevData) {
+      let isWoodOp = isWoodOperatorFromPair(m, u);
+      let isAdminUser = isSuperAdminDocs(m, u) || (m.role in ['admin', 'super_admin']);
+      let keys = nextData.diff(prevData).affectedKeys();
+      return isActiveHardwareUser(u)
+        && (
+          (isWoodOp && keys.hasOnly([
+            'name', 'category', 'item_code', 'item_code_normalized', 'brand',
+            'thickness', 'size_spec', 'grade', 'unit', 'low_threshold',
+            'supplier', 'default_supplier_id', 'updated_at', 'updated_by'
+          ]))
+          || (isWoodOp
+            && keys.hasOnly([
+              'is_archived', 'archived_at', 'archived_by', 'archive_reason',
+              'updated_at', 'updated_by'
+            ])
+            && (nextData.is_archived == false || prevData.get('reserved_stock', 0) == 0)
+          )
+          || (
+            nextData.ledger_sequence >= prevData.get('ledger_sequence', 0) + 1
+            && ('last_ledger_tx_id' in nextData)
+            && isValidId(nextData.last_ledger_tx_id)
+            && nextData.last_ledger_tx_id != prevData.get('last_ledger_tx_id', '')
+            && !exists(/databases/$(database)/documents/mrp_wood_ledger/$(nextData.last_ledger_tx_id))
+            && existsAfter(/databases/$(database)/documents/mrp_wood_ledger/$(nextData.last_ledger_tx_id))
+            && isWoodItemLedgerMatch(isWoodOp, isAdminUser, itemId, nextData, getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(nextData.last_ledger_tx_id)).data)
+          )
+        );
+    }
+
+    function isWoodItemLedgerMatch(isWoodOp, isAdminUser, itemId, nextData, txData) {
+      return txData.item_id == itemId
+        && txData.ledger_sequence == nextData.ledger_sequence
+        && txData.stock_after == nextData.available_stock
+        && (
+          (isWoodOp && txData.tx_type in ['OPENING', 'PURCHASE', 'RESERVE', 'RELEASE', 'CONSUMPTION', 'RETURN', 'ADJUSTMENT'])
+          || (isAdminUser && txData.tx_type == 'REVERSAL')
         );
     }
 
@@ -402,36 +1032,54 @@ service cloud.firestore {
         || (isBootstrapAdmin() && !hasAuthMap() && isValidId(actorField));
     }
 
-    function isOrderReviewManager() {
-      return isBootstrapAdmin()
-        || isVerifiedHardwareSuperAdmin()
-        || (
-          isActiveHardwareStaff()
-          && authMap().role in ['admin', 'super_admin', 'manager']
-          && get(/databases/$(database)/documents/users/$(authMap().userId)).data.role in ['admin', 'super_admin', 'manager']
+    function isOrderReviewManagerFromPair(m, u) {
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (m.role in ['admin', 'super_admin', 'manager'] && u.role in ['admin', 'super_admin', 'manager'])
         );
     }
 
-    function hasCustomWoodMrpPermission() {
-      let userData = get(/databases/$(database)/documents/users/$(authMap().userId)).data;
-      return 'permissions' in userData
-        && userData.permissions is list
-        && ('mrp' in userData.permissions || '*' in userData.permissions);
+    function isOrderReviewManagerFromMap(m) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isOrderReviewManagerFromPair(m, get(uPath).data);
+    }
+
+    function isOrderReviewManager() {
+      return isBootstrapAdmin()
+        || (hasAuthMap() && isTokenActive() && isOrderReviewManagerFromMap(authMap()));
+    }
+
+    function userHasCustomWoodMrpPerm(u) {
+      return 'permissions' in u
+        && u.permissions is list
+        && ('mrp' in u.permissions || '*' in u.permissions);
+    }
+
+    function isWoodOperatorFromPair(m, u) {
+      return isActiveHardwareUser(u)
+        && (
+          isSuperAdminDocs(m, u)
+          || (m.role in ['admin', 'super_admin', 'wood_tab_manager'] && u.role in ['admin', 'super_admin', 'wood_tab_manager'])
+          || userHasCustomWoodMrpPerm(u)
+        );
+    }
+
+    function isWoodOperatorFromMap(m) {
+      let uPath = path('/databases/' + database + '/documents/users/' + m.userId);
+      return isValidActiveMap(m)
+        && exists(uPath)
+        && isWoodOperatorFromPair(m, get(uPath).data);
     }
 
     function isWoodOperator() {
-      return isAdmin()
-        || isVerifiedHardwareSuperAdmin()
-        || (
-          isActiveHardwareStaff()
-          && (
-            (
-              authMap().role in ['admin', 'super_admin', 'wood_tab_manager']
-              && get(/databases/$(database)/documents/users/$(authMap().userId)).data.role in ['admin', 'super_admin', 'wood_tab_manager']
-            )
-            || hasCustomWoodMrpPermission()
-          )
-        );
+      return isBootstrapAdmin()
+        || (hasAuthMap() && isTokenActive() && (
+          isActiveMapWithRole(authMap(), ['admin', 'super_admin'])
+          || isWoodOperatorFromMap(authMap())
+        ));
     }
 
     function hardwareItemAllowedKeys() {
@@ -736,20 +1384,9 @@ service cloud.firestore {
 
     function isValidHardwarePermissionMap(perms) {
       return perms is map
+        && perms.size() == 28
         && perms.keys().hasAll(hardwarePermissionMapKeys())
-        && perms.keys().hasOnly(hardwarePermissionMapKeys())
-        && perms['dashboard.view'] is bool
-        && perms['items.view'] is bool && perms['items.manage'] is bool && perms['items.archive'] is bool && perms['items.migrate_legacy'] is bool
-        && perms['suppliers.view'] is bool && perms['suppliers.manage'] is bool
-        && perms['purchases.view'] is bool && perms['purchases.create'] is bool && perms['purchases.reverse'] is bool
-        && perms['issues.view'] is bool && perms['issues.create'] is bool && perms['issues.override_negative'] is bool
-        && perms['jobs.view'] is bool && perms['jobs.manage'] is bool && perms['jobs.complete'] is bool && perms['jobs.reopen'] is bool
-        && perms['returns.view'] is bool && perms['returns.create'] is bool
-        && perms['adjustments.view'] is bool && perms['adjustments.create'] is bool
-        && perms['ledger.view'] is bool && perms['reports.view'] is bool && perms['reports.export'] is bool
-        && perms['reversals.execute'] is bool
-        && perms['staff.view'] is bool && perms['staff.manage'] is bool
-        && perms['permissions.manage'] is bool;
+        && perms.values().removeAll([true, false]).size() == 0;
     }
 
     function isValidHardwarePermissionProfile(data, userId) {
@@ -769,7 +1406,6 @@ service cloud.firestore {
         && data.version is int && data.version >= 1
         && data.updated_at is string && data.updated_at.size() <= 64
         && (!('updated_at_server' in data) || data.updated_at_server == request.time)
-        && data.updated_by == authMap().userId
         && data.updated_by_auth_uid == request.auth.uid
         && data.updated_by_name is string && data.updated_by_name.size() >= 1 && data.updated_by_name.size() <= 120
         && data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 500;
@@ -1560,6 +2196,16 @@ service cloud.firestore {
       allow delete: if isValidId(loginIdHash) && isAdmin();
     }
 
+    // 3C. Server-Only Password Credentials (/userCredentials/{userId}) - Deny All Client Access
+    match /userCredentials/{userId} {
+      allow read, write: if false;
+    }
+
+    // 3D. Server-Only Auth Rate Limits (/authRateLimits/{limitKey}) - Deny All Client Access
+    match /authRateLimits/{limitKey} {
+      allow read, write: if false;
+    }
+
     // 4. Non-PII Hashed Email Activation Invites (/operatorInvites/{inviteId})
     match /operatorInvites/{inviteId} {
       allow get: if isValidId(inviteId);
@@ -1584,7 +2230,7 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (
         isAdmin()
         || isVerifiedStaff()
-        || (isSignedIn() && (existing().auth_uid == request.auth.uid || existing().email == request.auth.token.email))
+        || (isSignedIn() && (existing().auth_uid == request.auth.uid || existing().email == request.auth.token.get('email', null)))
       );
       allow list: if isAdmin() || isVerifiedStaff() || (isSignedIn() && resource.data.id == staffUserId());
       allow create: if isValidId(userId) && isAdmin() && isValidUserDoc(incoming());
@@ -1594,7 +2240,7 @@ service cloud.firestore {
           isAdmin()
           || (
             isSignedIn()
-            && (existing().auth_uid == request.auth.uid || existing().email == request.auth.token.email)
+            && (existing().auth_uid == request.auth.uid || existing().email == request.auth.token.get('email', null))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'auth_uid', 'google_linked', 'password_configured', 'activation_status', 'last_seen'
             ])
@@ -1641,40 +2287,7 @@ service cloud.firestore {
         && incoming().id == jobId
         && (!('id' in existing()) || incoming().id == existing().id)
         && (!('created_at' in existing()) || !(existing().created_at is string) || incoming().created_at == existing().created_at)
-        && (
-          isAdmin()
-          || (
-            isCNCManager()
-            && !incoming().diff(existing()).affectedKeys().hasAny([
-              'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
-              'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
-              'status_correction_reason', 'status_corrected_by', 'status_corrected_at'
-            ])
-            && !(
-              existing().keys().hasAny(['billing_status'])
-              && existing().billing_status in ['invoiced', 'partially_paid', 'paid']
-              && incoming().diff(existing()).affectedKeys().hasAny(['amount'])
-            )
-            && !(existing().get('status', '') == 'Completed' && incoming().status != 'Completed')
-          )
-          || (
-            isActiveOperator()
-            && ('operator_id' in existing())
-            && existing().operator_id == staffUserId()
-            && incoming().operator_id == staffUserId()
-            && !(existing().get('status', '') == 'Completed' && incoming().status != 'Completed')
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'job_date', 'article_no', 'job_number', 'customer_name', 'jobName', 'job_type', 'machine_name',
-              'tool_id', 'tool_name', 'material',
-              'design_time_minutes', 'design_time_value', 'design_time_unit',
-              'completion_time_minutes', 'completion_time_value', 'completion_time_unit',
-              'run_time_minutes', 'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
-              'status', 'notes', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
-              'program_files_count', 'design_file', 'design_file_url', 'design_file_name',
-              'design_file_size', 'design_file_uploaded_at', 'image_url', 'job_images', 'completed_at', 'completion_date', 'updated_at'
-            ])
-          )
-        );
+        && isCncJobUpdateAllowed(incoming(), existing());
       allow delete: if isValidId(jobId) && isCNCManager();
 
       match /programFiles/{fileId} {
@@ -1790,59 +2403,7 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'OPENING';
       allow update: if isValidId(itemId)
         && isValidHardwareItemUpdate(incoming(), itemId)
-        && (
-          // Action 1: Metadata edit (items.manage) — stock & valuation fields strictly frozen
-          (
-            hasHardwareCap('items.manage')
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'category', 'item_code', 'item_code_normalized', 'brand',
-              'unit', 'low_threshold', 'supplier', 'default_supplier_id',
-              'updated_at', 'updated_by'
-            ])
-          )
-          // Action 2: Soft archive (items.archive) — stock & valuation fields strictly frozen
-          || (
-            hasHardwareCap('items.archive')
-            && incoming().is_archived == true
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'is_archived', 'archived_at', 'archived_by', 'archive_reason',
-              'updated_at', 'updated_by'
-            ])
-          )
-          // Action 3: Atomic Ledger-Backed Stock / Valuation / Opening Migration update
-          // Preserves `reserved_stock` invariant (blocks direct Legacy BOM stock/reserved tampering)
-          || (
-            incoming().reserved_stock == existing().get('reserved_stock', 0)
-            && incoming().ledger_sequence >= existing().get('ledger_sequence', 0) + 1
-            && ('last_ledger_tx_id' in incoming())
-            && isValidId(incoming().last_ledger_tx_id)
-            && incoming().last_ledger_tx_id != existing().get('last_ledger_tx_id', '')
-            && !exists(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id))
-            && existsAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id))
-            && getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.item_id == itemId
-            && getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.ledger_sequence == incoming().ledger_sequence
-            && getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.stock_after == incoming().available_stock
-            && (
-              (getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'OPENING' && hasHardwareCap('items.migrate_legacy'))
-              || (getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'PURCHASE' && hasHardwareCap('purchases.create'))
-              || (
-                getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'ISSUE'
-                && hasHardwareCap('issues.create')
-                && (incoming().available_stock >= 0 || hasHardwareCap('issues.override_negative'))
-              )
-              || (getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'RETURN' && hasHardwareCap('returns.create'))
-              || (getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'ADJUSTMENT' && hasHardwareCap('adjustments.create'))
-              || (
-                getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'REVERSAL'
-                && hasHardwareCap('reversals.execute')
-                && (
-                  getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id)).data.reversed_tx_type != 'PURCHASE'
-                  || hasHardwareCap('purchases.reverse')
-                )
-              )
-            )
-          )
-        );
+        && isHardwareItemUpdateAllowed(itemId, incoming(), existing());
       allow delete: if isValidId(itemId) && isVerifiedHardwareSuperAdmin();
     }
 
@@ -1877,36 +2438,16 @@ service cloud.firestore {
     }
 
     match /mrp_hardware_ledger/{txId} {
-      allow get: if isValidId(txId) && (
-        hasHardwareCap('ledger.view')
-        || (
-          resource == null
-          && (
-            hasHardwareCap('purchases.create') || hasHardwareCap('issues.create')
-            || hasHardwareCap('returns.create') || hasHardwareCap('adjustments.create')
-            || hasHardwareCap('reversals.execute') || hasHardwareCap('items.migrate_legacy')
-            || hasHardwareCap('purchases.reverse')
-          )
-        )
-        || (
-          resource != null && (
-            ((hasHardwareCap('purchases.view') || hasHardwareCap('reports.view') || hasHardwareCap('purchases.reverse')) && (existing().tx_type == 'PURCHASE' || (existing().tx_type == 'REVERSAL' && existing().get('reversed_tx_type', '') == 'PURCHASE')))
-            || ((hasHardwareCap('issues.view') || hasHardwareCap('returns.create')) && (existing().tx_type == 'ISSUE' || (existing().tx_type == 'REVERSAL' && existing().get('reversed_tx_type', '') == 'ISSUE')))
-            || (hasHardwareCap('returns.view') && (existing().tx_type == 'RETURN' || (existing().tx_type == 'REVERSAL' && existing().get('reversed_tx_type', '') == 'RETURN')))
-            || (hasHardwareCap('adjustments.view') && (existing().tx_type == 'ADJUSTMENT' || (existing().tx_type == 'REVERSAL' && existing().get('reversed_tx_type', '') == 'ADJUSTMENT')))
-            || (hasHardwareCap('jobs.view') && ('job_id' in existing()) && existing().job_id is string && existing().job_id.size() > 0)
-            || hasHardwareCap('reversals.execute')
-          )
-        )
-      );
-      allow list: if hasHardwareCap('ledger.view')
-        || ((hasHardwareCap('purchases.view') || hasHardwareCap('reports.view') || hasHardwareCap('purchases.create')) && (resource.data.tx_type == 'PURCHASE' || (resource.data.tx_type == 'REVERSAL' && resource.data.get('reversed_tx_type', '') == 'PURCHASE')))
-        || (hasHardwareCap('issues.view') && (resource.data.tx_type == 'ISSUE' || (resource.data.tx_type == 'REVERSAL' && resource.data.get('reversed_tx_type', '') == 'ISSUE')))
-        || (hasHardwareCap('returns.view') && (resource.data.tx_type == 'RETURN' || (resource.data.tx_type == 'REVERSAL' && resource.data.get('reversed_tx_type', '') == 'RETURN')))
-        || (hasHardwareCap('adjustments.view') && (resource.data.tx_type == 'ADJUSTMENT' || (resource.data.tx_type == 'REVERSAL' && resource.data.get('reversed_tx_type', '') == 'ADJUSTMENT')))
-        || (hasHardwareCap('jobs.view') && ('job_id' in resource.data) && resource.data.job_id is string && resource.data.job_id.size() > 0);
+      allow get: if isValidId(txId)
+        && hasAuthMap()
+        && isTokenActive()
+        && isLedgerGetAllowedForMap(authMap(), resource != null, resource != null ? existing() : {});
+      allow list: if hasAuthMap()
+        && isTokenActive()
+        && isLedgerListAllowedForMap(authMap(), resource.data);
       allow create: if isValidId(txId)
         && isValidHardwareLedgerTx(incoming(), txId)
+        && isLedgerCreateAllowed(incoming())
         && existsAfter(/databases/$(database)/documents/mrp_hardware/$(incoming().item_id))
         && (
           (
@@ -1923,16 +2464,13 @@ service cloud.firestore {
           )
         )
         && (
-          (incoming().tx_type == 'OPENING' && (hasHardwareCap('items.manage') || hasHardwareCap('items.migrate_legacy')))
-          || (incoming().tx_type == 'PURCHASE' && hasHardwareCap('purchases.create'))
+          incoming().tx_type in ['OPENING', 'PURCHASE']
           || (
             incoming().tx_type == 'ISSUE'
-            && hasHardwareCap('issues.create')
             && (
               incoming().stock_after >= 0
               || (
-                hasHardwareCap('issues.override_negative')
-                && incoming().get('negative_stock_override', false) == true
+                incoming().get('negative_stock_override', false) == true
                 && incoming().get('override_reason', '') is string
                 && incoming().get('override_reason', '').size() >= 3
               )
@@ -1940,7 +2478,6 @@ service cloud.firestore {
           )
           || (
             incoming().tx_type == 'RETURN'
-            && hasHardwareCap('returns.create')
             && incoming().get('reason', '') is string && incoming().get('reason', '').size() >= 3
             && ('original_issue_tx_id' in incoming())
             && isValidId(incoming().original_issue_tx_id)
@@ -1948,17 +2485,14 @@ service cloud.firestore {
           )
           || (
             incoming().tx_type == 'ADJUSTMENT'
-            && hasHardwareCap('adjustments.create')
             && incoming().get('reason', '') is string && incoming().get('reason', '').size() >= 3
           )
           || (
             incoming().tx_type == 'REVERSAL'
-            && hasHardwareCap('reversals.execute')
             && incoming().get('reversal_reason', '') is string && incoming().get('reversal_reason', '').size() >= 3
             && ('reversed_tx_id' in incoming())
             && isValidId(incoming().reversed_tx_id)
             && exists(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().reversed_tx_id))
-            && (incoming().get('reversed_tx_type', '') != 'PURCHASE' || hasHardwareCap('purchases.reverse'))
           )
         );
       allow update, delete: if false;
@@ -2055,49 +2589,7 @@ service cloud.firestore {
         && incoming().order_id == existing().order_id
         && incoming().created_at == existing().created_at
         && incoming().created_by == existing().created_by
-        && (
-          (
-            hasHardwareCap('jobs.complete')
-            && existing().status == 'Active'
-            && incoming().status == 'Completed'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'completed_at', 'completed_by', 'updated_at', 'updated_by'
-            ])
-          )
-          || (
-            hasHardwareCap('jobs.reopen')
-            && existing().status == 'Completed'
-            && incoming().status == 'Active'
-            && incoming().get('reopen_reason', '') is string
-            && incoming().get('reopen_reason', '').size() >= 3
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'reopened_at', 'reopened_by', 'reopen_reason', 'updated_at', 'updated_by'
-            ])
-          )
-          || (
-            (hasHardwareCap('issues.create') || hasHardwareCap('returns.create') || hasHardwareCap('reversals.execute'))
-            && incoming().status == existing().status
-            && ('last_ledger_tx_id' in incoming())
-            && isValidId(incoming().last_ledger_tx_id)
-            && existsAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_ledger_tx_id))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'issued_qty_total', 'returned_qty_total', 'net_qty_total',
-              'issued_cost_total', 'returned_cost_total', 'net_hardware_cost',
-              'last_ledger_tx_id', 'updated_at', 'updated_by'
-            ])
-          )
-          || (
-            isOrderReviewManager()
-            && incoming().review_required == true
-            && incoming().get('review_reason', '') is string
-            && incoming().get('review_reason', '').size() >= 3
-            && incoming().get('review_reason', '').size() <= 400
-            && isVerifiedActorUserId(incoming().updated_by)
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'review_required', 'review_reason', 'updated_at', 'updated_by'
-            ])
-          )
-        );
+        && isHardwareJobUpdateAllowed(incoming(), existing());
       allow delete: if false;
     }
 
@@ -2150,36 +2642,13 @@ service cloud.firestore {
       );
       allow list: if hasHardwareCap('permissions.manage');
       allow create: if isValidId(userId)
-        && hasHardwareCap('permissions.manage')
         && isValidHardwarePermissionProfile(incoming(), userId)
         && incoming().version == 1
-        && exists(/databases/$(database)/documents/users/$(userId))
-        && !isTargetUserSuperAdmin(userId)
-        && (incoming().status == 'REVOKED' || isTargetUserActive(userId))
-        && (
-          isVerifiedHardwareSuperAdmin()
-          || (
-            userId != authMap().userId
-            && isDelegatedPermissionMutationWithinScope({}, incoming().permissions)
-          )
-        );
+        && isPermDocMutationAllowed(userId, incoming(), false, {});
       allow update: if isValidId(userId)
-        && hasHardwareCap('permissions.manage')
         && isValidHardwarePermissionProfile(incoming(), userId)
         && incoming().version == existing().version + 1
-        && exists(/databases/$(database)/documents/users/$(userId))
-        && !isTargetUserSuperAdmin(userId)
-        && (incoming().status == 'REVOKED' || isTargetUserActive(userId))
-        && (
-          isVerifiedHardwareSuperAdmin()
-          || (
-            userId != authMap().userId
-            && isDelegatedPermissionMutationWithinScope(
-              existing().status == 'ACTIVE' ? existing().permissions : {},
-              incoming().permissions
-            )
-          )
-        );
+        && isPermDocMutationAllowed(userId, incoming(), true, existing());
       allow delete: if false;
     }
 
@@ -2207,48 +2676,7 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'OPENING';
       allow update: if isValidId(itemId)
         && isValidWoodItemUpdate(incoming(), itemId)
-        && (
-          // Action 1: Metadata edit (stock, reserved, valuation & ledger fields strictly frozen)
-          (
-            isWoodOperator()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'category', 'item_code', 'item_code_normalized', 'brand',
-              'thickness', 'size_spec', 'grade', 'unit', 'low_threshold',
-              'supplier', 'default_supplier_id', 'updated_at', 'updated_by'
-            ])
-          )
-          // Action 2: Soft archive / restore (stock & valuation frozen; active reservations protected)
-          || (
-            isWoodOperator()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'is_archived', 'archived_at', 'archived_by', 'archive_reason',
-              'updated_at', 'updated_by'
-            ])
-            && (incoming().is_archived == false || existing().get('reserved_stock', 0) == 0)
-          )
-          // Action 3: Atomic Ledger-Backed Stock / Reservation / Valuation / Opening Migration update
-          || (
-            incoming().ledger_sequence >= existing().get('ledger_sequence', 0) + 1
-            && ('last_ledger_tx_id' in incoming())
-            && isValidId(incoming().last_ledger_tx_id)
-            && incoming().last_ledger_tx_id != existing().get('last_ledger_tx_id', '')
-            && !exists(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id))
-            && existsAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id))
-            && getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id)).data.item_id == itemId
-            && getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id)).data.ledger_sequence == incoming().ledger_sequence
-            && getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id)).data.stock_after == incoming().available_stock
-            && (
-              (
-                getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id)).data.tx_type in ['OPENING', 'PURCHASE', 'RESERVE', 'RELEASE', 'CONSUMPTION', 'RETURN', 'ADJUSTMENT']
-                && isWoodOperator()
-              )
-              || (
-                getAfter(/databases/$(database)/documents/mrp_wood_ledger/$(incoming().last_ledger_tx_id)).data.tx_type == 'REVERSAL'
-                && isAdmin()
-              )
-            )
-          )
-        );
+        && isWoodItemUpdateAllowed(itemId, incoming(), existing());
       allow delete: if isValidId(itemId) && isAdmin();
     }
 
@@ -2349,21 +2777,7 @@ service cloud.firestore {
         );
       allow update: if isValidId(projectId)
         && isValidProjectBom(incoming(), projectId)
-        && (
-          isWoodOperator()
-          || (
-            (hasHardwareCap('issues.create') || hasHardwareCap('returns.create'))
-            && ('last_hw_tx_id' in incoming())
-            && isValidId(incoming().last_hw_tx_id)
-            && !exists(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_hw_tx_id))
-            && existsAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_hw_tx_id))
-            && getAfter(/databases/$(database)/documents/mrp_hardware_ledger/$(incoming().last_hw_tx_id)).data.tx_type in ['ISSUE', 'RETURN']
-            && incoming().items.size() == existing().items.size()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'items', 'last_hw_tx_id', 'updated_at', 'updated_by'
-            ])
-          )
-        );
+        && isProjectBomUpdateAllowed(incoming(), existing());
       allow delete: if isValidId(projectId) && isAdmin();
     }
 

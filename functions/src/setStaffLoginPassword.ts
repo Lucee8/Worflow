@@ -13,9 +13,29 @@ import {
   normalizeLoginId,
   toInternalStaffAuthEmail,
 } from './loginIdUtils.js';
+import {
+  buildStaffCustomClaims,
+  hashPasswordScrypt,
+  mergeStaffCustomClaims,
+  validatePasswordPolicy,
+} from './passwordCredentials.js';
 
 const VALID_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OWNER_USER_ID = 'user_lucee_gmail';
+const ALLOWED_ROLES = new Set([
+  'super_admin',
+  'admin',
+  'manager',
+  'wood_tab_manager',
+  'cnc_workshop',
+  'cnc_operator',
+  'carpenter',
+  'polish_person',
+  'qc_staff',
+  'cnc_manager',
+]);
+const ALLOWED_STATUSES = new Set(['ACTIVE', 'INACTIVE', 'SUSPENDED', 'LOCKED']);
 
 export type StaffPasswordAdminErrorCode =
   | 'unauthenticated'
@@ -65,9 +85,21 @@ export interface StaffPasswordCollectionRef extends StaffPasswordQueryRef {
   doc(id: string): StaffPasswordDocRef;
 }
 
+export interface StaffPasswordTransactionLike {
+  get(ref: StaffPasswordDocRef): Promise<StaffPasswordDocSnapshot>;
+  set(
+    ref: StaffPasswordDocRef,
+    data: Record<string, unknown>,
+    options?: { merge?: boolean }
+  ): unknown;
+  update(ref: StaffPasswordDocRef, data: Record<string, unknown>): unknown;
+  delete?(ref: StaffPasswordDocRef): unknown;
+}
+
 export interface StaffPasswordFirestoreLike {
   collection(path: string): StaffPasswordCollectionRef;
   doc(path: string): StaffPasswordDocRef;
+  runTransaction?<T>(fn: (tx: StaffPasswordTransactionLike) => Promise<T>): Promise<T>;
 }
 
 export interface StaffPasswordAuthProviderInfo {
@@ -81,6 +113,7 @@ export interface StaffPasswordAuthUserRecord {
   emailVerified: boolean;
   disabled: boolean;
   displayName?: string;
+  customClaims?: Record<string, unknown>;
   providerData: StaffPasswordAuthProviderInfo[];
 }
 
@@ -93,16 +126,29 @@ export interface StaffPasswordAuthAdminLike {
   ): Promise<StaffPasswordAuthUserRecord>;
   createUser(properties: {
     email: string;
-    password: string;
+    password?: string;
     displayName?: string;
     disabled: boolean;
   }): Promise<StaffPasswordAuthUserRecord>;
+  setCustomUserClaims?(uid: string, claims: Record<string, unknown> | null): Promise<void>;
+  revokeRefreshTokens?(uid: string): Promise<void>;
 }
 
 export interface SetStaffLoginPasswordDeps {
   db: StaffPasswordFirestoreLike;
   auth: StaffPasswordAuthAdminLike;
+  serverTimestamp?: () => unknown;
   nowMs?: () => number;
+}
+
+export interface SetStaffLoginPasswordRequest {
+  userId?: unknown;
+  loginId?: unknown;
+  newPassword?: unknown;
+  mustChangePassword?: unknown;
+  role?: unknown;
+  status?: unknown;
+  isActive?: unknown;
 }
 
 export interface SetStaffLoginPasswordResult {
@@ -111,8 +157,13 @@ export interface SetStaffLoginPasswordResult {
   uid: string;
   email: string;
   loginId?: string;
+  role: string;
+  status: string;
+  mustChangePassword: boolean;
   action: 'updated_existing_uid' | 'created_new_uid';
   preservedGoogleProvider: boolean;
+  sessionsRevoked: boolean;
+  claimsSynced: boolean;
 }
 
 function sha256Hex(value: string): string {
@@ -141,9 +192,14 @@ function generateAuditId(): string {
 }
 
 async function recordAudit(
-  deps: SetStaffPasswordDepsLite,
+  deps: Pick<SetStaffLoginPasswordDeps, 'db' | 'nowMs' | 'serverTimestamp'>,
   entry: {
-    eventType: string;
+    eventType:
+      | 'PASSWORD_RESET'
+      | 'ACCOUNT_DEACTIVATED'
+      | 'ACCOUNT_ACTIVATED'
+      | 'ACCESS_DENIED'
+      | 'SENSITIVE_ACTION';
     userId?: string;
     userEmail?: string;
     userRole?: string;
@@ -162,22 +218,43 @@ async function recordAudit(
     ...(entry.targetResource ? { target_resource: entry.targetResource.slice(0, 128) } : {}),
     details: entry.details.slice(0, 1000),
     timestamp: nowIso,
+    ...(deps.serverTimestamp ? { created_at_server: deps.serverTimestamp() } : {}),
   });
 }
 
-type SetStaffPasswordDepsLite = Pick<SetStaffLoginPasswordDeps, 'db' | 'nowMs'>;
+async function runWithOptionalTransaction<T>(
+  db: StaffPasswordFirestoreLike,
+  fn: (tx: StaffPasswordTransactionLike) => Promise<T>
+): Promise<T> {
+  if (typeof db.runTransaction === 'function') {
+    return db.runTransaction(fn);
+  }
+  const fallbackTx: StaffPasswordTransactionLike = {
+    get: (ref) => ref.get(),
+    set: (ref, data, options) => ref.set(data, options),
+    update: (ref, data) => ref.update(data),
+    delete: (ref) => (typeof ref.delete === 'function' ? ref.delete() : Promise.resolve()),
+  };
+  return fn(fallbackTx);
+}
 
-async function resolveVerifiedSuperAdminCaller(
-  authCtx: CallableAuthContext | null | undefined,
-  deps: SetStaffLoginPasswordDeps
-): Promise<{
+interface VerifiedAdminCaller {
   uid: string;
   userId: string;
   email: string;
-  role: 'super_admin';
-}> {
+  role: 'admin' | 'super_admin';
+  isVerifiedOwner: boolean;
+}
+
+async function resolveVerifiedCredentialCaller(
+  authCtx: CallableAuthContext | null | undefined,
+  deps: SetStaffLoginPasswordDeps
+): Promise<VerifiedAdminCaller> {
   if (!authCtx || !authCtx.uid || !VALID_DOC_ID_RE.test(authCtx.uid)) {
     throw new ServerStaffPasswordError('unauthenticated', 'Authentication is required.');
+  }
+  if (authCtx.token?.bhisezStaff === true && authCtx.token?.staffActive === false) {
+    throw new ServerStaffPasswordError('permission-denied', 'Caller staff session is inactive.');
   }
 
   const tokenEmail =
@@ -189,6 +266,7 @@ async function resolveVerifiedSuperAdminCaller(
   if (mapSnap.exists) {
     const mapData = mapSnap.data() || {};
     const mapStatus = String(mapData.status || '').toUpperCase();
+    const mapAuthUid = typeof mapData.auth_uid === 'string' ? mapData.auth_uid.trim() : '';
     const userId = typeof mapData.userId === 'string' ? mapData.userId.trim() : '';
     const mapEmail = typeof mapData.email === 'string' ? mapData.email.trim().toLowerCase() : '';
     const mapRole = normalizeRole(mapData.role);
@@ -197,6 +275,12 @@ async function resolveVerifiedSuperAdminCaller(
       throw new ServerStaffPasswordError(
         'permission-denied',
         'Caller account mapping is inactive or invalid.'
+      );
+    }
+    if (mapAuthUid && mapAuthUid !== authCtx.uid) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Caller auth UID does not match account mapping.'
       );
     }
     if (mapEmail && tokenEmail && mapEmail !== tokenEmail) {
@@ -212,9 +296,16 @@ async function resolveVerifiedSuperAdminCaller(
     const userRole = normalizeRole(userData.role);
     const userEmail =
       typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
+    const userAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
 
     if (userStatus !== 'ACTIVE' || userData.is_active === false) {
       throw new ServerStaffPasswordError('permission-denied', `Caller account is ${userStatus}.`);
+    }
+    if (userAuthUid && userAuthUid !== authCtx.uid) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Caller profile UID does not match session.'
+      );
     }
     if (userEmail && tokenEmail && userEmail !== tokenEmail) {
       throw new ServerStaffPasswordError(
@@ -223,20 +314,32 @@ async function resolveVerifiedSuperAdminCaller(
       );
     }
 
-    const isSuperAdmin =
-      isVerifiedOwner || (mapRole === 'super_admin' && userRole === 'super_admin');
+    if (mapRole && userRole && mapRole !== userRole && !(isVerifiedOwner && ['admin', 'super_admin'].includes(userRole))) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Caller role mismatch between auth mapping and staff profile.'
+      );
+    }
 
-    if (!isSuperAdmin) {
+    const effectiveRole = isVerifiedOwner
+      ? 'super_admin'
+      : userRole === 'super_admin' && mapRole === 'super_admin'
+      ? 'super_admin'
+      : userRole === 'admin' && (!mapRole || mapRole === 'admin')
+      ? 'admin'
+      : null;
+
+    if (!effectiveRole) {
       await recordAudit(deps, {
         eventType: 'ACCESS_DENIED',
         userId,
         userEmail: userEmail || tokenEmail,
         userRole: userRole || mapRole || 'unknown',
-        details: 'Unauthorized attempt to set/reset staff login credentials (Super Admin required).',
+        details: 'Unauthorized attempt to manage staff credentials (Admin or Super Admin required).',
       });
       throw new ServerStaffPasswordError(
         'permission-denied',
-        'Only an active Super Admin can manage staff Login IDs or passwords.'
+        'Only an active Admin or Super Admin can manage staff Login IDs or passwords.'
       );
     }
 
@@ -244,16 +347,18 @@ async function resolveVerifiedSuperAdminCaller(
       uid: authCtx.uid,
       userId,
       email: userEmail || tokenEmail,
-      role: 'super_admin',
+      role: effectiveRole,
+      isVerifiedOwner,
     };
   }
 
   if (isVerifiedOwner) {
     return {
       uid: authCtx.uid,
-      userId: 'user_lucee_gmail',
+      userId: OWNER_USER_ID,
       email: OWNER_ACCOUNT_EMAIL,
       role: 'super_admin',
+      isVerifiedOwner: true,
     };
   }
 
@@ -261,11 +366,11 @@ async function resolveVerifiedSuperAdminCaller(
     eventType: 'ACCESS_DENIED',
     userId: authCtx.uid,
     userEmail: tokenEmail || undefined,
-    details: 'Unmapped or non-Super-Admin account attempted to set/reset staff login credentials.',
+    details: 'Unmapped account attempted to manage staff login credentials.',
   });
   throw new ServerStaffPasswordError(
     'permission-denied',
-    'Only an active Super Admin can manage staff Login IDs or passwords.'
+    'Only an active Admin or Super Admin can manage staff Login IDs or passwords.'
   );
 }
 
@@ -302,25 +407,35 @@ async function assertLoginIdIsUnique(
 }
 
 /**
- * Super Admin ONLY endpoint to manage a staff member's Login ID and Firebase Auth password.
- * - Never stores plaintext passwords in Firestore, audit logs, or metadata.
- * - Enforces unique Login IDs across `/userLoginIds` and `/users`.
- * - Preserves existing Firebase Auth UIDs and existing Auth emails/providers.
- * - Allows provisioning new staff via Login ID without requiring a Gmail address.
+ * Server-authorized endpoint for Admins and Super Admins to manage staff Login IDs,
+ * server-side scrypt password credentials, account status, and role synchronization.
+ *
+ * Security guarantees:
+ * - Preserves existing Firebase Auth UIDs strictly (never orphans or recreates existing Auth users).
+ * - Stores versioned scrypt password verifiers ONLY in server-only `/userCredentials/{userId}`.
+ * - Never stores plaintext passwords or returns password hashes/salts.
+ * - Enforces strict Admin vs Super Admin boundaries (Admins cannot touch Super Admin/owner accounts,
+ *   cannot promote to Super Admin, and cannot modify/deactivate their own privileged role/status).
+ * - Safely renames `/userLoginIds/{sha256(loginId)}` by writing the new index BEFORE deleting the old one.
+ * - Synchronizes Firebase Auth custom claims (preserving unrelated claims) and revokes refresh tokens
+ *   on password resets, deactivation, and security-sensitive credential changes.
  */
 export async function executeSetStaffLoginPassword(
   authCtx: CallableAuthContext | null | undefined,
-  rawData: { userId?: unknown; loginId?: unknown; newPassword?: unknown } | null | undefined,
+  rawData: SetStaffLoginPasswordRequest | null | undefined,
   deps: SetStaffLoginPasswordDeps
 ): Promise<SetStaffLoginPasswordResult> {
-  const caller = await resolveVerifiedSuperAdminCaller(authCtx, deps);
+  const caller = await resolveVerifiedCredentialCaller(authCtx, deps);
 
   const targetUserId = typeof rawData?.userId === 'string' ? rawData.userId.trim() : '';
   if (!targetUserId || !VALID_DOC_ID_RE.test(targetUserId)) {
     throw new ServerStaffPasswordError('invalid-argument', 'A valid staff user ID is required.');
   }
 
-  const hasLoginIdParam = rawData?.loginId !== undefined && rawData?.loginId !== null && String(rawData.loginId).trim() !== '';
+  const hasLoginIdParam =
+    rawData?.loginId !== undefined &&
+    rawData?.loginId !== null &&
+    String(rawData.loginId).trim() !== '';
   const requestedLoginId = hasLoginIdParam ? normalizeLoginId(rawData?.loginId) : '';
   if (hasLoginIdParam && !isValidAssignedLoginId(requestedLoginId)) {
     throw new ServerStaffPasswordError(
@@ -332,17 +447,39 @@ export async function executeSetStaffLoginPassword(
   const hasNewPassword =
     typeof rawData?.newPassword === 'string' && rawData.newPassword.length > 0;
   const newPassword = typeof rawData?.newPassword === 'string' ? rawData.newPassword : '';
-  if (hasNewPassword && (newPassword.length < 8 || newPassword.length > 128 || !newPassword.trim())) {
-    throw new ServerStaffPasswordError(
-      'invalid-argument',
-      'Login password must be between 8 and 128 characters.'
-    );
+  if (hasNewPassword) {
+    const policy = validatePasswordPolicy(newPassword);
+    if (!policy.valid) {
+      throw new ServerStaffPasswordError(
+        'invalid-argument',
+        policy.error || 'Password does not meet security requirements.'
+      );
+    }
   }
 
-  if (!hasLoginIdParam && !hasNewPassword) {
+  const hasRoleParam =
+    rawData?.role !== undefined && rawData?.role !== null && String(rawData.role).trim() !== '';
+  const requestedRole = hasRoleParam ? normalizeRole(rawData?.role) : '';
+  if (hasRoleParam && !ALLOWED_ROLES.has(requestedRole)) {
+    throw new ServerStaffPasswordError('invalid-argument', 'Invalid staff role specified.');
+  }
+
+  const hasStatusParam =
+    rawData?.status !== undefined &&
+    rawData?.status !== null &&
+    String(rawData.status).trim() !== '';
+  const requestedStatus = hasStatusParam ? String(rawData?.status).trim().toUpperCase() : '';
+  if (hasStatusParam && !ALLOWED_STATUSES.has(requestedStatus)) {
+    throw new ServerStaffPasswordError('invalid-argument', 'Invalid account status specified.');
+  }
+
+  const hasIsActiveParam = typeof rawData?.isActive === 'boolean';
+  const requestedIsActive = hasIsActiveParam ? (rawData?.isActive as boolean) : undefined;
+
+  if (!hasLoginIdParam && !hasNewPassword && !hasRoleParam && !hasStatusParam && !hasIsActiveParam) {
     throw new ServerStaffPasswordError(
       'invalid-argument',
-      'Provide a Login ID or a new password (8 to 128 characters) to update.'
+      'Provide a Login ID, password, role, or status change to update.'
     );
   }
 
@@ -353,6 +490,90 @@ export async function executeSetStaffLoginPassword(
   }
 
   const targetData = targetSnap.data() || {};
+  const currentTargetRole = normalizeRole(targetData.role) || 'carpenter';
+  const currentTargetStatus = normalizeStatus(targetData);
+  const currentIsActive = targetData.is_active !== false && currentTargetStatus === 'ACTIVE';
+  const rawTargetEmail =
+    typeof targetData.email === 'string' ? targetData.email.trim().toLowerCase() : '';
+  const isTargetOwnerAccount =
+    targetUserId === OWNER_USER_ID || rawTargetEmail === OWNER_ACCOUNT_EMAIL;
+  const isTargetSuperAdmin = currentTargetRole === 'super_admin' || isTargetOwnerAccount;
+  const isSelf = caller.userId === targetUserId;
+
+  // Enforce strict Admin vs Super Admin authorization boundaries server-side
+  const effectiveRole = hasRoleParam ? requestedRole : currentTargetRole;
+  const roleChanged = effectiveRole !== currentTargetRole;
+
+  let effectiveStatus = currentTargetStatus;
+  if (hasStatusParam) {
+    effectiveStatus = requestedStatus;
+  } else if (hasIsActiveParam) {
+    effectiveStatus = requestedIsActive ? 'ACTIVE' : 'INACTIVE';
+  }
+  const effectiveIsActive =
+    hasIsActiveParam && !hasStatusParam
+      ? Boolean(requestedIsActive)
+      : effectiveStatus === 'ACTIVE';
+  const statusChanged =
+    effectiveStatus !== currentTargetStatus || effectiveIsActive !== currentIsActive;
+
+  if (caller.role === 'admin') {
+    if (isTargetSuperAdmin) {
+      await recordAudit(deps, {
+        eventType: 'ACCESS_DENIED',
+        userId: caller.userId,
+        userEmail: caller.email,
+        userRole: caller.role,
+        targetResource: targetUserId,
+        details: 'Admin attempted to modify a Super Admin or owner account.',
+      });
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Admins cannot modify Super Admin or owner accounts.'
+      );
+    }
+    if (hasRoleParam && requestedRole === 'super_admin') {
+      await recordAudit(deps, {
+        eventType: 'ACCESS_DENIED',
+        userId: caller.userId,
+        userEmail: caller.email,
+        userRole: caller.role,
+        targetResource: targetUserId,
+        details: 'Admin attempted to promote an account to Super Admin.',
+      });
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Only a Super Admin can assign the Super Admin role.'
+      );
+    }
+    if (isSelf && roleChanged) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Admins cannot modify their own role.'
+      );
+    }
+    if (isSelf && (!effectiveIsActive || effectiveStatus !== 'ACTIVE')) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'Admins cannot deactivate or lock their own account.'
+      );
+    }
+  } else {
+    // Even Super Admins cannot accidentally demote or deactivate the protected owner account or themselves
+    if (isTargetOwnerAccount && (!effectiveIsActive || effectiveStatus !== 'ACTIVE' || (hasRoleParam && requestedRole !== 'super_admin'))) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'The primary owner account cannot be deactivated or demoted.'
+      );
+    }
+    if (isSelf && (roleChanged || !effectiveIsActive || effectiveStatus !== 'ACTIVE')) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        'You cannot demote or deactivate your own active Super Admin account.'
+      );
+    }
+  }
+
   const previousLoginIdNorm = normalizeLoginId(
     targetData.login_id_normalized || targetData.login_id
   );
@@ -362,12 +583,10 @@ export async function executeSetStaffLoginPassword(
     await assertLoginIdIsUnique(deps.db, requestedLoginId, targetUserId);
   }
 
-  const rawTargetEmail =
-    typeof targetData.email === 'string' ? targetData.email.trim().toLowerCase() : '';
-  if (rawTargetEmail.endsWith('@example.com') && !hasLoginIdParam) {
+  if (rawTargetEmail.endsWith('@example.com') && !hasLoginIdParam && !effectiveLoginId) {
     throw new ServerStaffPasswordError(
       'failed-precondition',
-      'Placeholder @example.com emails cannot be provisioned in Firebase Auth.'
+      'Placeholder @example.com emails cannot be provisioned without a Login ID.'
     );
   }
 
@@ -383,7 +602,7 @@ export async function executeSetStaffLoginPassword(
     ? toInternalStaffAuthEmail(effectiveLoginId)
     : '';
 
-  if (!resolvedProvisionEmail) {
+  if (!resolvedProvisionEmail && !targetData.auth_uid) {
     throw new ServerStaffPasswordError(
       'failed-precondition',
       'Assign a Login ID or valid email address before provisioning login credentials.'
@@ -393,21 +612,18 @@ export async function executeSetStaffLoginPassword(
   const targetName =
     (typeof targetData.name === 'string' && targetData.name.trim()) ||
     effectiveLoginId ||
-    resolvedProvisionEmail;
-  const targetRole = normalizeRole(targetData.role) || 'carpenter';
-  const targetStatus = normalizeStatus(targetData);
-  const shouldDisableAuth = targetStatus !== 'ACTIVE' || targetData.is_active === false;
+    resolvedProvisionEmail ||
+    targetUserId;
+  const shouldDisableAuth = effectiveStatus !== 'ACTIVE' || !effectiveIsActive;
   const existingUserDocAuthUid =
     typeof targetData.auth_uid === 'string' ? targetData.auth_uid.trim() : '';
 
+  // FIX UID-ORPHANING BUG: Always preserve an existing Firebase Auth user matched by auth_uid,
+  // regardless of whether the user has a synthetic email or their Login ID is being renamed.
   let existingAuthUser: StaffPasswordAuthUserRecord | null = null;
-  if (existingUserDocAuthUid) {
+  if (existingUserDocAuthUid && VALID_DOC_ID_RE.test(existingUserDocAuthUid)) {
     try {
-      const byUid = await deps.auth.getUser(existingUserDocAuthUid);
-      const byUidEmail = (byUid.email || '').trim().toLowerCase();
-      if (!byUidEmail || byUidEmail === resolvedProvisionEmail || hasRealTargetEmail) {
-        existingAuthUser = byUid;
-      }
+      existingAuthUser = await deps.auth.getUser(existingUserDocAuthUid);
     } catch (err) {
       if (!isUserNotFoundAuthError(err)) {
         throw err;
@@ -415,7 +631,7 @@ export async function executeSetStaffLoginPassword(
     }
   }
 
-  if (!existingAuthUser) {
+  if (!existingAuthUser && resolvedProvisionEmail) {
     try {
       existingAuthUser = await deps.auth.getUserByEmail(resolvedProvisionEmail);
     } catch (err) {
@@ -425,7 +641,7 @@ export async function executeSetStaffLoginPassword(
     }
   }
 
-  if (!existingAuthUser && !hasNewPassword) {
+  if (!existingAuthUser && !hasNewPassword && !hasRoleParam && !hasStatusParam && !hasIsActiveParam) {
     throw new ServerStaffPasswordError(
       'invalid-argument',
       'Enter an initial login password (8 to 128 characters) to activate this Login ID.'
@@ -435,23 +651,23 @@ export async function executeSetStaffLoginPassword(
   const nowIso = new Date(deps.nowMs ? deps.nowMs() : Date.now()).toISOString();
   let finalAuthUser: StaffPasswordAuthUserRecord;
   let action: 'updated_existing_uid' | 'created_new_uid';
+  let needsExistingAuthUpdate = false;
 
   if (existingAuthUser) {
-    if (hasNewPassword) {
-      finalAuthUser = await deps.auth.updateUser(existingAuthUser.uid, {
-        password: newPassword,
-        disabled: shouldDisableAuth,
-      });
-    } else {
-      finalAuthUser = await deps.auth.updateUser(existingAuthUser.uid, {
-        disabled: shouldDisableAuth,
-      });
-    }
+    // Defer Auth updateUser until after the Firestore transaction commits so a rolled-back
+    // uniqueness/concurrency conflict cannot accidentally disable an existing account.
+    finalAuthUser = existingAuthUser;
+    needsExistingAuthUpdate = true;
     action = 'updated_existing_uid';
   } else {
+    if (!resolvedProvisionEmail) {
+      throw new ServerStaffPasswordError(
+        'failed-precondition',
+        'Assign a Login ID or valid email address before creating an authentication identity.'
+      );
+    }
     finalAuthUser = await deps.auth.createUser({
       email: resolvedProvisionEmail,
-      password: newPassword,
       displayName: targetName.slice(0, 120),
       disabled: shouldDisableAuth,
     });
@@ -462,26 +678,48 @@ export async function executeSetStaffLoginPassword(
     finalAuthUser.providerData.some((p) => p.providerId === 'google.com') ||
     Boolean(targetData.google_linked);
 
-  // Update unique /userLoginIds index atomically when Login ID is assigned or changed
-  if (hasLoginIdParam) {
-    if (previousLoginIdNorm && previousLoginIdNorm !== requestedLoginId) {
-      const oldIndexRef = deps.db.doc(`userLoginIds/${sha256Hex(previousLoginIdNorm)}`);
-      if (typeof oldIndexRef.delete === 'function') {
-        await oldIndexRef.delete().catch(() => {});
-      }
-    }
-    const newHash = sha256Hex(requestedLoginId);
-    await deps.db.doc(`userLoginIds/${newHash}`).set(
-      {
-        login_id_hash: newHash,
-        login_id_normalized: requestedLoginId,
-        userId: targetUserId,
-        auth_uid: finalAuthUser.uid,
-        updated_at: nowIso,
-      },
-      { merge: true }
-    );
-  }
+  const authMapEmail = (
+    hasRealTargetEmail
+      ? rawTargetEmail
+      : finalAuthUser.email || resolvedProvisionEmail
+  )
+    .trim()
+    .toLowerCase();
+
+  // Compute versioned scrypt credential BEFORE entering the transaction so CPU work stays outside tx.
+  const credRef = deps.db.doc(`userCredentials/${targetUserId}`);
+  const existingCredSnap = await credRef.get();
+  const prevVersion =
+    existingCredSnap.exists &&
+    typeof existingCredSnap.data()?.password_version === 'number'
+      ? (existingCredSnap.data()?.password_version as number)
+      : 0;
+
+  const mustChangePassword =
+    hasNewPassword
+      ? rawData?.mustChangePassword === false
+        ? false
+        : true
+      : Boolean(
+          existingCredSnap.exists
+            ? existingCredSnap.data()?.must_change_password
+            : targetData.must_change_password
+        );
+
+  const newCredentialRecord = hasNewPassword
+    ? await hashPasswordScrypt(newPassword, {
+        mustChangePassword,
+        passwordVersion: prevVersion + 1,
+        updatedAt: nowIso,
+        updatedBy: caller.userId,
+      })
+    : null;
+
+  const newLoginHash = hasLoginIdParam ? sha256Hex(requestedLoginId) : '';
+  const oldLoginHash =
+    hasLoginIdParam && previousLoginIdNorm && previousLoginIdNorm !== requestedLoginId
+      ? sha256Hex(previousLoginIdNorm)
+      : '';
 
   const userUpdatePayload: Record<string, unknown> = {
     auth_uid: finalAuthUser.uid,
@@ -490,56 +728,174 @@ export async function executeSetStaffLoginPassword(
       ? { login_id: requestedLoginId, login_id_normalized: requestedLoginId }
       : {}),
     ...(hasNewPassword
-      ? { password_configured: true, activation_status: 'ACTIVE' }
+      ? {
+          password_configured: true,
+          must_change_password: mustChangePassword,
+          password_updated_at: nowIso,
+          activation_status: 'ACTIVE',
+        }
+      : {}),
+    ...(hasRoleParam ? { role: effectiveRole } : {}),
+    ...(hasStatusParam || hasIsActiveParam
+      ? { status: effectiveStatus, is_active: effectiveIsActive }
       : {}),
     ...(rawTargetEmail.endsWith('@example.com') || !rawTargetEmail
-      ? { email: resolvedProvisionEmail }
+      ? authMapEmail
+        ? { email: authMapEmail }
+        : {}
       : {}),
   };
 
-  await targetRef.update(userUpdatePayload);
+  const authMapPayload: Record<string, unknown> = {
+    auth_uid: finalAuthUser.uid,
+    userId: targetUserId,
+    ...(authMapEmail ? { email: authMapEmail } : {}),
+    ...(effectiveLoginId ? { login_id: effectiveLoginId } : {}),
+    name: targetName.slice(0, 120),
+    role: effectiveRole,
+    status: effectiveStatus,
+    updated_at: nowIso,
+  };
 
-  const authMapEmail = (hasRealTargetEmail ? rawTargetEmail : finalAuthUser.email || resolvedProvisionEmail)
-    .trim()
-    .toLowerCase();
+  // Transactional read-check-write:
+  // 1. Re-verify Login ID index ownership atomically to prevent concurrent duplicate assignment.
+  // 2. Re-verify password_version atomically to prevent overwriting a concurrent password update.
+  // 3. Write new login index, credential, user doc, and auth map atomically.
+  // 4. Delete old login index ONLY if still owned by targetUserId (inside the same transaction).
+  const newLoginIndexRef = newLoginHash ? deps.db.doc(`userLoginIds/${newLoginHash}`) : null;
+  const oldLoginIndexRef = oldLoginHash ? deps.db.doc(`userLoginIds/${oldLoginHash}`) : null;
 
-  await deps.db.doc(`userAuthMap/${finalAuthUser.uid}`).set(
-    {
-      auth_uid: finalAuthUser.uid,
-      userId: targetUserId,
-      email: authMapEmail,
-      ...(effectiveLoginId ? { login_id: effectiveLoginId } : {}),
-      name: targetName.slice(0, 120),
-      role: targetRole,
-      status: targetStatus,
-      updated_at: nowIso,
-    },
-    { merge: true }
-  );
+  await runWithOptionalTransaction(deps.db, async (tx) => {
+    const [txTargetSnap, txCredSnap, txNewIdxSnap, txOldIdxSnap] = await Promise.all([
+      tx.get(targetRef),
+      tx.get(credRef),
+      newLoginIndexRef ? tx.get(newLoginIndexRef) : Promise.resolve(null),
+      oldLoginIndexRef ? tx.get(oldLoginIndexRef) : Promise.resolve(null),
+    ]);
 
-  if (rawTargetEmail && !rawTargetEmail.endsWith('@example.com')) {
-    const inviteId = sha256Hex(rawTargetEmail);
-    const inviteRef = deps.db.doc(`operatorInvites/${inviteId}`);
-    const inviteSnap = await inviteRef.get();
-    if (inviteSnap.exists && hasNewPassword) {
-      await inviteRef.update({
-        password_configured: true,
-        updated_at: nowIso,
-      });
+    if (!txTargetSnap.exists) {
+      throw new ServerStaffPasswordError('not-found', `Staff user "${targetUserId}" not found.`);
     }
+
+    if (newLoginIndexRef && txNewIdxSnap && txNewIdxSnap.exists) {
+      const existingOwner = String(txNewIdxSnap.data()?.userId || '').trim();
+      if (existingOwner && existingOwner !== targetUserId) {
+        throw new ServerStaffPasswordError(
+          'already-exists',
+          `Login ID "${requestedLoginId}" is already assigned to another user.`
+        );
+      }
+    }
+
+    const txCredPrevVersion =
+      txCredSnap.exists && typeof txCredSnap.data()?.password_version === 'number'
+        ? (txCredSnap.data()?.password_version as number)
+        : 0;
+    if (newCredentialRecord && txCredPrevVersion !== prevVersion) {
+      throw new ServerStaffPasswordError(
+        'failed-precondition',
+        'Password credential was updated concurrently. Please retry.'
+      );
+    }
+
+    // All writes follow after all reads (required by Firestore transactions)
+    if (newLoginIndexRef) {
+      tx.set(
+        newLoginIndexRef,
+        {
+          login_id_hash: newLoginHash,
+          login_id_normalized: requestedLoginId,
+          userId: targetUserId,
+          auth_uid: finalAuthUser.uid,
+          updated_at: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    if (newCredentialRecord) {
+      tx.set(credRef, { ...newCredentialRecord });
+    }
+
+    tx.update(targetRef, userUpdatePayload);
+    tx.set(deps.db.doc(`userAuthMap/${finalAuthUser.uid}`), authMapPayload, { merge: true });
+
+    if (oldLoginIndexRef && txOldIdxSnap && txOldIdxSnap.exists) {
+      const oldOwner = String(txOldIdxSnap.data()?.userId || '').trim();
+      if (!oldOwner || oldOwner === targetUserId) {
+        if (typeof tx.delete === 'function') {
+          tx.delete(oldLoginIndexRef);
+        }
+      }
+    }
+  });
+
+  // Apply Auth disabled/displayName update strictly AFTER Firestore transaction commits
+  if (needsExistingAuthUpdate) {
+    finalAuthUser = await deps.auth.updateUser(finalAuthUser.uid, {
+      disabled: shouldDisableAuth,
+      displayName: finalAuthUser.displayName || targetName.slice(0, 120),
+    });
   }
 
-  await recordAudit(deps, {
-    eventType: 'SENSITIVE_ACTION',
-    userId: caller.userId,
-    userEmail: caller.email,
-    userRole: caller.role,
-    targetResource: targetUserId,
-    details:
-      action === 'updated_existing_uid'
-        ? `Super Admin updated credentials${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''} for ${targetName} on existing UID ${finalAuthUser.uid}.`
-        : `Super Admin created Firebase Auth credentials${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''} for ${targetName} and linked UID ${finalAuthUser.uid}.`,
-  });
+  // Synchronize Firebase Auth custom claims while preserving unrelated existing claims
+  let claimsSynced = false;
+  if (typeof deps.auth.setCustomUserClaims === 'function') {
+    const staffClaims = buildStaffCustomClaims({
+      role: effectiveRole,
+      userId: targetUserId,
+      active: !shouldDisableAuth,
+    });
+    const mergedClaims = mergeStaffCustomClaims(finalAuthUser.customClaims, staffClaims);
+    await deps.auth.setCustomUserClaims(finalAuthUser.uid, mergedClaims);
+    claimsSynced = true;
+  }
+
+  // Revoke refresh tokens on password reset, deactivation, or security-sensitive role/status changes
+  const shouldRevokeSessions =
+    hasNewPassword ||
+    (statusChanged && shouldDisableAuth) ||
+    roleChanged;
+
+  let sessionsRevoked = false;
+  if (shouldRevokeSessions && typeof deps.auth.revokeRefreshTokens === 'function') {
+    await deps.auth.revokeRefreshTokens(finalAuthUser.uid);
+    sessionsRevoked = true;
+  }
+
+  // Server-side audit logging (never logs passwords, hashes, or salts)
+  if (hasNewPassword) {
+    await recordAudit(deps, {
+      eventType: 'PASSWORD_RESET',
+      userId: caller.userId,
+      userEmail: caller.email,
+      userRole: caller.role,
+      targetResource: targetUserId,
+      details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} set/reset password${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''} for ${targetName} on UID ${finalAuthUser.uid} (must_change_password=${mustChangePassword}, sessionsRevoked=${sessionsRevoked}).`,
+    });
+  }
+
+  if (statusChanged) {
+    await recordAudit(deps, {
+      eventType: shouldDisableAuth ? 'ACCOUNT_DEACTIVATED' : 'ACCOUNT_ACTIVATED',
+      userId: caller.userId,
+      userEmail: caller.email,
+      userRole: caller.role,
+      targetResource: targetUserId,
+      details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} changed account status for ${targetName} from ${currentTargetStatus} to ${effectiveStatus} (sessionsRevoked=${sessionsRevoked}).`,
+    });
+  }
+
+  if (!hasNewPassword && !statusChanged) {
+    await recordAudit(deps, {
+      eventType: 'SENSITIVE_ACTION',
+      userId: caller.userId,
+      userEmail: caller.email,
+      userRole: caller.role,
+      targetResource: targetUserId,
+      details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} updated account metadata${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''}${roleChanged ? ` (role: ${currentTargetRole} -> ${effectiveRole})` : ''} for ${targetName} on UID ${finalAuthUser.uid}.`,
+    });
+  }
 
   return {
     ok: true,
@@ -547,7 +903,12 @@ export async function executeSetStaffLoginPassword(
     uid: finalAuthUser.uid,
     email: authMapEmail,
     ...(effectiveLoginId ? { loginId: effectiveLoginId } : {}),
+    role: effectiveRole,
+    status: effectiveStatus,
+    mustChangePassword,
     action,
     preservedGoogleProvider: hasGoogleProvider,
+    sessionsRevoked,
+    claimsSynced,
   };
 }

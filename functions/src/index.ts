@@ -29,8 +29,11 @@ import {
   executeAuthenticateWithLoginId,
   LoginAuthAdminLike,
   ServerLoginAuthError,
-  verifyPasswordWithIdentityToolkit,
 } from './authenticateWithLoginId.js';
+import {
+  executeChangeOwnPassword,
+  ServerChangePasswordError,
+} from './changeOwnPassword.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
@@ -169,13 +172,22 @@ export const setStaffLoginPassword = onCall({ region: 'us-central1' }, async (re
       request.auth
         ? {
             uid: request.auth.uid,
-            token: request.auth.token as { email?: string; email_verified?: boolean },
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
           }
         : null,
-      (request.data || {}) as { userId?: unknown; loginId?: unknown; newPassword?: unknown },
+      (request.data || {}) as {
+        userId?: unknown;
+        loginId?: unknown;
+        newPassword?: unknown;
+        mustChangePassword?: unknown;
+        role?: unknown;
+        status?: unknown;
+        isActive?: unknown;
+      },
       {
         db: adminDb as unknown as StaffPasswordFirestoreLike,
         auth: adminAuth as unknown as StaffPasswordAuthAdminLike,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
       }
     );
   } catch (err: unknown) {
@@ -189,14 +201,19 @@ export const setStaffLoginPassword = onCall({ region: 'us-central1' }, async (re
 
 export const authenticateWithLoginId = onCall({ region: 'us-central1' }, async (request) => {
   try {
-    const webApiKey = process.env.FIREBASE_WEB_API_KEY || '';
+    const rawForwarded = request.rawRequest?.headers?.['x-forwarded-for'];
+    const clientIp =
+      typeof rawForwarded === 'string'
+        ? rawForwarded.split(',')[0]?.trim()
+        : request.rawRequest?.ip || null;
+
     return await executeAuthenticateWithLoginId(
       (request.data || {}) as { loginId?: unknown; password?: unknown },
       {
         db: adminDb as unknown as StaffPasswordFirestoreLike,
         auth: adminAuth as unknown as LoginAuthAdminLike,
-        verifyPassword: (email, password) =>
-          verifyPasswordWithIdentityToolkit(email, password, webApiKey),
+        clientIp,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
       }
     );
   } catch (err: unknown) {
@@ -204,6 +221,31 @@ export const authenticateWithLoginId = onCall({ region: 'us-central1' }, async (
       throw new HttpsError(err.code, err.message);
     }
     const message = err instanceof Error ? err.message : 'Authentication failed.';
+    throw new HttpsError('internal', message);
+  }
+});
+
+export const changeOwnPassword = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeChangeOwnPassword(
+      request.auth
+        ? {
+            uid: request.auth.uid,
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
+          }
+        : null,
+      (request.data || {}) as { currentPassword?: unknown; newPassword?: unknown },
+      {
+        db: adminDb as unknown as StaffPasswordFirestoreLike,
+        auth: adminAuth as unknown as StaffPasswordAuthAdminLike,
+        serverTimestamp: () => FieldValue.serverTimestamp(),
+      }
+    );
+  } catch (err: unknown) {
+    if (err instanceof ServerChangePasswordError) {
+      throw new HttpsError(err.code, err.message);
+    }
+    const message = err instanceof Error ? err.message : 'Failed to change password.';
     throw new HttpsError('internal', message);
   }
 });

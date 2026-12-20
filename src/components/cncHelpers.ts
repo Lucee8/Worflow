@@ -1639,10 +1639,16 @@
       }
     }
 
+    const hasActiveBoundAdminMap = Boolean(
+      authMap &&
+        String(authMap.status || '').toUpperCase() === 'ACTIVE' &&
+        ['admin', 'super_admin'].includes(normalizeUserRole(authMap.role))
+    );
     if (
       authEmail &&
       authEmail.trim().toLowerCase() === 'luceecode@gmail.com' &&
-      authEmailVerified === false
+      authEmailVerified === false &&
+      !hasActiveBoundAdminMap
     ) {
       reasons.push('owner_email_unverified');
     }

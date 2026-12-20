@@ -30,7 +30,11 @@ export type AuditEventType =
   | 'STATUS_CHANGED'
   | 'SENSITIVE_ACTION'
   | 'ORDER_DELETED'
-  | 'PASSWORD_RESET_REQUESTED';
+  | 'PASSWORD_RESET_REQUESTED'
+  | 'PASSWORD_CHANGED'
+  | 'PASSWORD_RESET'
+  | 'ACCOUNT_DEACTIVATED'
+  | 'ACCOUNT_ACTIVATED';
 
 export interface AuditLog {
   id: string;
@@ -71,6 +75,8 @@ export interface User {
   google_linked?: boolean; // Legacy field preserved for backward compatibility
   auth_uid?: string; // Linked Firebase Auth UID
   password_configured?: boolean; // True once operator/staff completes password setup
+  must_change_password?: boolean; // True when temporary password must be replaced on first login
+  password_updated_at?: string;
   activation_status?: 'ACTIVE' | 'PENDING_ACTIVATION';
 }
 

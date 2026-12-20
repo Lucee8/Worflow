@@ -18,8 +18,13 @@ export interface SetStaffLoginPasswordResponse {
   uid: string;
   email: string;
   loginId?: string;
+  role?: string;
+  status?: string;
+  mustChangePassword?: boolean;
   action: 'updated_existing_uid' | 'created_new_uid';
   preservedGoogleProvider: boolean;
+  sessionsRevoked?: boolean;
+  claimsSynced?: boolean;
 }
 
 export interface AuthenticateWithLoginIdResponse {
@@ -27,15 +32,36 @@ export interface AuthenticateWithLoginIdResponse {
   customToken: string;
   uid: string;
   userId: string;
+  mustChangePassword?: boolean;
+}
+
+export interface ChangeOwnPasswordResponse {
+  ok: true;
+  userId: string;
+  uid: string;
+  mustChangePassword: false;
+  sessionsRevoked: boolean;
 }
 
 export async function setStaffLoginPasswordRemote(params: {
   userId: string;
   loginId?: string;
   newPassword?: string;
+  mustChangePassword?: boolean;
+  role?: string;
+  status?: string;
+  isActive?: boolean;
 }): Promise<SetStaffLoginPasswordResponse> {
   const fn = httpsCallable<
-    { userId: string; loginId?: string; newPassword?: string },
+    {
+      userId: string;
+      loginId?: string;
+      newPassword?: string;
+      mustChangePassword?: boolean;
+      role?: string;
+      status?: string;
+      isActive?: boolean;
+    },
     SetStaffLoginPasswordResponse
   >(functions, 'setStaffLoginPassword');
   const res = await fn(params);
@@ -50,6 +76,18 @@ export async function authenticateWithLoginIdRemote(params: {
     { loginId: string; password: string },
     AuthenticateWithLoginIdResponse
   >(functions, 'authenticateWithLoginId');
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function changeOwnPasswordRemote(params: {
+  currentPassword: string;
+  newPassword: string;
+}): Promise<ChangeOwnPasswordResponse> {
+  const fn = httpsCallable<
+    { currentPassword: string; newPassword: string },
+    ChangeOwnPasswordResponse
+  >(functions, 'changeOwnPassword');
   const res = await fn(params);
   return res.data;
 }

@@ -9,6 +9,7 @@ import { loadState, saveState, AppState, resequenceCRMCustomersInState, generate
 import { User, Customer, Order, StatusLog, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool } from './types';
 import { allocateQuotationGrandTotalAcrossItems } from './components/orderQuotationHelpers';
 import { isInternalSyntheticAuthEmail } from './db/loginIdUtils';
+import { ForcePasswordChangeGate } from './components/ForcePasswordChangeGate';
 import {
   authenticateFirebase,
   isDatabasePopulated,
@@ -1783,6 +1784,19 @@ export default function App() {
           />
         </div>
       </div>
+    );
+  }
+
+  // Block normal application access until a temporary password is replaced on first login
+  if (currentUser.must_change_password === true) {
+    return (
+      <ForcePasswordChangeGate
+        currentUser={currentUser}
+        onPasswordChanged={() => {
+          // Stay on confirmation state until user signs in with the new password (refresh tokens were revoked server-side).
+        }}
+        onLogout={handleLogout}
+      />
     );
   }
 

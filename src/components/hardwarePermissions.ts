@@ -523,15 +523,16 @@ export interface AuthMapIdentityDoc {
 export interface FirebaseSessionClaimSnapshot {
   uid: string;
   email?: string | null;
-  emailVerified: boolean;
+  emailVerified?: boolean;
 }
 
 /**
- * Strictly verifies Super Admin authority using ALL four factors:
- * 1. Verified Firebase Auth session (`uid` + `emailVerified === true`)
+ * Strictly verifies Super Admin authority using:
+ * 1. Verified Firebase Auth session (`uid`)
  * 2. Existing ACTIVE `/userAuthMap/{authUid}` bound to `userId` and `auth_uid === authUid`
- * 3. Existing ACTIVE `/users/{userId}` document with matching `id`, `auth_uid`, and `email`
- * 4. Canonical owner email (`luceecode@gmail.com`) OR `super_admin` binding in BOTH authMap & user
+ * 3. Existing ACTIVE `/users/{userId}` document with matching `id`, `auth_uid`, and (if present) `email`
+ * 4. EITHER verified canonical owner email (`luceecode@gmail.com` + `emailVerified === true`)
+ *    OR explicit `super_admin` binding in BOTH `userAuthMap` & `users` (supports UID+Password accounts)
  * Never falls back to unmapped email-only checks or caller-supplied actor properties.
  */
 export function isVerifiedHardwareSuperAdminBinding(params: {
@@ -540,7 +541,7 @@ export function isVerifiedHardwareSuperAdminBinding(params: {
   userDoc: Partial<User> | null | undefined;
 }): boolean {
   const { session, authMap, userDoc } = params;
-  if (!session || !session.uid || session.emailVerified !== true) return false;
+  if (!session || !session.uid) return false;
   if (!authMap || String(authMap.status || '').toUpperCase() !== 'ACTIVE') return false;
   if (authMap.auth_uid !== session.uid || !authMap.userId) return false;
   if (!userDoc || !userDoc.id || userDoc.id !== authMap.userId) return false;
@@ -554,14 +555,19 @@ export function isVerifiedHardwareSuperAdminBinding(params: {
   if (sessionEmail && userEmail && sessionEmail !== userEmail) return false;
   if (sessionEmail && mapEmail && sessionEmail !== mapEmail) return false;
 
+  const isCanonicalOwnerIdentity =
+    isOwnerEmail(sessionEmail) || isOwnerEmail(userEmail) || isOwnerEmail(mapEmail);
+
   const isVerifiedCanonicalOwner =
+    session.emailVerified === true &&
     isOwnerEmail(sessionEmail) &&
     isOwnerEmail(userEmail) &&
     (!mapEmail || isOwnerEmail(mapEmail));
 
   const isExplicitSuperAdmin =
     String(authMap.role || '').trim().toLowerCase() === 'super_admin' &&
-    String(userDoc.role || '').trim().toLowerCase() === 'super_admin';
+    String(userDoc.role || '').trim().toLowerCase() === 'super_admin' &&
+    (!isCanonicalOwnerIdentity || session.emailVerified === true);
 
   return isVerifiedCanonicalOwner || isExplicitSuperAdmin;
 }

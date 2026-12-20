@@ -2470,6 +2470,132 @@ describe('OrderFlow Pro — Phase 1 Hardened Firestore Security Rules Suite', ()
       );
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // 7. Phase 1 Auth Credentials, Rate Limits, must_change_password & Revocation
+  // ---------------------------------------------------------------------------
+  describe('7. Phase 1 Auth Credentials, Rate Limits, must_change_password & Revoked Custom Claims', () => {
+    it('denies ALL client reads/writes on /userCredentials and /authRateLimits for every role including owner & super_admin', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'userCredentials', ACTORS.manager.userId), {
+          userId: ACTORS.manager.userId,
+          password_hash: 'scrypt$fakehash',
+          password_version: 1,
+          must_change_password: true,
+        });
+        await setDoc(doc(db, 'authRateLimits', 'login_bucket_test'), {
+          failed_count: 5,
+          locked_until_ms: Date.now() + 900_000,
+        });
+      });
+
+      const clients = [
+        testEnv.unauthenticatedContext().firestore(),
+        getActorDb(ACTORS.carpenter),
+        getActorDb(ACTORS.manager),
+        getActorDb(ACTORS.admin),
+        getActorDb(ACTORS.superAdmin),
+        getActorDb(ACTORS.owner),
+      ];
+
+      for (const db of clients) {
+        await assertFails(getDoc(doc(db, 'userCredentials', ACTORS.manager.userId)));
+        await assertFails(getDocs(collection(db, 'userCredentials')));
+        await assertFails(setDoc(doc(db, 'userCredentials', ACTORS.manager.userId), { password_hash: 'pwn' }));
+        await assertFails(updateDoc(doc(db, 'userCredentials', ACTORS.manager.userId), { must_change_password: false }));
+        await assertFails(deleteDoc(doc(db, 'userCredentials', ACTORS.manager.userId)));
+
+        await assertFails(getDoc(doc(db, 'authRateLimits', 'login_bucket_test')));
+        await assertFails(getDocs(collection(db, 'authRateLimits')));
+        await assertFails(setDoc(doc(db, 'authRateLimits', 'login_bucket_test'), { failed_count: 0 }));
+        await assertFails(updateDoc(doc(db, 'authRateLimits', 'login_bucket_test'), { failed_count: 0 }));
+        await assertFails(deleteDoc(doc(db, 'authRateLimits', 'login_bucket_test')));
+      }
+    });
+
+    it('blocks non-admin clients from tampering with must_change_password or password_updated_at on /users', async () => {
+      const adminDb = getActorDb(ACTORS.admin);
+      const mgrDb = getActorDb(ACTORS.manager);
+
+      // Admin can set valid password migration metadata on /users
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'users', ACTORS.manager.userId), {
+          must_change_password: true,
+          password_updated_at: '2026-12-20T00:00:00.000Z',
+        })
+      );
+
+      // Non-admin CANNOT clear must_change_password or forge password_updated_at on own profile
+      await assertFails(
+        updateDoc(doc(mgrDb, 'users', ACTORS.manager.userId), {
+          must_change_password: false,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(mgrDb, 'users', ACTORS.manager.userId), {
+          password_updated_at: '2026-12-20T01:00:00.000Z',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(mgrDb, 'users', ACTORS.manager.userId), {
+          must_change_password: false,
+          last_seen: '2026-12-20T01:00:00.000Z',
+        })
+      );
+    });
+
+    it('blocks revoked UID+password custom-claim sessions (bhisezStaff=true, staffActive=false) even while userAuthMap stays ACTIVE', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'mrp_hardware_permissions', ACTORS.manager.userId), {
+          id: ACTORS.manager.userId,
+          user_id: ACTORS.manager.userId,
+          status: 'ACTIVE',
+          preset: 'hardware_admin',
+          permissions: buildPresetHardwarePermissions('hardware_admin'),
+          version: 1,
+          updated_at: '2026-12-20T00:00:00.000Z',
+          updated_by: ACTORS.superAdmin.userId,
+          updated_by_auth_uid: ACTORS.superAdmin.uid,
+          updated_by_name: ACTORS.superAdmin.name,
+          reason: 'Setup active perms for revocation test',
+        });
+      });
+
+      const revokedManagerDb = testEnv
+        .authenticatedContext(ACTORS.manager.uid, {
+          bhisezStaff: true,
+          staffActive: false,
+          staffUserId: ACTORS.manager.userId,
+          staffRole: ACTORS.manager.role,
+        })
+        .firestore();
+
+      // Even though userAuthMap/{uid}.status is still ACTIVE, staffActive=false immediately denies protected ops
+      await assertFails(getDocs(collection(revokedManagerDb, 'users')));
+      await assertFails(getDocs(collection(revokedManagerDb, 'orders')));
+      await assertFails(getDocs(collection(revokedManagerDb, 'crmQuotations')));
+      await assertFails(getDocs(collection(revokedManagerDb, 'cncJobs')));
+      await assertFails(getDocs(collection(revokedManagerDb, 'mrp_hardware')));
+      await assertFails(getDocs(collection(revokedManagerDb, 'mrp_wood')));
+      await assertFails(getDocs(collection(revokedManagerDb, 'mrp_hardware_ledger')));
+      await assertFails(getDoc(doc(revokedManagerDb, 'mrp_hardware_permissions', ACTORS.manager.userId)));
+
+      // Contrast: active UID+password custom-claim session (staffActive=true) remains allowed
+      const activeManagerDb = testEnv
+        .authenticatedContext(ACTORS.manager.uid, {
+          bhisezStaff: true,
+          staffActive: true,
+          staffUserId: ACTORS.manager.userId,
+          staffRole: ACTORS.manager.role,
+        })
+        .firestore();
+
+      await assertSucceeds(getDocs(collection(activeManagerDb, 'users')));
+      await assertSucceeds(getDocs(collection(activeManagerDb, 'orders')));
+      await assertSucceeds(getDocs(collection(activeManagerDb, 'mrp_hardware')));
+      await assertSucceeds(getDoc(doc(activeManagerDb, 'mrp_hardware_permissions', ACTORS.manager.userId)));
+    });
+  });
 });
-
-

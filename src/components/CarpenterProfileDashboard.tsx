@@ -153,6 +153,12 @@ export default function CarpenterProfileDashboard({
   };
 
   // KPI Calculations (Strict Real Database Queries)
+  // Orders may carry legacy string statuses ('Completed' / 'Delivered') at runtime outside the canonical OrderStage union.
+  const isLegacyCompletedStatus = (status: string): boolean => status === 'Completed';
+  const isLegacyDeliveredStatus = (status: string): boolean => status === 'Delivered';
+  const isLegacyFinishedStatus = (status: string): boolean =>
+    isLegacyCompletedStatus(status) || isLegacyDeliveredStatus(status);
+
   const kpis = useMemo(() => {
     const totalAssigned = ordersInPeriod.length;
     const prevTotalAssigned = prevOrdersInPeriod.length;
@@ -170,7 +176,7 @@ export default function CarpenterProfileDashboard({
 
     // Completed Orders in Period
     const completedOrders = ordersInPeriod.filter(
-      (o) => o.current_status === 'Completed' || o.current_status === 'Delivered' || o.carpenter_sub_status === 'completed'
+      (o) => isLegacyFinishedStatus(o.current_status) || o.carpenter_sub_status === 'completed'
     );
     const completedCount = completedOrders.length;
 
@@ -239,7 +245,7 @@ export default function CarpenterProfileDashboard({
   // Workload Status Breakdown
   const workloadStatus = useMemo(() => {
     const active = carpenterOrders.filter(
-      (o) => o.current_status !== 'Completed' && o.current_status !== 'Delivered'
+      (o) => !isLegacyFinishedStatus(o.current_status)
     ).length;
 
     const pendingApprovals = carpenterOrders.filter(
@@ -248,7 +254,7 @@ export default function CarpenterProfileDashboard({
 
     const todayStr = new Date().toISOString().split('T')[0];
     const completedToday = carpenterOrders.filter((o) => {
-      const isComp = o.current_status === 'Completed' || o.current_status === 'Delivered' || o.carpenter_sub_status === 'completed';
+      const isComp = isLegacyFinishedStatus(o.current_status) || o.carpenter_sub_status === 'completed';
       const isToday = (o.updated_at || o.created_at || '').startsWith(todayStr);
       return isComp && isToday;
     }).length;
@@ -264,7 +270,7 @@ export default function CarpenterProfileDashboard({
   const productivityStats = useMemo(() => {
     const total = carpenterOrders.length;
     const completed = carpenterOrders.filter(
-      (o) => o.current_status === 'Completed' || o.current_status === 'Delivered' || o.carpenter_sub_status === 'completed'
+      (o) => isLegacyFinishedStatus(o.current_status) || o.carpenter_sub_status === 'completed'
     );
 
     const overallRate = total > 0 ? Math.round((completed.length / total) * 100) : 0;
@@ -309,8 +315,8 @@ export default function CarpenterProfileDashboard({
       const week: 1 | 2 | 3 | 4 = dayOfMonth <= 7 ? 1 : dayOfMonth <= 14 ? 2 : dayOfMonth <= 21 ? 3 : 4;
 
       let stage: 'Completed' | 'Logistics' | 'Working' | 'Pending' = 'Working';
-      if (o.current_status === 'Completed' || o.carpenter_sub_status === 'completed') stage = 'Completed';
-      else if (o.current_status === 'Delivered' || o.current_status === 'Dispatched') stage = 'Logistics';
+      if (isLegacyCompletedStatus(o.current_status) || o.carpenter_sub_status === 'completed') stage = 'Completed';
+      else if (isLegacyDeliveredStatus(o.current_status) || o.current_status === 'Dispatched') stage = 'Logistics';
       else if (['Pending', 'Designing', 'Design'].includes(o.current_status)) stage = 'Pending';
 
       const prodName = `${o.sub_category || o.category || 'Order'} (${stage})`;
@@ -334,7 +340,7 @@ export default function CarpenterProfileDashboard({
     const counts: Record<string, number> = { Mon: 0, Tue: 0, Wed: 0, Thu: 0, Fri: 0, Sat: 0, Sun: 0 };
 
     ordersInPeriod.forEach((o) => {
-      if (o.current_status === 'Completed' || o.current_status === 'Delivered' || o.carpenter_sub_status === 'completed') {
+      if (isLegacyFinishedStatus(o.current_status) || o.carpenter_sub_status === 'completed') {
         const d = new Date(o.updated_at || o.order_date || o.created_at);
         const dayIdx = (d.getDay() + 6) % 7; // Convert Sun=0 to Mon=0
         const dayName = days[dayIdx];
