@@ -63,9 +63,22 @@ class MockTimestamp {
 }
 
 const SERVER_TIMESTAMP_SENTINEL = { __mockServerTimestamp: true };
+const DELETE_FIELD_SENTINEL = { __mockDeleteField: true };
+
+function isDeleteFieldSentinel(value: unknown): boolean {
+  return (
+    value === DELETE_FIELD_SENTINEL ||
+    (typeof value === 'object' &&
+      value !== null &&
+      Boolean((value as Record<string, unknown>).__mockDeleteField))
+  );
+}
 
 function cloneAndResolve<T>(value: T, resolveSentinels = false): T {
   if (value === null || value === undefined) return value;
+  if (isDeleteFieldSentinel(value)) {
+    return value;
+  }
   if (
     value === SERVER_TIMESTAMP_SENTINEL ||
     (typeof value === 'object' && (value as Record<string, unknown>).__mockServerTimestamp)
@@ -284,21 +297,34 @@ export class InMemoryFirestoreDb {
     }
 
     const existing = col.get(op.ref.id)?.data;
+    const applyPatch = (base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> => {
+      const out = { ...base };
+      for (const [k, v] of Object.entries(patch)) {
+        if (isDeleteFieldSentinel(v)) {
+          delete out[k];
+        } else {
+          out[k] = v;
+        }
+      }
+      return out;
+    };
+
     if (op.type === 'update') {
       if (!existing) {
         throw new Error(`NOT_FOUND: No document to update at ${op.ref.path}`);
       }
-      const next = { ...cloneAndResolve(existing, false), ...cloneAndResolve(op.data || {}, true) };
+      const next = applyPatch(cloneAndResolve(existing, false), cloneAndResolve(op.data || {}, true));
       col.set(op.ref.id, { data: next, version: nextVer });
       this.versions.set(op.ref.path, nextVer);
       return;
     }
 
     if (op.merge && existing) {
-      const next = { ...cloneAndResolve(existing, false), ...cloneAndResolve(op.data || {}, true) };
+      const next = applyPatch(cloneAndResolve(existing, false), cloneAndResolve(op.data || {}, true));
       col.set(op.ref.id, { data: next, version: nextVer });
     } else {
-      col.set(op.ref.id, { data: cloneAndResolve(op.data || {}, true), version: nextVer });
+      const fresh = applyPatch({}, cloneAndResolve(op.data || {}, true));
+      col.set(op.ref.id, { data: fresh, version: nextVer });
     }
     this.versions.set(op.ref.path, nextVer);
   }
@@ -495,6 +521,7 @@ const AUTH_SHIM = {
   inMemoryPersistence: {},
   browserPopupRedirectResolver: {},
   onAuthStateChanged: () => () => {},
+  onIdTokenChanged: () => () => {},
   signOut: async () => {
     MOCK_AUTH_STATE.currentUser = null;
   },
@@ -508,6 +535,7 @@ const FIRESTORE_SHIM = {
   persistentLocalCache: () => ({}),
   persistentMultipleTabManager: () => ({}),
   serverTimestamp: () => SERVER_TIMESTAMP_SENTINEL,
+  deleteField: () => DELETE_FIELD_SENTINEL,
   collection: (first: InMemoryFirestoreDb | MockDocRef, ...segs: string[]) =>
     (first && (first as InMemoryFirestoreDb).collection ? (first as InMemoryFirestoreDb) : DEFAULT_DB).collection(
       first,
@@ -614,6 +642,7 @@ if (!(globalThis as Record<string, unknown>)[HOOK_KEY]) {
           'export const setDoc = s.setDoc;',
           'export const updateDoc = s.updateDoc;',
           'export const deleteDoc = s.deleteDoc;',
+          'export const deleteField = s.deleteField;',
           'export const runTransaction = s.runTransaction;',
           'export const writeBatch = s.writeBatch;',
           'export const onSnapshot = s.onSnapshot;',
@@ -633,6 +662,7 @@ if (!(globalThis as Record<string, unknown>)[HOOK_KEY]) {
           'export const inMemoryPersistence = a.inMemoryPersistence;',
           'export const browserPopupRedirectResolver = a.browserPopupRedirectResolver;',
           'export const onAuthStateChanged = a.onAuthStateChanged;',
+          'export const onIdTokenChanged = a.onIdTokenChanged;',
           'export const signOut = a.signOut;',
           'export const sendPasswordResetEmail = a.sendPasswordResetEmail;',
         ].join('\\n');

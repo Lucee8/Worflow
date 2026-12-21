@@ -64,9 +64,64 @@ service cloud.firestore {
       return hasAuthMap() ? authMap().userId : '';
     }
 
+    function isOwnerEmailValue(val) {
+      return val is string && val.lower() == 'luceecode@gmail.com';
+    }
+
+    function isProtectedOwnerData(userId, data) {
+      return userId == 'user_lucee_gmail'
+        || isOwnerEmailValue(data.get('email', ''));
+    }
+
+    function isProtectedUserData(userId, data) {
+      return isProtectedOwnerData(userId, data)
+        || data.get('role', '') == 'super_admin';
+    }
+
+    function isProtectedTargetUserId(userId) {
+      let uPath = path('/databases/' + database + '/documents/users/' + userId);
+      return userId == 'user_lucee_gmail'
+        || (exists(uPath) && isProtectedUserData(userId, get(uPath).data));
+    }
+
+    function hasOwnerUidPasswordClaims() {
+      return isSignedIn()
+        && request.auth.token.get('authMethod', '') == 'uid_password'
+        && request.auth.token.get('staffUserId', '') == 'user_lucee_gmail'
+        && request.auth.token.get('bhisezStaff', false) == true
+        && request.auth.token.get('staffActive', false) == true;
+    }
+
+    function isOwnerUidPasswordForDocs(m, u) {
+      return hasOwnerUidPasswordClaims()
+        && m.status == 'ACTIVE'
+        && m.auth_uid == request.auth.uid
+        && m.userId == 'user_lucee_gmail'
+        && (!('email' in m) || isOwnerEmailValue(m.email))
+        && u.get('id', '') == 'user_lucee_gmail'
+        && u.get('auth_uid', '') == request.auth.uid
+        && isOwnerEmailValue(u.get('email', ''))
+        && u.status == 'ACTIVE'
+        && u.get('is_active', true) == true;
+    }
+
+    function isVerifiedOwnerUidPassword() {
+      return hasOwnerUidPasswordClaims()
+        && hasAuthMap()
+        && exists(/databases/$(database)/documents/users/user_lucee_gmail)
+        && isOwnerUidPasswordForDocs(authMap(), get(/databases/$(database)/documents/users/user_lucee_gmail).data);
+    }
+
     function isSuperAdmin() {
       return isBootstrapAdmin()
-        || (hasAuthMap() && isTokenActive() && isActiveMapWithRole(authMap(), ['super_admin']));
+        || (
+          hasAuthMap()
+          && isTokenActive()
+          && (
+            isActiveMapWithRole(authMap(), ['super_admin'])
+            || isVerifiedOwnerUidPassword()
+          )
+        );
     }
 
     function isAdmin() {
@@ -145,13 +200,23 @@ service cloud.firestore {
     // For the verified bootstrap owner (`luceecode@gmail.com`), allows both stored `admin` and elevated
     // `super_admin` role labels without mutating the production `/users/user_lucee_gmail` record.
     function isActorIdentityBound(authUidField, userIdField, roleField) {
-      let isOwner = isBootstrapAdmin();
-      let mapped = hasAuthMap();
       return isSignedIn()
         && authUidField == request.auth.uid
         && (
-          (mapped && isMappedActorMatch(authMap(), userIdField, roleField, isOwner))
-          || (isOwner && !mapped && isValidId(userIdField) && roleField in ['admin', 'super_admin'])
+          (
+            hasAuthMap()
+            && isMappedActorMatch(
+              authMap(),
+              userIdField,
+              roleField,
+              isBootstrapAdmin() || (
+                userIdField == 'user_lucee_gmail'
+                && roleField in ['admin', 'super_admin']
+                && isVerifiedOwnerUidPassword()
+              )
+            )
+          )
+          || (isBootstrapAdmin() && !hasAuthMap() && isValidId(userIdField) && roleField in ['admin', 'super_admin'])
         );
     }
 
@@ -428,6 +493,7 @@ service cloud.firestore {
 
     function isSuperAdminDocs(m, u) {
       return (m.role == 'super_admin' && u.role == 'super_admin')
+        || isOwnerUidPasswordForDocs(m, u)
         || (
           ('email' in request.auth.token)
           && request.auth.token.email != null
@@ -2164,36 +2230,90 @@ service cloud.firestore {
     }
 
     // 3. Auth Mapping Directory (/userAuthMap/{authUid})
+    function isSelfAuthMapMatch(userId, nextData) {
+      let uData = get(/databases/$(database)/documents/users/$(userId)).data;
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(userId))
+        && (
+          uData.get('auth_uid', '') == request.auth.uid
+          || (
+            request.auth.token.get('email_verified', false) == true
+            && request.auth.token.email != null
+            && uData.get('email', '').lower() == request.auth.token.email.lower()
+            && (uData.get('auth_uid', '') == '' || uData.get('auth_uid', '') == request.auth.uid)
+          )
+        )
+        && uData.role == nextData.role
+        && uData.status == nextData.status;
+    }
+
     match /userAuthMap/{authUid} {
       allow get: if isValidId(authUid) && (isAdmin() || (isSignedIn() && request.auth.uid == authUid));
       allow list: if isAdmin();
-      allow create, update: if isValidId(authUid)
+      allow create: if isValidId(authUid)
         && isValidUserAuthMap(incoming(), authUid)
         && (
-          isAdmin()
+          isSuperAdmin()
+          || (
+            isAdmin()
+            && !isProtectedUserData(incoming().userId, incoming())
+            && !isProtectedTargetUserId(incoming().userId)
+          )
           || (
             isSignedIn()
             && request.auth.uid == authUid
-            && exists(/databases/$(database)/documents/users/$(incoming().userId))
-            && (
-              get(/databases/$(database)/documents/users/$(incoming().userId)).data.get('auth_uid', '') == request.auth.uid
-              || (
-                request.auth.token.email != null
-                && get(/databases/$(database)/documents/users/$(incoming().userId)).data.email == request.auth.token.email
-              )
-            )
-            && get(/databases/$(database)/documents/users/$(incoming().userId)).data.role == incoming().role
-            && get(/databases/$(database)/documents/users/$(incoming().userId)).data.status == incoming().status
+            && isSelfAuthMapMatch(incoming().userId, incoming())
           )
         );
-      allow delete: if isValidId(authUid) && isAdmin();
+      allow update: if isValidId(authUid)
+        && isValidUserAuthMap(incoming(), authUid)
+        && (
+          isSuperAdmin()
+          || (
+            isAdmin()
+            && !isProtectedUserData(existing().userId, existing())
+            && !isProtectedTargetUserId(existing().userId)
+            && !isProtectedUserData(incoming().userId, incoming())
+            && !isProtectedTargetUserId(incoming().userId)
+            && !(authUid == request.auth.uid && incoming().status != 'ACTIVE')
+          )
+          || (
+            isSignedIn()
+            && request.auth.uid == authUid
+            && incoming().userId == existing().userId
+            && isSelfAuthMapMatch(incoming().userId, incoming())
+          )
+        );
+      allow delete: if isValidId(authUid) && (
+        isSuperAdmin()
+        || (
+          isAdmin()
+          && !isProtectedUserData(existing().userId, existing())
+          && !isProtectedTargetUserId(existing().userId)
+        )
+      );
     }
 
     // 3B. Unique Login ID Index (/userLoginIds/{loginIdHash}) - Admin/Server Only
     match /userLoginIds/{loginIdHash} {
       allow get, list: if isValidId(loginIdHash) && isAdmin();
-      allow create, update: if isValidId(loginIdHash) && isAdmin() && isValidUserLoginId(incoming(), loginIdHash);
-      allow delete: if isValidId(loginIdHash) && isAdmin();
+      allow create: if isValidId(loginIdHash)
+        && isValidUserLoginId(incoming(), loginIdHash)
+        && (isSuperAdmin() || (isAdmin() && !isProtectedTargetUserId(incoming().userId)));
+      allow update: if isValidId(loginIdHash)
+        && isValidUserLoginId(incoming(), loginIdHash)
+        && (
+          isSuperAdmin()
+          || (
+            isAdmin()
+            && !isProtectedTargetUserId(existing().userId)
+            && !isProtectedTargetUserId(incoming().userId)
+          )
+        );
+      allow delete: if isValidId(loginIdHash) && (
+        isSuperAdmin()
+        || (isAdmin() && !isProtectedTargetUserId(existing().userId))
+      );
     }
 
     // 3C. Server-Only Password Credentials (/userCredentials/{userId}) - Deny All Client Access
@@ -2210,11 +2330,27 @@ service cloud.firestore {
     match /operatorInvites/{inviteId} {
       allow get: if isValidId(inviteId);
       allow list: if isAdmin();
-      allow create: if isValidId(inviteId) && isAdmin() && isValidOperatorInvite(incoming());
+      allow create: if isValidId(inviteId)
+        && isValidOperatorInvite(incoming())
+        && (
+          isSuperAdmin()
+          || (
+            isAdmin()
+            && incoming().role != 'super_admin'
+            && !isProtectedTargetUserId(incoming().userId)
+          )
+        );
       allow update: if isValidId(inviteId)
         && isValidOperatorInvite(incoming())
         && (
-          isAdmin()
+          isSuperAdmin()
+          || (
+            isAdmin()
+            && existing().role != 'super_admin'
+            && incoming().role != 'super_admin'
+            && !isProtectedTargetUserId(existing().userId)
+            && !isProtectedTargetUserId(incoming().userId)
+          )
           || (
             isSignedIn()
             && hasAuthMap()
@@ -2222,31 +2358,70 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['password_configured', 'updated_at'])
           )
         );
-      allow delete: if isValidId(inviteId) && isAdmin();
+      allow delete: if isValidId(inviteId) && (
+        isSuperAdmin()
+        || (
+          isAdmin()
+          && existing().role != 'super_admin'
+          && !isProtectedTargetUserId(existing().userId)
+        )
+      );
     }
 
     // 5. Staff Directory (/users/{userId}) - PII Protected
+    function isSelfUserDocMatch(prevData) {
+      return isSignedIn()
+        && (
+          prevData.get('auth_uid', '') == request.auth.uid
+          || (
+            request.auth.token.get('email_verified', false) == true
+            && request.auth.token.email != null
+            && prevData.get('email', '').lower() == request.auth.token.email.lower()
+            && (prevData.get('auth_uid', '') == '' || prevData.get('auth_uid', '') == request.auth.uid)
+          )
+        );
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && (
         isAdmin()
         || isVerifiedStaff()
-        || (isSignedIn() && (existing().auth_uid == request.auth.uid || existing().email == request.auth.token.get('email', null)))
+        || isSelfUserDocMatch(existing())
       );
       allow list: if isAdmin() || isVerifiedStaff() || (isSignedIn() && resource.data.id == staffUserId());
-      allow create: if isValidId(userId) && isAdmin() && isValidUserDoc(incoming());
+      allow create: if isValidId(userId)
+        && isValidUserDoc(incoming())
+        && (
+          isSuperAdmin()
+          || (isAdmin() && !isProtectedUserData(userId, incoming()))
+        );
       allow update: if isValidId(userId)
         && isValidUserDoc(incoming())
         && (
-          isAdmin()
+          isSuperAdmin()
           || (
-            isSignedIn()
-            && (existing().auth_uid == request.auth.uid || existing().email == request.auth.token.get('email', null))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'auth_uid', 'google_linked', 'password_configured', 'activation_status', 'last_seen'
-            ])
+            isAdmin()
+            && !isProtectedUserData(userId, existing())
+            && !isProtectedUserData(userId, incoming())
+            && !(
+              userId == staffUserId()
+              && (incoming().status != 'ACTIVE' || incoming().get('is_active', true) == false)
+            )
+          )
+          || (
+            isSelfUserDocMatch(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['auth_uid', 'google_linked', 'last_seen'])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['auth_uid'])
+              || existing().get('auth_uid', '') == ''
+              || existing().get('auth_uid', '') == request.auth.uid
+            )
           )
         );
-      allow delete: if isValidId(userId) && isAdmin();
+      allow delete: if isValidId(userId) && (
+        isSuperAdmin()
+        || (isAdmin() && !isProtectedUserData(userId, existing()))
+      );
     }
 
     // 6. CNC Workshop Jobs (/cncJobs/{jobId}) & Program Files Subcollection
@@ -2339,7 +2514,14 @@ service cloud.firestore {
     match /auditLogs/{logId} {
       allow get: if isValidId(logId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if isValidId(logId) && isSignedIn() && isValidAuditLog(incoming());
+      allow create: if isValidId(logId)
+        && (isBootstrapAdmin() || isActiveMappedUser())
+        && isValidAuditLog(incoming())
+        && (
+          !('user_id' in incoming())
+          || isSuperAdmin()
+          || incoming().user_id == staffUserId()
+        );
       allow update, delete: if false;
     }
 

@@ -1,18 +1,30 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { auth } from '../db/firebase';
-import { isSuperAdminUser } from '../permissions';
+import {
+  canManageStaffCredentials,
+  isProtectedSuperAdminTarget,
+  isSuperAdminUser,
+} from '../permissions';
 import {
   getDisplayContactEmail,
   getDisplayLoginId,
   isInternalSyntheticAuthEmail,
   normalizeLoginId,
   suggestLoginIdFromUser,
-  toInternalStaffAuthEmail,
   validateAssignedLoginId,
 } from '../db/loginIdUtils';
 import {
+  createStaffAccountRemote,
+  deactivateStaffAccountRemote,
+  formatStaffLifecycleError,
+  formatStaffLifecyclePartialFailures,
   formatStaffPasswordUpdateError,
+  reactivateStaffAccountRemote,
   setStaffLoginPasswordRemote,
+  staffAccountSummaryToUser,
+  updateStaffAccountRemote,
+  type StaffLifecycleInactiveStatus,
+  type StaffLifecyclePartialFailure,
 } from '../db/staffAuthService';
 import { 
   Order, 
@@ -205,7 +217,8 @@ interface CNCWorkshopTabProps {
   onUpdateOrder: (order: Order, newLog?: StatusLog) => Promise<void> | void;
   onAddUser?: (user: User) => void | Promise<void>;
   onUpdateUser?: (user: User) => void | Promise<void>;
-  onDeleteUser?: (userId: string) => void;
+  onDeleteUser?: (userId: string) => void | Promise<void | { ok: boolean; error?: string; warning?: string }>;
+  onUserSyncedFromServer?: (user: User, isNew: boolean) => void;
 }
 
 export interface WorkshopCostConfig {
@@ -278,9 +291,10 @@ export default function CNCWorkshopTab({
   onSaveTool,
   onDeleteTool,
   onUpdateOrder,
-  onAddUser,
-  onUpdateUser,
+  onAddUser: _onAddUser,
+  onUpdateUser: _onUpdateUser,
   onDeleteUser,
+  onUserSyncedFromServer,
 }: CNCWorkshopTabProps) {
   // Role & Authorization checks
   const isAdmin = isAdminRole(currentUser?.role);
@@ -427,6 +441,9 @@ export default function CNCWorkshopTab({
     message: string;
   } | null>(null);
   const isSuperAdmin = isSuperAdminUser(currentUser);
+  const opCreateIdempotencyKeyRef = useRef<string>('');
+  const opEditIdempotencyKeyRef = useRef<string>('');
+  const opStatusIdempotencyKeyRef = useRef<string>('');
 
   // Quick Action on Order Queue
   const [selectedOrderForJob, setSelectedOrderForJob] = useState<Order | null>(null);
@@ -2694,6 +2711,7 @@ export default function CNCWorkshopTab({
     setOperatorFormError(null);
     setShowOperatorPassword(false);
     setIsSavingOperator(false);
+    opCreateIdempotencyKeyRef.current = `op_crt_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
     setOperatorForm({
       name: '',
       loginId: '',
@@ -2711,6 +2729,8 @@ export default function CNCWorkshopTab({
     setOperatorFormError(null);
     setShowOperatorPassword(false);
     setIsSavingOperator(false);
+    opEditIdempotencyKeyRef.current = `op_upd_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
+    opStatusIdempotencyKeyRef.current = `op_sts_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
     setOperatorForm({
       name: op.name || '',
       loginId: getDisplayLoginId(op),
@@ -2728,11 +2748,22 @@ export default function CNCWorkshopTab({
     if (!canManageOperators || isSavingOperator) return;
     setOperatorFormError(null);
 
+    if (editingOperator && !isSuperAdmin && isProtectedSuperAdminTarget(editingOperator)) {
+      setOperatorFormError('Permission denied. Only an active Super Admin can modify Super Admin or Owner accounts.');
+      return;
+    }
+
+    if (editingOperator && editingOperator.id === currentUser.id && operatorForm.status !== 'ACTIVE') {
+      setOperatorFormError('Security Protection: You cannot deactivate your own active account.');
+      return;
+    }
+
+    const canManageOpCredentials = canManageStaffCredentials(currentUser, editingOperator ?? undefined);
     const cleanName = operatorForm.name.trim();
     const loginIdClean = operatorForm.loginId.trim();
     const loginIdNormalized = normalizeLoginId(loginIdClean);
     const cleanEmail = operatorForm.email.trim().toLowerCase();
-    const hasExplicitPassword = isSuperAdmin && operatorForm.password.length > 0;
+    const hasExplicitPassword = canManageOpCredentials && operatorForm.password.length > 0;
 
     if (!cleanName) {
       setOperatorFormError('Operator name is required.');
@@ -2760,6 +2791,10 @@ export default function CNCWorkshopTab({
     if (cleanEmail) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         setOperatorFormError('Please enter a valid contact email address.');
+        return;
+      }
+      if (canManageOpCredentials && (cleanEmail.endsWith('@example.com') || isInternalSyntheticAuthEmail(cleanEmail))) {
+        setOperatorFormError('Placeholder or internal synthetic emails cannot be used as contact email. Leave it blank to use the assigned Login ID.');
         return;
       }
       const duplicate = users.find(
@@ -2801,93 +2836,165 @@ export default function CNCWorkshopTab({
       if (editingOperator) {
         const previousLoginIdNormalized = normalizeLoginId(getDisplayLoginId(editingOperator));
         const loginIdChanged = loginIdNormalized !== previousLoginIdNormalized;
-        const effectiveEmail =
-          cleanEmail ||
-          (loginIdNormalized &&
-          (!editingOperator.email ||
-            isInternalSyntheticAuthEmail(editingOperator.email) ||
-            editingOperator.email.endsWith('@example.com'))
-            ? toInternalStaffAuthEmail(loginIdNormalized)
-            : editingOperator.email);
+        const previousStatus = isUserActiveStatus(editingOperator) ? 'ACTIVE' : 'INACTIVE';
+        const statusChanged = previousStatus !== operatorForm.status;
 
-        const updatedOp: User = {
-          ...editingOperator,
-          name: cleanName,
-          login_id: loginIdClean,
-          login_id_normalized: loginIdNormalized,
-          email: effectiveEmail,
-          phone: operatorForm.phone.trim(),
-          initials: computedInitials,
-          role: 'cnc_operator',
-          status: operatorForm.status,
-          is_active: operatorForm.status === 'ACTIVE',
-        };
-        await Promise.resolve(onUpdateUser?.(updatedOp));
+        if (canManageOpCredentials) {
+          const previousContactEmail = getDisplayContactEmail(editingOperator).trim().toLowerCase();
+          const emailChanged = cleanEmail !== previousContactEmail;
+          const nameChanged = cleanName !== editingOperator.name;
+          const initialsChanged = computedInitials !== editingOperator.initials;
+          const nextPhone = operatorForm.phone.trim();
+          const prevPhone = (editingOperator.phone || '').trim();
+          const phoneChanged = nextPhone !== prevPhone;
+          const roleChanged = editingOperator.role !== 'cnc_operator';
 
-        const shouldSyncRemoteCredentials =
-          isSuperAdmin &&
-          (hasExplicitPassword ||
-            (loginIdChanged && Boolean(editingOperator.auth_uid || editingOperator.password_configured)));
+          const updatePayload: Parameters<typeof updateStaffAccountRemote>[0] = {
+            userId: editingOperator.id,
+            ...(nameChanged ? { name: cleanName } : {}),
+            ...(loginIdChanged ? { loginId: loginIdClean } : {}),
+            ...(emailChanged ? { email: cleanEmail || null } : {}),
+            ...(roleChanged ? { role: 'cnc_operator' } : {}),
+            ...(initialsChanged ? { initials: computedInitials } : {}),
+            ...(phoneChanged ? { phone: nextPhone || null } : {}),
+          };
+          const hasProfileChanges = Object.keys(updatePayload).length > 1;
+          let workingOp: User = editingOperator;
+          const partialFailures: StaffLifecyclePartialFailure[] = [];
 
-        if (shouldSyncRemoteCredentials) {
           try {
-            await setStaffLoginPasswordRemote({
-              userId: updatedOp.id,
-              loginId: loginIdNormalized,
-              ...(hasExplicitPassword ? { newPassword: operatorForm.password } : {}),
+            if (hasProfileChanges) {
+              if (!opEditIdempotencyKeyRef.current) {
+                opEditIdempotencyKeyRef.current = `op_upd_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
+              }
+              const updRes = await updateStaffAccountRemote({
+                ...updatePayload,
+                idempotencyKey: opEditIdempotencyKeyRef.current,
+              });
+              workingOp = staffAccountSummaryToUser(updRes.user, workingOp);
+              if (updRes.partialFailures?.length) partialFailures.push(...updRes.partialFailures);
+              opEditIdempotencyKeyRef.current = '';
+            }
+
+            if (statusChanged) {
+              if (!opStatusIdempotencyKeyRef.current) {
+                opStatusIdempotencyKeyRef.current = `op_sts_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
+              }
+              if (operatorForm.status === 'ACTIVE') {
+                const reactRes = await reactivateStaffAccountRemote({
+                  userId: editingOperator.id,
+                  idempotencyKey: opStatusIdempotencyKeyRef.current,
+                });
+                workingOp = { ...workingOp, status: 'ACTIVE', is_active: true };
+                if (reactRes.partialFailures?.length) partialFailures.push(...reactRes.partialFailures);
+              } else {
+                const deactRes = await deactivateStaffAccountRemote({
+                  userId: editingOperator.id,
+                  status: operatorForm.status as StaffLifecycleInactiveStatus,
+                  idempotencyKey: opStatusIdempotencyKeyRef.current,
+                });
+                workingOp = { ...workingOp, status: deactRes.status, is_active: false };
+                if (deactRes.partialFailures?.length) partialFailures.push(...deactRes.partialFailures);
+              }
+              opStatusIdempotencyKeyRef.current = '';
+            }
+
+            if (hasExplicitPassword) {
+              try {
+                const pwRes = await setStaffLoginPasswordRemote({
+                  userId: workingOp.id,
+                  loginId: loginIdNormalized,
+                  newPassword: operatorForm.password,
+                });
+                workingOp = {
+                  ...workingOp,
+                  auth_uid: pwRes.uid || workingOp.auth_uid,
+                  password_configured: true,
+                  must_change_password: Boolean(pwRes.mustChangePassword),
+                  activation_status: 'ACTIVE',
+                };
+              } catch (credErr) {
+                if (onUserSyncedFromServer && (hasProfileChanges || statusChanged)) {
+                  onUserSyncedFromServer(workingOp, false);
+                }
+                setOperatorFormError(formatStaffPasswordUpdateError(credErr));
+                return;
+              }
+            }
+
+            if (onUserSyncedFromServer && (hasProfileChanges || statusChanged || hasExplicitPassword)) {
+              onUserSyncedFromServer(workingOp, false);
+            }
+
+            const partialWarning = formatStaffLifecyclePartialFailures(partialFailures);
+            setOperatorActionBanner({
+              type: partialWarning ? 'error' : 'success',
+              message: partialWarning
+                ? `Updated operator ${workingOp.name}. ${partialWarning}`
+                : hasExplicitPassword
+                  ? `Updated operator ${workingOp.name} (Login ID: ${loginIdNormalized}) and password.`
+                  : `Updated operator ${workingOp.name} (Login ID: ${loginIdNormalized}).`,
             });
-          } catch (credErr) {
-            setOperatorFormError(formatStaffPasswordUpdateError(credErr));
+          } catch (updErr) {
+            if (onUserSyncedFromServer && workingOp !== editingOperator) {
+              onUserSyncedFromServer(workingOp, false);
+            }
+            setOperatorFormError(formatStaffLifecycleError(updErr, 'update this operator account'));
             return;
           }
+        } else {
+          setOperatorFormError(
+            'Permission denied. Only an active Admin or Super Admin can modify CNC operator accounts.'
+          );
+          return;
         }
-
-        setOperatorActionBanner({
-          type: 'success',
-          message: hasExplicitPassword
-            ? `Updated operator ${updatedOp.name} (Login ID: ${loginIdNormalized}) and password.`
-            : `Updated operator ${updatedOp.name} (Login ID: ${loginIdNormalized}).`,
-        });
       } else {
         const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-        const effectiveEmail = cleanEmail || toInternalStaffAuthEmail(loginIdNormalized);
-        const newOp: User = {
-          id: `user_cnc_op_${slug || generateUUID().split('-')[0]}_${generateUUID().slice(0, 4)}`,
-          name: cleanName,
-          login_id: loginIdClean,
-          login_id_normalized: loginIdNormalized,
-          email: effectiveEmail,
-          phone: operatorForm.phone.trim(),
-          initials: computedInitials,
-          role: 'cnc_operator',
-          status: operatorForm.status,
-          is_active: operatorForm.status === 'ACTIVE',
-          password_configured: false,
-          activation_status: 'PENDING_ACTIVATION',
-          created_at: new Date().toISOString(),
-          created_by: currentUser.id,
-        };
-        await Promise.resolve(onAddUser?.(newOp));
+        const newOpId = `user_cnc_op_${slug || generateUUID().split('-')[0]}_${generateUUID().slice(0, 4)}`;
 
-        if (hasExplicitPassword) {
+        if (canManageOpCredentials) {
+          if (!opCreateIdempotencyKeyRef.current) {
+            opCreateIdempotencyKeyRef.current = `op_crt_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
+          }
           try {
-            await setStaffLoginPasswordRemote({
-              userId: newOp.id,
-              loginId: loginIdNormalized,
-              newPassword: operatorForm.password,
+            const createRes = await createStaffAccountRemote({
+              userId: newOpId,
+              name: cleanName,
+              loginId: loginIdClean,
+              ...(cleanEmail ? { email: cleanEmail } : {}),
+              role: 'cnc_operator',
+              initials: computedInitials,
+              status: operatorForm.status,
+              ...(operatorForm.phone.trim() ? { phone: operatorForm.phone.trim() } : {}),
+              ...(hasExplicitPassword ? { initialPassword: operatorForm.password, mustChangePassword: true } : {}),
+              idempotencyKey: opCreateIdempotencyKeyRef.current,
             });
-          } catch (credErr) {
-            setOperatorFormError(formatStaffPasswordUpdateError(credErr));
+            const createdOp = staffAccountSummaryToUser(createRes.user);
+            if (onUserSyncedFromServer) {
+              onUserSyncedFromServer(createdOp, true);
+            }
+            opCreateIdempotencyKeyRef.current = '';
+            const partialWarning = createRes.partialFailure
+              ? formatStaffLifecyclePartialFailures(createRes.partialFailures)
+              : null;
+            setOperatorActionBanner({
+              type: partialWarning ? 'error' : 'success',
+              message: partialWarning
+                ? `Added operator ${createdOp.name}. ${partialWarning}`
+                : hasExplicitPassword
+                  ? `Added operator ${createdOp.name} with Login ID "${createRes.loginId || loginIdNormalized}" and assigned password.`
+                  : `Added operator ${createdOp.name} (Login ID: ${createRes.loginId || loginIdNormalized}).`,
+            });
+          } catch (createErr) {
+            setOperatorFormError(formatStaffLifecycleError(createErr, 'create this operator account'));
             return;
           }
+        } else {
+          setOperatorFormError(
+            'Permission denied. Only an active Admin or Super Admin can create CNC operator accounts.'
+          );
+          return;
         }
-
-        setOperatorActionBanner({
-          type: 'success',
-          message: hasExplicitPassword
-            ? `Added operator ${newOp.name} with Login ID "${loginIdNormalized}" and assigned password.`
-            : `Added operator ${newOp.name} (Login ID: ${loginIdNormalized}). Ask a Super Admin to assign their login password.`,
-        });
       }
 
       setIsOperatorModalOpen(false);
@@ -2896,17 +3003,56 @@ export default function CNCWorkshopTab({
     }
   };
 
-  const handleToggleOperatorStatus = (op: User) => {
+  const handleToggleOperatorStatus = async (op: User) => {
     if (!canManageOperators) return;
+    if (!isSuperAdmin && isProtectedSuperAdminTarget(op)) {
+      setOperatorActionBanner({
+        type: 'error',
+        message: 'Permission denied. Only an active Super Admin can modify Super Admin or Owner accounts.',
+      });
+      return;
+    }
     const nextStatus: UserStatus = isUserActiveStatus(op) ? 'INACTIVE' : 'ACTIVE';
-    onUpdateUser?.({
-      ...op,
-      status: nextStatus,
-      is_active: nextStatus === 'ACTIVE',
-    });
+    if (op.id === currentUser.id && nextStatus !== 'ACTIVE') {
+      setOperatorActionBanner({
+        type: 'error',
+        message: 'Security Protection: You cannot deactivate your own active account.',
+      });
+      return;
+    }
+
+    if (canManageStaffCredentials(currentUser, op)) {
+      const idempotencyKey = `op_tgl_${generateUUID().replace(/-/g, '').slice(0, 14)}`;
+      try {
+        const res =
+          nextStatus === 'ACTIVE'
+            ? await reactivateStaffAccountRemote({ userId: op.id, idempotencyKey })
+            : await deactivateStaffAccountRemote({ userId: op.id, status: 'INACTIVE', idempotencyKey });
+        const syncedOp: User = { ...op, status: nextStatus, is_active: nextStatus === 'ACTIVE' };
+        if (onUserSyncedFromServer) {
+          onUserSyncedFromServer(syncedOp, false);
+        }
+        const partialWarning = res.partialFailure
+          ? formatStaffLifecyclePartialFailures(res.partialFailures)
+          : null;
+        setOperatorActionBanner({
+          type: partialWarning ? 'error' : 'success',
+          message: partialWarning
+            ? `${op.name} marked as ${nextStatus}. ${partialWarning}`
+            : `${op.name} marked as ${nextStatus}.`,
+        });
+      } catch (err) {
+        setOperatorActionBanner({
+          type: 'error',
+          message: formatStaffLifecycleError(err, `${nextStatus === 'ACTIVE' ? 'reactivate' : 'deactivate'} ${op.name}`),
+        });
+      }
+      return;
+    }
+
     setOperatorActionBanner({
-      type: 'success',
-      message: `${op.name} marked as ${nextStatus}.`,
+      type: 'error',
+      message: 'Permission denied. Only an active Admin or Super Admin can change CNC operator status.',
     });
   };
 
@@ -6269,16 +6415,35 @@ export default function CNCWorkshopTab({
                                 {isActive ? <UserX size={12} /> : <UserCheck size={12} />}
                                 <span>{isActive ? 'Deactivate' : 'Activate'}</span>
                               </button>
-                              {onDeleteUser && (
+                              {onDeleteUser && op.id !== currentUser.id && (isSuperAdmin || !isProtectedSuperAdminTarget(op)) && (
                                 <button
                                   type="button"
-                                  onClick={() => {
+                                  onClick={async () => {
                                     if (window.confirm(`Remove operator "${op.name}" from authorized users?`)) {
-                                      onDeleteUser(op.id);
-                                      setOperatorActionBanner({
-                                        type: 'success',
-                                        message: `Removed operator ${op.name}.`,
-                                      });
+                                      const res = await onDeleteUser(op.id);
+                                      if (res && typeof res === 'object') {
+                                        if (!res.ok) {
+                                          setOperatorActionBanner({
+                                            type: 'error',
+                                            message: res.error || `Unable to remove operator ${op.name}.`,
+                                          });
+                                        } else if (res.warning) {
+                                          setOperatorActionBanner({
+                                            type: 'error',
+                                            message: `Removed operator ${op.name}. ${res.warning}`,
+                                          });
+                                        } else {
+                                          setOperatorActionBanner({
+                                            type: 'success',
+                                            message: `Removed operator ${op.name}.`,
+                                          });
+                                        }
+                                      } else {
+                                        setOperatorActionBanner({
+                                          type: 'success',
+                                          message: `Removed operator ${op.name}.`,
+                                        });
+                                      }
                                     }
                                   }}
                                   className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg cursor-pointer"
@@ -6428,7 +6593,7 @@ export default function CNCWorkshopTab({
                 </div>
               </div>
 
-              {isSuperAdmin ? (
+              {canManageStaffCredentials(currentUser, editingOperator ?? undefined) ? (
                 <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl space-y-1.5">
                   <label className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
                     <KeyRound size={12} className="text-teal-700" />
@@ -6463,7 +6628,7 @@ export default function CNCWorkshopTab({
                 </div>
               ) : (
                 <div className="p-3 bg-teal-50/70 border border-teal-200/80 rounded-xl text-[11px] text-teal-900">
-                  A Super Admin can assign or reset this operator&apos;s password from <strong>Users → Edit User Authorization</strong>.
+                  An Admin or Super Admin can assign or reset this operator&apos;s password from <strong>Users → Edit User Authorization</strong>.
                 </div>
               )}
 

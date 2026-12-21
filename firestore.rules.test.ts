@@ -2598,4 +2598,437 @@ describe('OrderFlow Pro — Phase 1 Hardened Firestore Security Rules Suite', ()
       await assertSucceeds(getDoc(doc(activeManagerDb, 'mrp_hardware_permissions', ACTORS.manager.userId)));
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // 8. Phase 2 Stage 2 Step 1 — Critical Backend Security Hardening
+  // ---------------------------------------------------------------------------
+  describe('8. Phase 2 Stage 2 Step 1 — Critical Backend Security Hardening', () => {
+    const sampleLoginHash = 'b'.repeat(64);
+    const ownerInviteId = 'c'.repeat(64);
+
+    function getOwnerUidPasswordDb(
+      overrides: Record<string, unknown> = {}
+    ) {
+      return testEnv
+        .authenticatedContext(ACTORS.owner.uid, {
+          email: ACTORS.owner.email,
+          email_verified: false,
+          bhisezStaff: true,
+          staffActive: true,
+          staffRole: 'admin',
+          staffUserId: ACTORS.owner.userId,
+          authMethod: 'uid_password',
+          ...overrides,
+        })
+        .firestore();
+    }
+
+    it('blocks standard admin from creating, modifying, promoting to, or deleting super_admin and Owner records on /users', async () => {
+      const adminDb = getActorDb(ACTORS.admin);
+      const superDb = getActorDb(ACTORS.superAdmin);
+      const ownerDb = getActorDb(ACTORS.owner);
+
+      // Standard admin CANNOT create a super_admin user or Owner identity
+      await assertFails(
+        setDoc(doc(adminDb, 'users', 'user_rogue_super'), {
+          id: 'user_rogue_super',
+          name: 'Rogue Super',
+          email: 'rogue.super@bhisesworkshop.com',
+          role: 'super_admin',
+          initials: 'RS',
+          status: 'ACTIVE',
+          is_active: true,
+        })
+      );
+      await assertFails(
+        setDoc(doc(adminDb, 'users', 'user_fake_owner'), {
+          id: 'user_fake_owner',
+          name: 'Fake Owner',
+          email: ACTORS.owner.email,
+          role: 'admin',
+          initials: 'FO',
+          status: 'ACTIVE',
+          is_active: true,
+        })
+      );
+
+      // Standard admin CANNOT modify or delete Super Admin or Owner /users docs
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.superAdmin.userId), {
+          status: 'SUSPENDED',
+          is_active: false,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.owner.userId), {
+          name: 'Hijacked Owner',
+        })
+      );
+      await assertFails(
+        deleteDoc(doc(adminDb, 'users', ACTORS.superAdmin.userId))
+      );
+      await assertFails(
+        deleteDoc(doc(adminDb, 'users', ACTORS.owner.userId))
+      );
+
+      // Standard admin CANNOT promote self or staff to super_admin or change email to Owner email
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.admin.userId), {
+          role: 'super_admin',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.manager.userId), {
+          role: 'super_admin',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.manager.userId), {
+          email: ACTORS.owner.email,
+        })
+      );
+
+      // Positive control: standard admin CAN still update normal staff, and super_admin/owner CAN manage privileged accounts
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'users', ACTORS.manager.userId), {
+          notes: 'Updated by standard admin',
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(superDb, 'users', ACTORS.admin.userId), {
+          notes: 'Updated by super_admin',
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(ownerDb, 'users', ACTORS.superAdmin.userId), {
+          notes: 'Updated by verified owner',
+        })
+      );
+    });
+
+    it('blocks standard admin from self-deactivating on /users and /userAuthMap', async () => {
+      const adminDb = getActorDb(ACTORS.admin);
+
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.admin.userId), {
+          status: 'INACTIVE',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'users', ACTORS.admin.userId), {
+          is_active: false,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'userAuthMap', ACTORS.admin.uid), {
+          status: 'INACTIVE',
+        })
+      );
+
+      // Positive control: standard admin CAN update own non-status metadata
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'users', ACTORS.admin.userId), {
+          last_seen: '2026-12-21T07:00:00.000Z',
+        })
+      );
+    });
+
+    it('blocks standard admin from tampering with super_admin/Owner /userAuthMap, /userLoginIds, and /operatorInvites', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'userLoginIds', sampleLoginHash), {
+          login_id_hash: sampleLoginHash,
+          login_id_normalized: 'owner.lucee',
+          userId: ACTORS.owner.userId,
+          auth_uid: ACTORS.owner.uid,
+          updated_at: '2026-12-20T00:00:00.000Z',
+        });
+        await setDoc(doc(db, 'operatorInvites', ownerInviteId), {
+          userId: ACTORS.owner.userId,
+          role: 'admin',
+          status: 'ACTIVE',
+          updated_at: '2026-12-20T00:00:00.000Z',
+        });
+      });
+
+      const adminDb = getActorDb(ACTORS.admin);
+      const superDb = getActorDb(ACTORS.superAdmin);
+
+      // /userAuthMap attacks
+      await assertFails(
+        setDoc(doc(adminDb, 'userAuthMap', 'auth_rogue_super'), {
+          auth_uid: 'auth_rogue_super',
+          userId: ACTORS.manager.userId,
+          role: 'super_admin',
+          status: 'ACTIVE',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'userAuthMap', ACTORS.admin.uid), {
+          role: 'super_admin',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'userAuthMap', ACTORS.admin.uid), {
+          userId: ACTORS.owner.userId,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'userAuthMap', ACTORS.owner.uid), {
+          status: 'INACTIVE',
+        })
+      );
+      await assertFails(
+        deleteDoc(doc(adminDb, 'userAuthMap', ACTORS.superAdmin.uid))
+      );
+
+      // /userLoginIds attacks targeting Owner
+      await assertFails(
+        updateDoc(doc(adminDb, 'userLoginIds', sampleLoginHash), {
+          userId: ACTORS.manager.userId,
+        })
+      );
+      await assertFails(
+        deleteDoc(doc(adminDb, 'userLoginIds', sampleLoginHash))
+      );
+
+      // /operatorInvites attacks targeting Owner or super_admin role
+      await assertFails(
+        setDoc(doc(adminDb, 'operatorInvites', 'd'.repeat(64)), {
+          userId: ACTORS.manager.userId,
+          role: 'super_admin',
+          status: 'ACTIVE',
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, 'operatorInvites', ownerInviteId), {
+          status: 'INACTIVE',
+        })
+      );
+      await assertFails(
+        deleteDoc(doc(adminDb, 'operatorInvites', ownerInviteId))
+      );
+
+      // Positive control: super_admin can still manage protected mappings
+      await assertSucceeds(
+        updateDoc(doc(superDb, 'userLoginIds', sampleLoginHash), {
+          updated_at: '2026-12-21T07:00:00.000Z',
+        })
+      );
+    });
+
+    it('blocks client modification of password_configured and activation_status and blocks unverified email auth_uid takeover', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'users', 'user_pending_staff'), {
+          id: 'user_pending_staff',
+          auth_uid: 'auth_pending_staff',
+          name: 'Pending Staff',
+          email: 'pending@bhisesworkshop.com',
+          role: 'carpenter',
+          initials: 'PS',
+          status: 'ACTIVE',
+          is_active: true,
+          password_configured: false,
+          activation_status: 'PENDING_ACTIVATION',
+        });
+        await setDoc(doc(db, 'users', 'user_active_login'), {
+          id: 'user_active_login',
+          auth_uid: 'auth_active_login',
+          name: 'Active Login Staff',
+          email: 'active.login@bhisesworkshop.com',
+          role: 'carpenter',
+          initials: 'AL',
+          status: 'ACTIVE',
+          is_active: true,
+          password_configured: true,
+          activation_status: 'ACTIVE',
+        });
+      });
+
+      const pendingDb = testEnv
+        .authenticatedContext('auth_pending_staff', {
+          email: 'pending@bhisesworkshop.com',
+          email_verified: true,
+        })
+        .firestore();
+
+      // Client CANNOT flip password_configured or activation_status
+      await assertFails(
+        updateDoc(doc(pendingDb, 'users', 'user_pending_staff'), {
+          password_configured: true,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(pendingDb, 'users', 'user_pending_staff'), {
+          activation_status: 'ACTIVE',
+        })
+      );
+
+      // Unverified email spoofing an existing user CANNOT overwrite auth_uid or create /userAuthMap
+      const spooferDb = testEnv
+        .authenticatedContext('auth_attacker_uid', {
+          email: 'pending@bhisesworkshop.com',
+          email_verified: false,
+        })
+        .firestore();
+      await assertFails(
+        updateDoc(doc(spooferDb, 'users', 'user_pending_staff'), {
+          auth_uid: 'auth_attacker_uid',
+        })
+      );
+      await assertFails(
+        setDoc(doc(spooferDb, 'userAuthMap', 'auth_attacker_uid'), {
+          auth_uid: 'auth_attacker_uid',
+          userId: 'user_pending_staff',
+          role: 'carpenter',
+          status: 'ACTIVE',
+        })
+      );
+
+      // Compatibility: already-activated user sending unchanged metadata + new last_seen (LoginScreen flow) SUCCEEDS
+      const activeLoginDb = testEnv
+        .authenticatedContext('auth_active_login', {
+          email: 'active.login@bhisesworkshop.com',
+          email_verified: false,
+        })
+        .firestore();
+      await assertSucceeds(
+        updateDoc(doc(activeLoginDb, 'users', 'user_active_login'), {
+          auth_uid: 'auth_active_login',
+          password_configured: true,
+          activation_status: 'ACTIVE',
+          last_seen: '2026-12-21T07:10:00.000Z',
+        })
+      );
+    });
+
+    it('blocks unauthorized, unmapped, revoked, or spoofed /auditLogs creation while allowing active mapped staff', async () => {
+      const unmappedDb = testEnv
+        .authenticatedContext('auth_unmapped_user', {
+          email: 'stranger@gmail.com',
+          email_verified: true,
+        })
+        .firestore();
+      const revokedDb = testEnv
+        .authenticatedContext(ACTORS.manager.uid, {
+          bhisezStaff: true,
+          staffActive: false,
+          staffUserId: ACTORS.manager.userId,
+          staffRole: ACTORS.manager.role,
+        })
+        .firestore();
+      const mgrDb = getActorDb(ACTORS.manager);
+
+      const baseAudit = {
+        id: 'audit_sec_test_1',
+        event_type: 'TEST_EVENT',
+        details: 'Security audit test',
+        timestamp: '2026-12-21T07:10:00.000Z',
+      };
+
+      // Unmapped signed-in user and revoked session CANNOT create audit logs
+      await assertFails(setDoc(doc(unmappedDb, 'auditLogs', 'audit_unmapped_1'), baseAudit));
+      await assertFails(
+        setDoc(doc(revokedDb, 'auditLogs', 'audit_revoked_1'), {
+          ...baseAudit,
+          id: 'audit_revoked_1',
+        })
+      );
+
+      // Active mapped non-Super-Admin CANNOT forge another user's user_id
+      await assertFails(
+        setDoc(doc(mgrDb, 'auditLogs', 'audit_spoof_uid_1'), {
+          ...baseAudit,
+          id: 'audit_spoof_uid_1',
+          user_id: ACTORS.owner.userId,
+        })
+      );
+
+      // Positive controls: active mapped staff can create own audit log (with or without user_id)
+      await assertSucceeds(
+        setDoc(doc(mgrDb, 'auditLogs', 'audit_mgr_ok_1'), {
+          ...baseAudit,
+          id: 'audit_mgr_ok_1',
+          user_id: ACTORS.manager.userId,
+          user_email: ACTORS.manager.email,
+          user_role: ACTORS.manager.role,
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(mgrDb, 'auditLogs', 'audit_mgr_ok_2'), {
+          ...baseAudit,
+          id: 'audit_mgr_ok_2',
+          user_email: ACTORS.manager.email,
+          user_role: ACTORS.manager.role,
+        })
+      );
+    });
+
+    it('preserves legacy Owner (user_lucee_gmail, role=admin) across verified Google Sign-In and bound UID+Password sessions while rejecting spoofed Owner claims', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'recentlyDeleted', 'trash_owner_uid_pwd'), {
+          id: 'trash_owner_uid_pwd',
+          module: 'orders',
+          entityType: 'order',
+          entityId: 'ord_trash_1',
+          title: 'Trash Test',
+          status: 'IN_TRASH',
+          deletedByAuthUid: ACTORS.owner.uid,
+          deletedByUserId: ACTORS.owner.userId,
+          deletedByName: ACTORS.owner.name,
+          deletedByEmail: ACTORS.owner.email,
+          deletedByRole: 'admin',
+          deletedAt: '2026-12-20T00:00:00.000Z',
+          expiresAt: '2027-01-20T00:00:00.000Z',
+          schemaVersion: 1,
+          snapshot: { id: 'ord_trash_1' },
+        });
+      });
+
+      const ownerGoogleDb = getActorDb(ACTORS.owner);
+      const ownerUidPwdDb = getOwnerUidPasswordDb();
+      const spoofUnverifiedOwnerDb = getActorDb(ACTORS.ownerSpoofUnverified);
+      const spoofClaimWrongUidDb = testEnv
+        .authenticatedContext('auth_attacker_owner_claim', {
+          email: ACTORS.owner.email,
+          email_verified: false,
+          bhisezStaff: true,
+          staffActive: true,
+          staffRole: 'admin',
+          staffUserId: ACTORS.owner.userId,
+          authMethod: 'uid_password',
+        })
+        .firestore();
+
+      // Legitimate Owner UID+Password session (email_verified=false, bound claims + userAuthMap + users/user_lucee_gmail)
+      // retains Super Admin privileges (e.g., managing super_admin user and hardware item read)
+      await assertSucceeds(
+        updateDoc(doc(ownerUidPwdDb, 'users', ACTORS.superAdmin.userId), {
+          notes: 'Owner UID+Password update allowed',
+        })
+      );
+      await assertSucceeds(
+        deleteDoc(doc(ownerUidPwdDb, 'recentlyDeleted', 'trash_owner_uid_pwd'))
+      );
+
+      // Legitimate verified Google Owner remains able to read /users
+      await assertSucceeds(getDoc(doc(ownerGoogleDb, 'users', ACTORS.superAdmin.userId)));
+
+      // Unverified email claiming owner email WITHOUT uid_password binding is DENIED
+      await assertFails(
+        updateDoc(doc(spoofUnverifiedOwnerDb, 'users', ACTORS.superAdmin.userId), {
+          notes: 'Spoof attempt',
+        })
+      );
+
+      // Forged uid_password owner claims with mismatched auth.uid is DENIED
+      await assertFails(
+        updateDoc(doc(spoofClaimWrongUidDb, 'users', ACTORS.superAdmin.userId), {
+          notes: 'Mismatched UID spoof',
+        })
+      );
+    });
+  });
 });

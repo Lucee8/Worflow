@@ -33,36 +33,61 @@ import {
   UserCheck,
   Mail,
 } from 'lucide-react';
-import { isSuperAdminUser } from '../permissions';
+import {
+  canAssignStaffRole,
+  canDeactivateStaffTarget,
+  canDeleteStaffTarget,
+  canManageStaffCredentials,
+  canManageStaffTarget,
+  isOwnerEmail,
+  isProtectedSuperAdminTarget,
+  isSuperAdminUser,
+} from '../permissions';
 import {
   getDisplayContactEmail,
   getDisplayLoginId,
   isInternalSyntheticAuthEmail,
   normalizeLoginId,
   suggestLoginIdFromUser,
-  toInternalStaffAuthEmail,
   validateAssignedLoginId,
 } from '../db/loginIdUtils';
 import {
+  createStaffAccountRemote,
+  deactivateStaffAccountRemote,
+  formatStaffLifecycleError,
+  formatStaffLifecyclePartialFailures,
   formatStaffPasswordUpdateError,
+  reactivateStaffAccountRemote,
   setStaffLoginPasswordRemote,
+  staffAccountSummaryToUser,
+  updateStaffAccountRemote,
+  type StaffLifecycleInactiveStatus,
+  type StaffLifecyclePartialFailure,
 } from '../db/staffAuthService';
+
+interface DeleteUserActionResult {
+  ok: boolean;
+  error?: string;
+  warning?: string;
+}
 
 interface UsersTabProps {
   users: User[];
   auditLogs?: AuditLog[];
   onAddUser: (user: User) => void | Promise<void>;
   onUpdateUser: (updatedUser: User) => void | Promise<void>;
-  onDeleteUser: (userId: string) => void;
+  onDeleteUser: (userId: string) => void | Promise<void | DeleteUserActionResult>;
+  onUserSyncedFromServer?: (user: User, isNew: boolean) => void;
   currentUser: User;
 }
 
 export default function UsersTab({ 
   users, 
   auditLogs = [],
-  onAddUser, 
-  onUpdateUser, 
+  onAddUser: _onAddUser, 
+  onUpdateUser: _onUpdateUser, 
   onDeleteUser, 
+  onUserSyncedFromServer,
   currentUser 
 }: UsersTabProps) {
   const [searchTerm, setSearchTerm] = React.useState('');
@@ -76,6 +101,7 @@ export default function UsersTab({
   const [serverTimeOffsetMs, setServerTimeOffsetMs] = React.useState<number>(0);
   const [presenceError, setPresenceError] = React.useState<string | null>(null);
   const isSuperAdmin = isSuperAdminUser(currentUser);
+  const canAssignSuperAdmin = canAssignStaffRole(currentUser, 'super_admin');
 
   // Subscribe to RTDB live staff presence only while Staff Directory is mounted for authorized Admin users
   React.useEffect(() => {
@@ -136,6 +162,9 @@ export default function UsersTab({
   const [showLoginPassword, setShowLoginPassword] = React.useState(false);
   const [passwordUpdateError, setPasswordUpdateError] = React.useState<string | null>(null);
   const [isSavingUserEdit, setIsSavingUserEdit] = React.useState(false);
+  const createIdempotencyKeyRef = React.useRef<string>('');
+  const editIdempotencyKeyRef = React.useRef<string>('');
+  const statusIdempotencyKeyRef = React.useRef<string>('');
 
   // Compute metric cards
   const totalUsers = users.length;
@@ -174,6 +203,14 @@ export default function UsersTab({
   });
 
   const handleEditClick = (u: User) => {
+    if (!canManageStaffTarget(currentUser, u)) {
+      setResetFeedback({
+        email: getDisplayLoginId(u) || u.email,
+        status: 'error',
+        message: 'Permission denied. Only an active Super Admin can modify Super Admin or Owner accounts.',
+      });
+      return;
+    }
     setEditingUser(u);
     setFullName(u.name);
     setUserLoginId(getDisplayLoginId(u));
@@ -190,6 +227,8 @@ export default function UsersTab({
     setShowLoginPassword(false);
     setPasswordUpdateError(null);
     setIsSavingUserEdit(false);
+    editIdempotencyKeyRef.current = `upd_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
+    statusIdempotencyKeyRef.current = `sts_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
     setShowAddModal(false);
   };
 
@@ -207,6 +246,7 @@ export default function UsersTab({
     setShowLoginPassword(false);
     setPasswordUpdateError(null);
     setIsSavingUserEdit(false);
+    createIdempotencyKeyRef.current = `crt_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
     setShowAddModal(true);
   };
 
@@ -243,10 +283,23 @@ export default function UsersTab({
       return;
     }
 
+    if (!canAssignStaffRole(currentUser, userRole)) {
+      setPasswordUpdateError('Permission denied. Only an active Super Admin can assign the Super Admin role.');
+      return;
+    }
+
     const emailClean = userEmail.trim().toLowerCase();
     if (emailClean) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
         setPasswordUpdateError('Contact email format is invalid.');
+        return;
+      }
+      if (emailClean.endsWith('@example.com') || isInternalSyntheticAuthEmail(emailClean)) {
+        setPasswordUpdateError('Placeholder or internal synthetic emails cannot be set as contact email. Leave it blank to use the assigned Login ID.');
+        return;
+      }
+      if (!isSuperAdmin && isOwnerEmail(emailClean)) {
+        setPasswordUpdateError('Permission denied. The Owner email address is reserved.');
         return;
       }
       const existingEmail = users.find((u) => (u.email || '').trim().toLowerCase() === emailClean);
@@ -256,7 +309,8 @@ export default function UsersTab({
       }
     }
 
-    const hasExplicitPassword = isSuperAdmin && loginPassword.length > 0;
+    const canSetNewUserCredentials = canManageStaffCredentials(currentUser);
+    const hasExplicitPassword = canSetNewUserCredentials && loginPassword.length > 0;
     if (hasExplicitPassword) {
       if (loginPassword.length < 8 || loginPassword.length > 128 || !loginPassword.trim()) {
         setPasswordUpdateError(
@@ -266,57 +320,52 @@ export default function UsersTab({
       }
     }
 
-    const effectiveEmail = emailClean || toInternalStaffAuthEmail(loginIdNormalized);
-    const newUser: User = {
-      id: 'user_' + generateUUID().split('-')[0],
-      name: fullName.trim(),
-      login_id: loginIdClean,
-      login_id_normalized: loginIdNormalized,
-      email: effectiveEmail,
-      role: userRole,
-      initials: initials.trim().toUpperCase(),
-      status: userStatus,
-      is_active: userStatus === 'ACTIVE',
-      phone: userPhone.trim() || undefined,
-      password_configured: false,
-      activation_status: 'PENDING_ACTIVATION',
-      last_seen: 'Never active yet',
-      created_at: new Date().toISOString(),
-      created_by: currentUser.id,
-      ...(customMrpAccess ? { permissions: ['mrp'] } : {}),
-    };
-
+    if (!createIdempotencyKeyRef.current) {
+      createIdempotencyKeyRef.current = `crt_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
+    }
+    const newUserId = 'user_' + generateUUID().split('-')[0];
     setIsSavingUserEdit(true);
     try {
-      await Promise.resolve(onAddUser(newUser));
-      if (hasExplicitPassword) {
-        try {
-          await setStaffLoginPasswordRemote({
-            userId: newUser.id,
-            loginId: loginIdNormalized,
-            newPassword: loginPassword,
-          });
-          setResetFeedback({
-            email: loginIdNormalized,
-            status: 'success',
-            message: `Created staff account "${newUser.name}" with Login ID "${loginIdNormalized}" and assigned password.`,
-          });
-          setTimeout(() => setResetFeedback(null), 5000);
-        } catch (passwordErr) {
-          setPasswordUpdateError(formatStaffPasswordUpdateError(passwordErr));
-          return;
-        }
-      } else {
-        setResetFeedback({
-          email: loginIdNormalized,
-          status: 'success',
-          message: `Created staff account "${newUser.name}" (Login ID: ${loginIdNormalized}).`,
-        });
+      const result = await createStaffAccountRemote({
+        userId: newUserId,
+        name: fullName.trim(),
+        loginId: loginIdClean,
+        ...(emailClean ? { email: emailClean } : {}),
+        role: userRole,
+        initials: initials.trim().toUpperCase(),
+        status: userStatus,
+        ...(userPhone.trim() ? { phone: userPhone.trim() } : {}),
+        ...(customMrpAccess ? { permissions: ['mrp'] } : {}),
+        ...(hasExplicitPassword ? { initialPassword: loginPassword, mustChangePassword: true } : {}),
+        idempotencyKey: createIdempotencyKeyRef.current,
+      });
+
+      const createdUser = staffAccountSummaryToUser(result.user);
+      if (onUserSyncedFromServer) {
+        onUserSyncedFromServer(createdUser, true);
+      }
+
+      const partialWarning = result.partialFailure
+        ? formatStaffLifecyclePartialFailures(result.partialFailures)
+        : null;
+      setResetFeedback({
+        email: result.loginId || loginIdNormalized,
+        status: partialWarning ? 'error' : 'success',
+        message: partialWarning
+          ? `Created staff account "${createdUser.name}" (${result.loginId || loginIdNormalized}). ${partialWarning}`
+          : hasExplicitPassword
+            ? `Created staff account "${createdUser.name}" with Login ID "${result.loginId || loginIdNormalized}" and assigned password.`
+            : `Created staff account "${createdUser.name}" (Login ID: ${result.loginId || loginIdNormalized}).`,
+      });
+      if (!partialWarning) {
         setTimeout(() => setResetFeedback(null), 5000);
       }
+      createIdempotencyKeyRef.current = '';
       setLoginPassword('');
       setShowLoginPassword(false);
       setShowAddModal(false);
+    } catch (createErr) {
+      setPasswordUpdateError(formatStaffLifecycleError(createErr, 'create this staff account'));
     } finally {
       setIsSavingUserEdit(false);
     }
@@ -337,16 +386,38 @@ export default function UsersTab({
       return;
     }
 
-    // Safety guard: prevent self-demotion or self-locking
-    if (editingUser.id === currentUser.id && userStatus !== 'ACTIVE') {
-      alert('Security Protection: You cannot suspend or deactivate your own active session.');
+    if (!canManageStaffTarget(currentUser, editingUser)) {
+      setPasswordUpdateError('Permission denied. Only an active Super Admin can modify Super Admin or Owner accounts.');
       return;
     }
 
+    if (userRole !== editingUser.role && !canAssignStaffRole(currentUser, userRole)) {
+      setPasswordUpdateError('Permission denied. Only an active Super Admin can assign the Super Admin role.');
+      return;
+    }
+
+    // Safety guard: prevent self-demotion or self-locking
+    if (editingUser.id === currentUser.id && userStatus !== 'ACTIVE') {
+      setPasswordUpdateError('Security Protection: You cannot suspend or deactivate your own active account.');
+      return;
+    }
+
+    const previousStatus = (editingUser.status || (editingUser.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase() as UserStatus;
+    const statusChanged = previousStatus !== userStatus;
+    if (
+      previousStatus === 'ACTIVE' &&
+      userStatus !== 'ACTIVE' &&
+      !canDeactivateStaffTarget(currentUser, editingUser)
+    ) {
+      setPasswordUpdateError('Permission denied. You are not authorized to deactivate this account.');
+      return;
+    }
+
+    const canManageEditingCredentials = canManageStaffCredentials(currentUser, editingUser);
     const previousLoginIdNormalized = normalizeLoginId(getDisplayLoginId(editingUser));
     const loginIdClean = userLoginId.trim();
     const loginIdNormalized = normalizeLoginId(loginIdClean);
-    const hasExplicitNewPassword = isSuperAdmin && loginPassword.length > 0;
+    const hasExplicitNewPassword = canManageEditingCredentials && loginPassword.length > 0;
     const loginIdChanged = Boolean(loginIdNormalized) && loginIdNormalized !== previousLoginIdNormalized;
 
     if (loginIdClean || hasExplicitNewPassword) {
@@ -369,9 +440,19 @@ export default function UsersTab({
     }
 
     const emailClean = userEmail.trim().toLowerCase();
+    const previousContactEmail = getDisplayContactEmail(editingUser).trim().toLowerCase();
+    const emailChanged = emailClean !== previousContactEmail;
     if (emailClean) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
         setPasswordUpdateError('Contact email format is invalid.');
+        return;
+      }
+      if (emailClean.endsWith('@example.com') || isInternalSyntheticAuthEmail(emailClean)) {
+        setPasswordUpdateError('Placeholder or internal synthetic emails cannot be set as contact email. Leave it blank to use the assigned Login ID.');
+        return;
+      }
+      if (!isSuperAdmin && isOwnerEmail(emailClean) && !isOwnerEmail(editingUser.email)) {
+        setPasswordUpdateError('Permission denied. The Owner email address is reserved.');
         return;
       }
       const duplicateEmail = users.find(
@@ -394,15 +475,6 @@ export default function UsersTab({
       }
     }
 
-    const effectiveEmail =
-      emailClean ||
-      (loginIdNormalized &&
-      (!editingUser.email ||
-        isInternalSyntheticAuthEmail(editingUser.email) ||
-        editingUser.email.endsWith('@example.com'))
-        ? toInternalStaffAuthEmail(loginIdNormalized)
-        : editingUser.email);
-
     const preservedOtherPerms = Array.isArray(editingUser.permissions)
       ? editingUser.permissions
           .map((p) => String(p).trim().toLowerCase())
@@ -411,55 +483,148 @@ export default function UsersTab({
     const nextPermissions = customMrpAccess
       ? Array.from(new Set([...preservedOtherPerms, 'mrp']))
       : preservedOtherPerms;
+    const prevPermsSorted = Array.isArray(editingUser.permissions)
+      ? Array.from(new Set(editingUser.permissions.map((p) => String(p).trim().toLowerCase()).filter(Boolean))).sort()
+      : [];
+    const nextPermsSorted = [...nextPermissions].sort();
+    const permissionsChanged =
+      prevPermsSorted.length !== nextPermsSorted.length ||
+      prevPermsSorted.some((p, i) => p !== nextPermsSorted[i]);
 
-    const updated: User = {
-      ...editingUser,
-      name: fullName.trim(),
-      ...(loginIdClean ? { login_id: loginIdClean, login_id_normalized: loginIdNormalized } : {}),
-      email: effectiveEmail,
-      role: userRole,
-      initials: initials.trim().toUpperCase(),
-      status: userStatus,
-      is_active: userStatus === 'ACTIVE',
-      phone: userPhone.trim() || undefined,
-      permissions: nextPermissions,
+    const nameChanged = fullName.trim() !== editingUser.name;
+    const initialsChanged = initials.trim().toUpperCase() !== editingUser.initials;
+    const roleChanged = userRole !== editingUser.role;
+    const nextPhone = userPhone.trim();
+    const prevPhone = (editingUser.phone || '').trim();
+    const phoneChanged = nextPhone !== prevPhone;
+
+    const updatePayload: Parameters<typeof updateStaffAccountRemote>[0] = {
+      userId: editingUser.id,
+      ...(nameChanged ? { name: fullName.trim() } : {}),
+      ...(loginIdChanged && loginIdClean ? { loginId: loginIdClean } : {}),
+      ...(emailChanged ? { email: emailClean || null } : {}),
+      ...(roleChanged ? { role: userRole } : {}),
+      ...(initialsChanged ? { initials: initials.trim().toUpperCase() } : {}),
+      ...(phoneChanged ? { phone: nextPhone || null } : {}),
+      ...(permissionsChanged ? { permissions: nextPermissions } : {}),
     };
+    const hasProfileChanges = Object.keys(updatePayload).length > 1;
 
     setIsSavingUserEdit(true);
+    let workingUser: User = editingUser;
+    const partialFailures: StaffLifecyclePartialFailure[] = [];
+
     try {
-      await Promise.resolve(onUpdateUser(updated));
+      // 1. Profile / role / Login ID / email / permissions update via Stage 1 callable (status handled separately below)
+      if (hasProfileChanges) {
+        if (!editIdempotencyKeyRef.current) {
+          editIdempotencyKeyRef.current = `upd_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
+        }
+        const updateRes = await updateStaffAccountRemote({
+          ...updatePayload,
+          idempotencyKey: editIdempotencyKeyRef.current,
+        });
+        workingUser = staffAccountSummaryToUser(updateRes.user, workingUser);
+        if (updateRes.partialFailures?.length) {
+          partialFailures.push(...updateRes.partialFailures);
+        }
+        editIdempotencyKeyRef.current = '';
+      }
 
-      const shouldSyncRemoteCredentials =
-        isSuperAdmin &&
-        (hasExplicitNewPassword ||
-          (loginIdChanged && Boolean(editingUser.auth_uid || editingUser.password_configured)));
+      // 2. Status transitions strictly via dedicated deactivate / reactivate Stage 1 callables
+      if (statusChanged) {
+        if (!statusIdempotencyKeyRef.current) {
+          statusIdempotencyKeyRef.current = `sts_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
+        }
+        if (userStatus === 'ACTIVE') {
+          const reactRes = await reactivateStaffAccountRemote({
+            userId: editingUser.id,
+            idempotencyKey: statusIdempotencyKeyRef.current,
+          });
+          workingUser = { ...workingUser, status: 'ACTIVE', is_active: true };
+          if (reactRes.partialFailures?.length) {
+            partialFailures.push(...reactRes.partialFailures);
+          }
+        } else {
+          const deactRes = await deactivateStaffAccountRemote({
+            userId: editingUser.id,
+            status: userStatus as StaffLifecycleInactiveStatus,
+            idempotencyKey: statusIdempotencyKeyRef.current,
+          });
+          workingUser = { ...workingUser, status: deactRes.status, is_active: false };
+          if (deactRes.partialFailures?.length) {
+            partialFailures.push(...deactRes.partialFailures);
+          }
+        }
+        statusIdempotencyKeyRef.current = '';
+      }
 
-      if (shouldSyncRemoteCredentials) {
+      // 3. Explicit password set/reset via Phase 1 credential callable
+      let passwordActionMsg: string | null = null;
+      if (hasExplicitNewPassword && canManageEditingCredentials) {
         try {
-          const result = await setStaffLoginPasswordRemote({
-            userId: updated.id,
+          const pwRes = await setStaffLoginPasswordRemote({
+            userId: workingUser.id,
             ...(loginIdNormalized ? { loginId: loginIdNormalized } : {}),
-            ...(hasExplicitNewPassword ? { newPassword: loginPassword } : {}),
+            newPassword: loginPassword,
           });
-          setResetFeedback({
-            email: loginIdNormalized || updated.email,
-            status: 'success',
-            message: hasExplicitNewPassword
-              ? result.action === 'updated_existing_uid'
-                ? `Updated Login ID "${result.loginId || loginIdNormalized}" and password for ${updated.name} (existing UID preserved).`
-                : `Configured Login ID "${result.loginId || loginIdNormalized}" and password for ${updated.name}.`
-              : `Updated Login ID to "${result.loginId || loginIdNormalized}" for ${updated.name}.`,
-          });
-          setTimeout(() => setResetFeedback(null), 5000);
+          workingUser = {
+            ...workingUser,
+            auth_uid: pwRes.uid || workingUser.auth_uid,
+            password_configured: true,
+            must_change_password: Boolean(pwRes.mustChangePassword),
+            activation_status: 'ACTIVE',
+          };
+          passwordActionMsg =
+            pwRes.action === 'updated_existing_uid'
+              ? `Updated Login ID "${pwRes.loginId || loginIdNormalized}" and password for ${workingUser.name} (existing UID preserved).`
+              : `Configured Login ID "${pwRes.loginId || loginIdNormalized}" and password for ${workingUser.name}.`;
         } catch (passwordErr) {
+          if (onUserSyncedFromServer && (hasProfileChanges || statusChanged)) {
+            onUserSyncedFromServer(workingUser, false);
+          }
           setPasswordUpdateError(formatStaffPasswordUpdateError(passwordErr));
           return;
         }
+      }
+
+      if (onUserSyncedFromServer && (hasProfileChanges || statusChanged || hasExplicitNewPassword)) {
+        onUserSyncedFromServer(workingUser, false);
+      }
+
+      const partialWarning = formatStaffLifecyclePartialFailures(partialFailures);
+      if (partialWarning) {
+        setResetFeedback({
+          email: loginIdNormalized || workingUser.email,
+          status: 'error',
+          message: `Updated ${workingUser.name}. ${partialWarning}`,
+        });
+      } else if (passwordActionMsg) {
+        setResetFeedback({
+          email: loginIdNormalized || workingUser.email,
+          status: 'success',
+          message: passwordActionMsg,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
+      } else if (statusChanged) {
+        setResetFeedback({
+          email: loginIdNormalized || workingUser.email,
+          status: 'success',
+          message: `Updated account status for ${workingUser.name} to ${userStatus}.`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
       } else if (loginIdChanged) {
         setResetFeedback({
           email: loginIdNormalized,
           status: 'success',
-          message: `Assigned Login ID "${loginIdNormalized}" to ${updated.name}.`,
+          message: `Assigned Login ID "${loginIdNormalized}" to ${workingUser.name}.`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
+      } else if (hasProfileChanges) {
+        setResetFeedback({
+          email: loginIdNormalized || workingUser.email,
+          status: 'success',
+          message: `Updated profile settings for ${workingUser.name}.`,
         });
         setTimeout(() => setResetFeedback(null), 5000);
       }
@@ -467,6 +632,11 @@ export default function UsersTab({
       setLoginPassword('');
       setShowLoginPassword(false);
       setEditingUser(null);
+    } catch (updateErr) {
+      if (onUserSyncedFromServer && workingUser !== editingUser) {
+        onUserSyncedFromServer(workingUser, false);
+      }
+      setPasswordUpdateError(formatStaffLifecycleError(updateErr, 'update this staff account'));
     } finally {
       setIsSavingUserEdit(false);
     }
@@ -527,14 +697,31 @@ export default function UsersTab({
         </div>
       </div>
 
-      {/* Password Reset Feedback Notification */}
+      {/* Feedback Notification */}
       {resetFeedback && (
-        <div className="bg-emerald-50 border border-emerald-200 p-3.5 rounded-xl flex items-center justify-between text-emerald-900 text-xs font-semibold">
+        <div
+          className={`border p-3.5 rounded-xl flex items-center justify-between text-xs font-semibold ${
+            resetFeedback.status === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
           <div className="flex items-center gap-2">
-            <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+            {resetFeedback.status === 'error' ? (
+              <ShieldAlert size={16} className="text-rose-600 shrink-0" />
+            ) : (
+              <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+            )}
             <span>{resetFeedback.message}</span>
           </div>
-          <button onClick={() => setResetFeedback(null)} className="text-emerald-700 hover:text-emerald-900">
+          <button
+            onClick={() => setResetFeedback(null)}
+            className={
+              resetFeedback.status === 'error'
+                ? 'text-rose-700 hover:text-rose-900'
+                : 'text-emerald-700 hover:text-emerald-900'
+            }
+          >
             <X size={14} />
           </button>
         </div>
@@ -655,6 +842,9 @@ export default function UsersTab({
                   {filteredUsers.map((user) => {
                     const status = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
                     const isSelf = currentUser.id === user.id;
+                    const canManageRow = canManageStaffTarget(currentUser, user);
+                    const canDeleteRow = canDeleteStaffTarget(currentUser, user);
+                    const isProtectedRow = isProtectedSuperAdminTarget(user);
                     const displayLoginId = getDisplayLoginId(user);
                     const displayContactEmail = getDisplayContactEmail(user);
                     const presence = resolveStaffPresenceFromMap(user, presenceMap, effectiveServerNowMs);
@@ -789,24 +979,55 @@ export default function UsersTab({
                         <td className="py-3.5 px-4 text-right shrink-0">
                           <div className="flex items-center justify-end gap-1.5">
                             {/* Edit User */}
-                            <button
-                              type="button"
-                              onClick={() => handleEditClick(user)}
-                              className="bg-stone-100 hover:bg-[#593622] hover:text-white p-1.5 rounded-lg text-stone-600 transition cursor-pointer"
-                              title="Edit User Authorization & Credentials"
-                            >
-                              <Edit2 size={12} strokeWidth={2.5} />
-                            </button>
+                            {canManageRow ? (
+                              <button
+                                type="button"
+                                onClick={() => handleEditClick(user)}
+                                className="bg-stone-100 hover:bg-[#593622] hover:text-white p-1.5 rounded-lg text-stone-600 transition cursor-pointer"
+                                title="Edit User Authorization & Credentials"
+                              >
+                                <Edit2 size={12} strokeWidth={2.5} />
+                              </button>
+                            ) : (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[9px] font-bold uppercase tracking-wider bg-stone-100 text-stone-400 border border-stone-200 select-none"
+                                title={isProtectedRow ? 'Protected Super Admin / Owner account' : 'Read-only account'}
+                              >
+                                <Lock size={10} /> Protected
+                              </span>
+                            )}
 
                             {/* Delete User */}
-                            {!isSelf && (
+                            {canDeleteRow && (
                               confirmDeleteId === user.id ? (
                                 <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      onDeleteUser(user.id);
+                                    onClick={async () => {
                                       setConfirmDeleteId(null);
+                                      const res = await onDeleteUser(user.id);
+                                      if (res && typeof res === 'object') {
+                                        if (!res.ok) {
+                                          setResetFeedback({
+                                            email: displayLoginId || user.email,
+                                            status: 'error',
+                                            message: res.error || `Unable to delete ${user.name}.`,
+                                          });
+                                        } else if (res.warning) {
+                                          setResetFeedback({
+                                            email: displayLoginId || user.email,
+                                            status: 'error',
+                                            message: `Archived ${user.name}. ${res.warning}`,
+                                          });
+                                        } else {
+                                          setResetFeedback({
+                                            email: displayLoginId || user.email,
+                                            status: 'success',
+                                            message: `Archived staff account "${user.name}".`,
+                                          });
+                                          setTimeout(() => setResetFeedback(null), 5000);
+                                        }
+                                      }
                                     }}
                                     className="bg-rose-600 hover:bg-rose-700 text-white font-mono px-2 py-1 text-[9px] font-black rounded uppercase shadow-sm cursor-pointer transition whitespace-nowrap"
                                   >
@@ -971,7 +1192,9 @@ export default function UsersTab({
                     onChange={(e) => setUserRole(e.target.value as any)}
                     className="w-full p-2 bg-stone-50 border border-stone-250 focus:outline-none rounded-xl font-bold text-stone-700"
                   >
-                    <option value="super_admin">Super Admin (Full Access)</option>
+                    {(canAssignSuperAdmin || userRole === 'super_admin') && (
+                      <option value="super_admin">Super Admin (Full Access)</option>
+                    )}
                     <option value="admin">Administrator (Full Access)</option>
                     <option value="manager">Manager (CRM &amp; Orders)</option>
                     <option value="wood_tab_manager">Wood Tab Manager (Wood Only)</option>
@@ -1002,14 +1225,20 @@ export default function UsersTab({
                 <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Account Status *</label>
                 <select
                   value={userStatus}
+                  disabled={Boolean(editingUser && editingUser.id === currentUser.id)}
                   onChange={(e) => setUserStatus(e.target.value as UserStatus)}
-                  className="w-full p-2 bg-stone-50 border border-stone-250 focus:outline-none rounded-xl font-bold text-stone-700"
+                  className="w-full p-2 bg-stone-50 border border-stone-250 focus:outline-none rounded-xl font-bold text-stone-700 disabled:bg-stone-100 disabled:text-stone-500"
                 >
                   <option value="ACTIVE">ACTIVE (Authorized to enter app)</option>
                   <option value="INACTIVE">INACTIVE (Access blocked)</option>
                   <option value="SUSPENDED">SUSPENDED (Access blocked)</option>
                   <option value="LOCKED">LOCKED (Security lock)</option>
                 </select>
+                {editingUser && editingUser.id === currentUser.id && (
+                  <p className="text-[10px] text-amber-800 mt-1">
+                    Security protection prevents deactivating or suspending your own active account.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1050,9 +1279,9 @@ export default function UsersTab({
                     <KeyRound size={12} className="text-[#593622]" />
                     <span>Login Credentials</span>
                   </span>
-                  {isSuperAdmin && (
+                  {canManageStaffCredentials(currentUser, editingUser ?? undefined) && (
                     <span className="bg-amber-100 text-amber-900 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border border-amber-200">
-                      Super Admin Managed
+                      {isSuperAdmin ? 'Super Admin Managed' : 'Admin Managed'}
                     </span>
                   )}
                 </div>
@@ -1088,7 +1317,7 @@ export default function UsersTab({
                       id="user-login-id-input"
                       type="text"
                       required={!editingUser}
-                      disabled={Boolean(editingUser) && !isSuperAdmin}
+                      disabled={Boolean(editingUser) && !canManageStaffCredentials(currentUser, editingUser)}
                       autoComplete="off"
                       autoCapitalize="none"
                       spellCheck={false}
@@ -1106,7 +1335,7 @@ export default function UsersTab({
                   </p>
                 </div>
 
-                {isSuperAdmin && (
+                {canManageStaffCredentials(currentUser, editingUser ?? undefined) && (
                   <div className="space-y-1.5">
                     <label
                       htmlFor="edit-user-login-password"

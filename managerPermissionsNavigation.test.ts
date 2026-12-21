@@ -53,9 +53,22 @@ class MockTimestamp {
 }
 
 const SERVER_TIMESTAMP_SENTINEL = { __mockServerTimestamp: true };
+const DELETE_FIELD_SENTINEL = { __mockDeleteField: true };
+
+function isDeleteFieldSentinel(value: unknown): boolean {
+  return (
+    value === DELETE_FIELD_SENTINEL ||
+    (typeof value === 'object' &&
+      value !== null &&
+      Boolean((value as Record<string, unknown>).__mockDeleteField))
+  );
+}
 
 function cloneAndResolve<T>(value: T, resolveSentinels = false): T {
   if (value === null || value === undefined) return value;
+  if (isDeleteFieldSentinel(value)) {
+    return value;
+  }
   if (
     value === SERVER_TIMESTAMP_SENTINEL ||
     (typeof value === 'object' && (value as Record<string, unknown>).__mockServerTimestamp)
@@ -214,11 +227,23 @@ class InMemoryFirestoreDb {
     }
     const resolved = cloneAndResolve(op.data || {}, true);
     if (op.type === 'set' && !op.merge) {
+      for (const [k, v] of Object.entries(resolved)) {
+        if (isDeleteFieldSentinel(v)) {
+          delete resolved[k];
+        }
+      }
       this.docs.set(op.ref.path, { data: resolved });
       return;
     }
-    const existing = this.docs.get(op.ref.path)?.data || {};
-    this.docs.set(op.ref.path, { data: { ...existing, ...resolved } });
+    const existing = { ...(this.docs.get(op.ref.path)?.data || {}) };
+    for (const [k, v] of Object.entries(resolved)) {
+      if (isDeleteFieldSentinel(v)) {
+        delete existing[k];
+      } else {
+        existing[k] = v;
+      }
+    }
+    this.docs.set(op.ref.path, { data: existing });
   }
 
   writeBatch() {
@@ -285,6 +310,7 @@ if (!(globalThis as Record<string, unknown>)[HOOK_KEY]) {
     persistentLocalCache: () => ({}),
     persistentMultipleTabManager: () => ({}),
     serverTimestamp: () => SERVER_TIMESTAMP_SENTINEL,
+    deleteField: () => DELETE_FIELD_SENTINEL,
     collection: (first: InMemoryFirestoreDb | MockDocRef, ...segs: string[]) =>
       (first && (first as InMemoryFirestoreDb).collection ? (first as InMemoryFirestoreDb) : DEFAULT_DB).collection(first, ...segs),
     doc: (first: InMemoryFirestoreDb | MockCollectionRef | MockDocRef, ...segs: string[]) => {
@@ -339,6 +365,7 @@ if (!(globalThis as Record<string, unknown>)[HOOK_KEY]) {
     inMemoryPersistence: {},
     browserPopupRedirectResolver: {},
     onAuthStateChanged: () => () => {},
+    onIdTokenChanged: () => () => {},
     signOut: async () => {
       MOCK_AUTH_STATE.currentUser = null;
     },
@@ -381,6 +408,7 @@ if (!(globalThis as Record<string, unknown>)[HOOK_KEY]) {
           'export const setDoc = s.setDoc;',
           'export const updateDoc = s.updateDoc;',
           'export const deleteDoc = s.deleteDoc;',
+          'export const deleteField = s.deleteField;',
           'export const runTransaction = s.runTransaction;',
           'export const writeBatch = s.writeBatch;',
           'export const onSnapshot = s.onSnapshot;',
@@ -397,6 +425,7 @@ if (!(globalThis as Record<string, unknown>)[HOOK_KEY]) {
           'export const inMemoryPersistence = a.inMemoryPersistence;',
           'export const browserPopupRedirectResolver = a.browserPopupRedirectResolver;',
           'export const onAuthStateChanged = a.onAuthStateChanged;',
+          'export const onIdTokenChanged = a.onIdTokenChanged;',
           'export const signOut = a.signOut;',
           'export const sendPasswordResetEmail = a.sendPasswordResetEmail;',
         ].join('\\n');
@@ -739,10 +768,38 @@ describe('Manager Permissions, Sidebar Navigation & Hardened Soft-Delete Archite
       () => softDeleteFnMod.executeSoftDeleteCRMQuotation(null, { quotationId: sampleQuote.id }, serverDeps),
       (err: unknown) => err instanceof softDeleteFnMod.ServerSoftDeleteError && err.code === 'unauthenticated'
     );
+    // Reject genuinely unauthorized email_verified=false identities (Phase 1 intentionally allows
+    // active, mapped UID+Password staff with email_verified=false; see staffLoginPassword.test.ts).
     await assert.rejects(
       () =>
         softDeleteFnMod.executeSoftDeleteCRMQuotation(
-          { uid: `auth_${ACCOUNTS.manager.id}`, token: { email: ACCOUNTS.manager.email, email_verified: false } },
+          { uid: 'unmapped_owner_uid', token: { email: 'luceecode@gmail.com', email_verified: false } },
+          { quotationId: sampleQuote.id },
+          serverDeps
+        ),
+      (err: unknown) => err instanceof softDeleteFnMod.ServerSoftDeleteError && err.code === 'permission-denied'
+    );
+    await assert.rejects(
+      () =>
+        softDeleteFnMod.executeSoftDeleteCRMQuotation(
+          { uid: 'unmapped_random_uid', token: { email: 'nobody@bhisez.com', email_verified: false } },
+          { quotationId: sampleQuote.id },
+          serverDeps
+        ),
+      (err: unknown) => err instanceof softDeleteFnMod.ServerSoftDeleteError && err.code === 'permission-denied'
+    );
+    await assert.rejects(
+      () =>
+        softDeleteFnMod.executeSoftDeleteCRMQuotation(
+          {
+            uid: `auth_${ACCOUNTS.manager.id}`,
+            token: {
+              email: ACCOUNTS.manager.email,
+              email_verified: false,
+              bhisezStaff: true,
+              staffActive: false,
+            },
+          },
           { quotationId: sampleQuote.id },
           serverDeps
         ),

@@ -34,6 +34,25 @@ import {
   executeChangeOwnPassword,
   ServerChangePasswordError,
 } from './changeOwnPassword.js';
+import {
+  executeCreateStaffAccount,
+  executeDeactivateStaffAccount,
+  executeDeleteStaffAccount,
+  executeReactivateStaffAccount,
+  executeRevokeStaffSessions,
+  executeUpdateStaffAccount,
+} from './staffAccountOps.js';
+import {
+  ServerStaffAccountError,
+  type CreateStaffAccountRequest,
+  type DeactivateStaffAccountRequest,
+  type DeleteStaffAccountRequest,
+  type ReactivateStaffAccountRequest,
+  type RevokeStaffSessionsRequest,
+  type StaffAccountAuthAdminLike,
+  type StaffAccountFirestoreLike,
+  type UpdateStaffAccountRequest,
+} from './staffAccountTypes.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
@@ -247,6 +266,110 @@ export const changeOwnPassword = onCall({ region: 'us-central1' }, async (reques
     }
     const message = err instanceof Error ? err.message : 'Failed to change password.';
     throw new HttpsError('internal', message);
+  }
+});
+
+function buildLifecycleDeps() {
+  return {
+    db: adminDb as unknown as StaffAccountFirestoreLike,
+    auth: adminAuth as unknown as StaffAccountAuthAdminLike,
+    serverTimestamp: () => FieldValue.serverTimestamp(),
+    fromMillis: (ms: number) => Timestamp.fromMillis(ms),
+    deleteField: () => FieldValue.delete(),
+  };
+}
+
+function buildLifecycleAuthCtx(request: {
+  auth?: { uid: string; token: Record<string, unknown> } | null;
+}) {
+  return request.auth
+    ? {
+        uid: request.auth.uid,
+        token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
+      }
+    : null;
+}
+
+function mapLifecycleError(err: unknown, fallbackMessage: string): HttpsError {
+  if (err instanceof ServerStaffAccountError) {
+    return new HttpsError(err.code, err.message, err.details);
+  }
+  if (err instanceof ServerStaffPasswordError) {
+    return new HttpsError(err.code, err.message);
+  }
+  const message = err instanceof Error ? err.message : fallbackMessage;
+  return new HttpsError('internal', message);
+}
+
+export const createStaffAccount = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeCreateStaffAccount(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as CreateStaffAccountRequest,
+      buildLifecycleDeps()
+    );
+  } catch (err: unknown) {
+    throw mapLifecycleError(err, 'Failed to create staff account.');
+  }
+});
+
+export const updateStaffAccount = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeUpdateStaffAccount(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as UpdateStaffAccountRequest,
+      buildLifecycleDeps()
+    );
+  } catch (err: unknown) {
+    throw mapLifecycleError(err, 'Failed to update staff account.');
+  }
+});
+
+export const deactivateStaffAccount = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeDeactivateStaffAccount(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as DeactivateStaffAccountRequest,
+      buildLifecycleDeps()
+    );
+  } catch (err: unknown) {
+    throw mapLifecycleError(err, 'Failed to deactivate staff account.');
+  }
+});
+
+export const reactivateStaffAccount = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeReactivateStaffAccount(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as ReactivateStaffAccountRequest,
+      buildLifecycleDeps()
+    );
+  } catch (err: unknown) {
+    throw mapLifecycleError(err, 'Failed to reactivate staff account.');
+  }
+});
+
+export const revokeStaffSessions = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeRevokeStaffSessions(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as RevokeStaffSessionsRequest,
+      buildLifecycleDeps()
+    );
+  } catch (err: unknown) {
+    throw mapLifecycleError(err, 'Failed to revoke staff sessions.');
+  }
+});
+
+export const deleteStaffAccount = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeDeleteStaffAccount(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as DeleteStaffAccountRequest,
+      buildLifecycleDeps()
+    );
+  } catch (err: unknown) {
+    throw mapLifecycleError(err, 'Failed to delete staff account.');
   }
 });
 

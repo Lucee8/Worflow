@@ -18,7 +18,11 @@ import {
   Transaction,
   where,
 } from 'firebase/firestore';
-import { onAuthStateChanged } from 'firebase/auth';
+import {
+  onIdTokenChanged,
+  type IdTokenResult,
+  type User as FirebaseUser,
+} from 'firebase/auth';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './firebase';
 import {
@@ -85,6 +89,67 @@ export interface MyHardwarePermissionsSnapshot {
 // ============================================================================
 
 const TEST_AUTH_SESSION_REGISTRY = new WeakMap<Firestore, FirebaseSessionClaimSnapshot | null>();
+let cachedVerifiedSession: FirebaseSessionClaimSnapshot | null = null;
+const verifiedSessionListeners = new Set<(session: FirebaseSessionClaimSnapshot | null) => void>();
+
+function notifyVerifiedSessionListeners(session: FirebaseSessionClaimSnapshot | null): void {
+  const snapshot = session ? { ...session } : null;
+  for (const listener of verifiedSessionListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // Never allow a listener error to break auth claim synchronization.
+    }
+  }
+}
+
+export function clearHardwareVerifiedTokenClaims(): void {
+  cachedVerifiedSession = null;
+}
+
+/**
+ * Extracts strictly typed identity claims from a verified Firebase ID token result.
+ * Explicitly preserves `staffActive: false` so deactivated/revoked tokens fail closed.
+ */
+export function extractVerifiedHardwareSessionClaims(
+  fbUser: Pick<FirebaseUser, 'uid' | 'email' | 'emailVerified'>,
+  tokenResult?: Pick<IdTokenResult, 'claims'> | null
+): FirebaseSessionClaimSnapshot {
+  const claims = (tokenResult?.claims ?? {}) as Record<string, unknown>;
+  const authMethod =
+    typeof claims.authMethod === 'string' && claims.authMethod.trim()
+      ? claims.authMethod.trim()
+      : undefined;
+  const bhisezStaff = typeof claims.bhisezStaff === 'boolean' ? claims.bhisezStaff : undefined;
+  const staffActive = typeof claims.staffActive === 'boolean' ? claims.staffActive : undefined;
+  const staffUserId =
+    typeof claims.staffUserId === 'string' && claims.staffUserId.trim()
+      ? claims.staffUserId.trim()
+      : undefined;
+
+  return {
+    uid: fbUser.uid,
+    email: fbUser.email ?? null,
+    emailVerified: Boolean(fbUser.emailVerified),
+    ...(authMethod !== undefined ? { authMethod } : {}),
+    ...(bhisezStaff !== undefined ? { bhisezStaff } : {}),
+    ...(staffActive !== undefined ? { staffActive } : {}),
+    ...(staffUserId !== undefined ? { staffUserId } : {}),
+  };
+}
+
+function isAuthRevocationError(err: unknown): boolean {
+  const code =
+    typeof (err as { code?: unknown })?.code === 'string'
+      ? (err as { code: string }).code.toLowerCase()
+      : '';
+  return (
+    code === 'auth/user-disabled' ||
+    code === 'auth/user-token-expired' ||
+    code === 'auth/id-token-revoked' ||
+    code === 'auth/invalid-user-token'
+  );
+}
 
 /**
  * Registers an isolated test Firebase Auth claim snapshot against an in-memory mock Firestore instance.
@@ -109,15 +174,97 @@ export function clearHardwareTestAuthSession(firestore: Firestore): void {
 
 export function resolveHardwareAuthSession(firestore: Firestore): FirebaseSessionClaimSnapshot | null {
   if (firestore !== db && TEST_AUTH_SESSION_REGISTRY.has(firestore)) {
-    return TEST_AUTH_SESSION_REGISTRY.get(firestore) ?? null;
+    const testSession = TEST_AUTH_SESSION_REGISTRY.get(firestore) ?? null;
+    return testSession ? { ...testSession } : null;
   }
   const current = auth.currentUser;
-  if (!current || !current.uid) return null;
+  if (!current || !current.uid) {
+    cachedVerifiedSession = null;
+    return null;
+  }
+  if (cachedVerifiedSession && cachedVerifiedSession.uid === current.uid) {
+    return {
+      ...cachedVerifiedSession,
+      uid: current.uid,
+      email: current.email ?? cachedVerifiedSession.email ?? null,
+      emailVerified: Boolean(current.emailVerified),
+    };
+  }
+  cachedVerifiedSession = null;
   return {
     uid: current.uid,
     email: current.email ?? null,
     emailVerified: Boolean(current.emailVerified),
   };
+}
+
+/**
+ * Fetches verified Firebase ID token claims (`authMethod`, `bhisezStaff`, `staffActive`, `staffUserId`)
+ * for the active authenticated user, discarding stale results if the UID changed mid-flight.
+ */
+export async function resolveVerifiedHardwareAuthSession(
+  firestore: Firestore = db,
+  options?: { forceRefresh?: boolean; notifyListeners?: boolean }
+): Promise<FirebaseSessionClaimSnapshot | null> {
+  if (firestore !== db && TEST_AUTH_SESSION_REGISTRY.has(firestore)) {
+    const testSession = TEST_AUTH_SESSION_REGISTRY.get(firestore) ?? null;
+    return testSession ? { ...testSession } : null;
+  }
+
+  const current = auth.currentUser;
+  if (!current || !current.uid) {
+    cachedVerifiedSession = null;
+    if (options?.notifyListeners) {
+      notifyVerifiedSessionListeners(null);
+    }
+    return null;
+  }
+
+  const expectedUid = current.uid;
+  const forceRefresh = Boolean(options?.forceRefresh);
+
+  try {
+    const tokenResult = await current.getIdTokenResult(forceRefresh);
+    if (!auth.currentUser || auth.currentUser.uid !== expectedUid) {
+      return null;
+    }
+    const verifiedSession = extractVerifiedHardwareSessionClaims(auth.currentUser, tokenResult);
+    cachedVerifiedSession = verifiedSession;
+    if (options?.notifyListeners) {
+      notifyVerifiedSessionListeners(verifiedSession);
+    }
+    return { ...verifiedSession };
+  } catch (err) {
+    if (isAuthRevocationError(err) || forceRefresh) {
+      if (cachedVerifiedSession?.uid === expectedUid) {
+        cachedVerifiedSession = null;
+      }
+      if (options?.notifyListeners) {
+        notifyVerifiedSessionListeners(null);
+      }
+      if (isAuthRevocationError(err)) {
+        return null;
+      }
+      throw err;
+    }
+    // Fail closed without elevated custom claims if token claims cannot be read.
+    return {
+      uid: expectedUid,
+      email: current.email ?? null,
+      emailVerified: Boolean(current.emailVerified),
+    };
+  }
+}
+
+/**
+ * Forces a fresh ID token pull after account lifecycle or credential updates so
+ * custom claims (`authMethod`, `bhisezStaff`, `staffActive`, `staffUserId`) propagate immediately.
+ */
+export async function refreshHardwareAuthTokenClaims(): Promise<FirebaseSessionClaimSnapshot | null> {
+  return resolveVerifiedHardwareAuthSession(db, {
+    forceRefresh: true,
+    notifyListeners: true,
+  });
 }
 
 function buildUserInitials(name: string): string {
@@ -176,6 +323,11 @@ function validateIdentityBindingOrThrow(params: {
   if (!session || !session.uid) {
     throw new Error(
       'AUTH_REQUIRED: Active Firebase Authentication session is required for Hardware Management.'
+    );
+  }
+  if (session.bhisezStaff === true && session.staffActive === false) {
+    throw new Error(
+      'ACCOUNT_INACTIVE: Authenticated token claim marks this staff account inactive or revoked.'
     );
   }
   if (!authMapExists || !authMap) {
@@ -272,7 +424,7 @@ export async function resolveVerifiedHardwareActorContext(
   firestore: Firestore = db,
   optionalActorHint?: ActivityActorUser | null
 ): Promise<VerifiedHardwareActorContext> {
-  const session = resolveHardwareAuthSession(firestore);
+  const session = await resolveVerifiedHardwareAuthSession(firestore);
   if (!session || !session.uid) {
     throw new Error(
       'AUTH_REQUIRED: Active Firebase Authentication session is required for Hardware Management.'
@@ -349,7 +501,7 @@ export async function resolveVerifiedHardwareActorInTransaction(
   firestore: Firestore = db,
   optionalActorHint?: ActivityActorUser | null
 ): Promise<VerifiedHardwareActorContext> {
-  const session = resolveHardwareAuthSession(firestore);
+  const session = await resolveVerifiedHardwareAuthSession(firestore);
   if (!session || !session.uid) {
     throw new Error(
       'AUTH_REQUIRED: Active Firebase Authentication session is required for Hardware Management.'
@@ -545,10 +697,56 @@ export function subscribeMyHardwarePermissions(
     unsubPerm = null;
   };
 
+  let activeSession: FirebaseSessionClaimSnapshot | null = null;
   let currentMap: AuthMapIdentityDoc | null = null;
   let currentUser: User | null = null;
   let currentPermDoc: Partial<HardwareUserPermissionProfile> | null = null;
   let boundUserId: string | null = null;
+  let authEpoch = 0;
+  let lastDriftRefreshSignature: string | null = null;
+
+  const maybeRefreshClaimsOnLifecycleDrift = (session: FirebaseSessionClaimSnapshot) => {
+    if (!active || firestore !== db) return;
+    if (!currentMap || !currentUser) return;
+
+    const liveActive =
+      String(currentMap.status || '').toUpperCase() === 'ACTIVE' &&
+      isActiveUserRecord(currentUser);
+    const hasStaffClaimMismatch =
+      session.bhisezStaff === true &&
+      ((session.staffActive === false && liveActive) ||
+        (session.staffActive === true && !liveActive));
+    const hasStaffUserIdMismatch =
+      session.authMethod === 'uid_password' &&
+      Boolean(currentUser.id) &&
+      session.staffUserId !== currentUser.id;
+
+    if (!hasStaffClaimMismatch && !hasStaffUserIdMismatch) {
+      return;
+    }
+
+    const driftSignature = `${session.uid}:${liveActive}:${String(session.staffActive)}:${String(session.staffUserId)}:${currentUser.id}`;
+    if (lastDriftRefreshSignature === driftSignature) {
+      return;
+    }
+    lastDriftRefreshSignature = driftSignature;
+    const refreshEpoch = authEpoch;
+
+    void resolveVerifiedHardwareAuthSession(firestore, { forceRefresh: true })
+      .then((refreshed) => {
+        if (!active || refreshEpoch !== authEpoch) return;
+        if (!refreshed || refreshed.uid !== session.uid) {
+          emitFailClosed(session.uid);
+          return;
+        }
+        activeSession = refreshed;
+        recomputeAndEmit(refreshed);
+      })
+      .catch(() => {
+        if (!active || refreshEpoch !== authEpoch) return;
+        emitFailClosed(session.uid);
+      });
+  };
 
   const recomputeAndEmit = (session: FirebaseSessionClaimSnapshot | null) => {
     if (!active) return;
@@ -556,6 +754,7 @@ export function subscribeMyHardwarePermissions(
       emitFailClosed(null);
       return;
     }
+    maybeRefreshClaimsOnLifecycleDrift(session);
     try {
       const validated = validateIdentityBindingOrThrow({
         session,
@@ -586,21 +785,38 @@ export function subscribeMyHardwarePermissions(
   };
 
   const bindToSession = (session: FirebaseSessionClaimSnapshot | null) => {
+    const sameUid = Boolean(session?.uid && activeSession?.uid === session.uid);
+    activeSession = session ? { ...session } : null;
+
+    if (!session || !session.uid) {
+      cleanupBindings();
+      currentMap = null;
+      currentUser = null;
+      currentPermDoc = null;
+      boundUserId = null;
+      lastDriftRefreshSignature = null;
+      emitFailClosed(null);
+      return;
+    }
+
+    // If only the ID token claims refreshed for the same UID, re-evaluate existing snapshots immediately.
+    if (sameUid && unsubMap) {
+      recomputeAndEmit(activeSession);
+      return;
+    }
+
     cleanupBindings();
     currentMap = null;
     currentUser = null;
     currentPermDoc = null;
     boundUserId = null;
+    lastDriftRefreshSignature = null;
 
-    if (!session || !session.uid) {
-      emitFailClosed(null);
-      return;
-    }
-
+    const boundUid = session.uid;
     unsubMap = onSnapshot(
-      doc(firestore, 'userAuthMap', session.uid),
+      doc(firestore, 'userAuthMap', boundUid),
       (mapSnap) => {
-        if (!active) return;
+        if (!active || activeSession?.uid !== boundUid) return;
         currentMap = mapSnap.exists() ? (mapSnap.data() as AuthMapIdentityDoc) : null;
         const nextUserId =
           currentMap && String(currentMap.status || '').toUpperCase() === 'ACTIVE' && currentMap.userId
@@ -620,14 +836,16 @@ export function subscribeMyHardwarePermissions(
             unsubUser = onSnapshot(
               doc(firestore, 'users', nextUserId),
               (uSnap) => {
+                if (!active || activeSession?.uid !== boundUid) return;
                 currentUser = uSnap.exists()
                   ? ({ id: uSnap.id, ...(uSnap.data() as Omit<User, 'id'>) } as User)
                   : null;
-                recomputeAndEmit(session);
+                recomputeAndEmit(activeSession);
               },
               (err) => {
+                if (!active || activeSession?.uid !== boundUid) return;
                 currentUser = null;
-                emitFailClosed(session.uid);
+                emitFailClosed(boundUid);
                 onError?.(err as Error);
               }
             );
@@ -635,45 +853,68 @@ export function subscribeMyHardwarePermissions(
             unsubPerm = onSnapshot(
               doc(firestore, HARDWARE_PERMISSION_COLLECTIONS.permissions, nextUserId),
               (pSnap) => {
+                if (!active || activeSession?.uid !== boundUid) return;
                 currentPermDoc = pSnap.exists()
                   ? (pSnap.data() as Partial<HardwareUserPermissionProfile>)
                   : null;
-                recomputeAndEmit(session);
+                recomputeAndEmit(activeSession);
               },
               (err) => {
+                if (!active || activeSession?.uid !== boundUid) return;
                 currentPermDoc = null;
-                recomputeAndEmit(session);
+                recomputeAndEmit(activeSession);
                 onError?.(err as Error);
               }
             );
           } else {
-            recomputeAndEmit(session);
+            recomputeAndEmit(activeSession);
           }
         } else {
-          recomputeAndEmit(session);
+          recomputeAndEmit(activeSession);
         }
       },
       (err) => {
+        if (!active || activeSession?.uid !== boundUid) return;
         currentMap = null;
-        emitFailClosed(session.uid);
+        emitFailClosed(boundUid);
         onError?.(err as Error);
       }
     );
   };
 
   let unsubAuth: () => void = () => {};
+  const onManualClaimRefresh = (nextSession: FirebaseSessionClaimSnapshot | null) => {
+    if (!active) return;
+    authEpoch += 1;
+    bindToSession(nextSession);
+  };
+
   if (firestore === db) {
-    unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+    verifiedSessionListeners.add(onManualClaimRefresh);
+    unsubAuth = onIdTokenChanged(auth, (fbUser) => {
       if (!active) return;
+      const epoch = ++authEpoch;
       if (!fbUser || !fbUser.uid) {
+        clearHardwareVerifiedTokenClaims();
         bindToSession(null);
         return;
       }
-      bindToSession({
-        uid: fbUser.uid,
-        email: fbUser.email ?? null,
-        emailVerified: Boolean(fbUser.emailVerified),
-      });
+
+      const expectedUid = fbUser.uid;
+      void resolveVerifiedHardwareAuthSession(firestore, { forceRefresh: false })
+        .then((verifiedSession) => {
+          if (!active || epoch !== authEpoch) return;
+          if (!verifiedSession || verifiedSession.uid !== expectedUid) {
+            bindToSession(null);
+            return;
+          }
+          bindToSession(verifiedSession);
+        })
+        .catch((err) => {
+          if (!active || epoch !== authEpoch) return;
+          emitFailClosed(expectedUid);
+          onError?.(err as Error);
+        });
     });
   } else {
     bindToSession(resolveHardwareAuthSession(firestore));
@@ -681,6 +922,8 @@ export function subscribeMyHardwarePermissions(
 
   return () => {
     active = false;
+    authEpoch += 1;
+    verifiedSessionListeners.delete(onManualClaimRefresh);
     unsubAuth();
     cleanupBindings();
   };

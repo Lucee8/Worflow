@@ -11,6 +11,7 @@ import { TrashEntityType, TrashModule, UserRole } from './types';
  * to Super Admin / Owner authority without modifying any production `/users` document.
  */
 export const OWNER_ACCOUNT_EMAIL = 'luceecode@gmail.com';
+export const OWNER_USER_ID = 'user_lucee_gmail';
 
 export type AuthorizableUser =
   | {
@@ -101,18 +102,101 @@ export function isOwnerEmail(email?: string | null): boolean {
   return typeof email === 'string' && email.trim().toLowerCase() === OWNER_ACCOUNT_EMAIL;
 }
 
+export function isOwnerUserId(userId?: string | null): boolean {
+  return typeof userId === 'string' && userId.trim() === OWNER_USER_ID;
+}
+
 export function isOwnerAccount(user: AuthorizableUser): boolean {
-  return isActiveUserRecord(user) && isOwnerEmail(user?.email);
+  return isActiveUserRecord(user) && (isOwnerEmail(user?.email) || isOwnerUserId(user?.id));
+}
+
+export function isProtectedOwnerTarget(user: AuthorizableUser): boolean {
+  if (!user) return false;
+  return isOwnerUserId(user.id) || isOwnerEmail(user.email);
+}
+
+export function isProtectedSuperAdminTarget(user: AuthorizableUser): boolean {
+  if (!user) return false;
+  return isProtectedOwnerTarget(user) || normalizeRoleKey(user.role) === 'SUPER_ADMIN';
 }
 
 /**
  * Returns true if the user is active AND either holds `role === 'super_admin'`
- * OR is the verified owner account (`luceecode@gmail.com`).
- * Standard `admin` accounts without owner email remain excluded.
+ * OR is the verified owner account (`luceecode@gmail.com` / `user_lucee_gmail`).
+ * Standard `admin` accounts without owner identity remain excluded.
  */
 export function isSuperAdminUser(user: AuthorizableUser): boolean {
   if (!isActiveUserRecord(user)) return false;
-  return normalizeRoleKey(user?.role) === 'SUPER_ADMIN' || isOwnerEmail(user?.email);
+  return normalizeRoleKey(user?.role) === 'SUPER_ADMIN' || isOwnerEmail(user?.email) || isOwnerUserId(user?.id);
+}
+
+function isAdminTierUser(user: AuthorizableUser): boolean {
+  if (!isActiveUserRecord(user)) return false;
+  if (isSuperAdminUser(user)) return true;
+  return normalizeRoleKey(user?.role) === 'ADMIN';
+}
+
+/**
+ * Staff account management authorization aligned with backend Firestore rules & Stage 1 Cloud Functions:
+ * - Active Super Admin / Owner: can manage any staff account.
+ * - Active Admin: can manage non-privileged staff accounts, NEVER Super Admin or Owner accounts.
+ * - Manager & other roles: cannot manage staff accounts here.
+ */
+export function canManageStaffTarget(actor: AuthorizableUser, target: AuthorizableUser): boolean {
+  if (!isAdminTierUser(actor) || !target) return false;
+  if (isSuperAdminUser(actor)) return true;
+  return !isProtectedSuperAdminTarget(target);
+}
+
+/**
+ * Role assignment authorization:
+ * - Active Super Admin / Owner: may assign any role including `super_admin`.
+ * - Active Admin: may assign any role except `super_admin`.
+ */
+export function canAssignStaffRole(
+  actor: AuthorizableUser,
+  targetRole: UserRole | string | undefined | null
+): boolean {
+  if (!isAdminTierUser(actor)) return false;
+  const normalizedTargetRole = normalizeRoleKey(targetRole);
+  if (!normalizedTargetRole) return false;
+  if (normalizedTargetRole === 'SUPER_ADMIN') {
+    return isSuperAdminUser(actor);
+  }
+  return true;
+}
+
+/**
+ * Credential (Login ID / Password) provisioning authorization:
+ * - Active Super Admin / Owner: allowed for any staff account.
+ * - Active Admin: allowed for newly created accounts or non-protected staff accounts.
+ */
+export function canManageStaffCredentials(
+  actor: AuthorizableUser,
+  target?: AuthorizableUser
+): boolean {
+  if (!isAdminTierUser(actor)) return false;
+  if (isSuperAdminUser(actor)) return true;
+  if (!target) return true;
+  return !isProtectedSuperAdminTarget(target);
+}
+
+/**
+ * Self-deactivation is strictly forbidden for all roles (including Admin & Super Admin).
+ */
+export function canDeactivateStaffTarget(actor: AuthorizableUser, target: AuthorizableUser): boolean {
+  if (!isAdminTierUser(actor) || !target) return false;
+  if (actor?.id && target.id && actor.id === target.id) return false;
+  return canManageStaffTarget(actor, target);
+}
+
+/**
+ * Account deletion follows the same target-protection rules and blocks self-deletion.
+ */
+export function canDeleteStaffTarget(actor: AuthorizableUser, target: AuthorizableUser): boolean {
+  if (!isAdminTierUser(actor) || !target) return false;
+  if (actor?.id && target.id && actor.id === target.id) return false;
+  return canManageStaffTarget(actor, target);
 }
 
 /**

@@ -675,4 +675,208 @@ describe('Hardware V2 & MRP Stage 6 — Server Projections, Directory PII Stripp
     assert.equal(jobAfter?.status, 'Active');
     assert.equal(jobAfter?.updated_by, 'user_lucee_gmail');
   });
+
+  it('elevates legacy Owner (user_lucee_gmail, role=admin) on valid bound UID+Password sessions while rejecting forged/unbound claims, ordinary admins, and preserving Google Super Admin', async () => {
+    // Seed an ordinary standard admin (non-owner)
+    db.setRaw('users/user_std_admin', {
+      id: 'user_std_admin',
+      auth_uid: 'uid_std_admin',
+      name: 'Standard Admin',
+      email: 'stdadmin@bhises.com',
+      role: 'admin',
+      initials: 'SA',
+      status: 'ACTIVE',
+      is_active: true,
+    });
+    db.setRaw('userAuthMap/uid_std_admin', {
+      auth_uid: 'uid_std_admin',
+      userId: 'user_std_admin',
+      email: 'stdadmin@bhises.com',
+      role: 'admin',
+      status: 'ACTIVE',
+    });
+
+    // 1. Valid, identity-bound legacy Owner UID+Password session (email_verified=false, stored role=admin)
+    const ownerUidPwdAuth = {
+      uid: 'uid_owner',
+      token: {
+        email: 'luceecode@gmail.com',
+        email_verified: false,
+        authMethod: 'uid_password',
+        bhisezStaff: true,
+        staffActive: true,
+        staffRole: 'admin',
+        staffUserId: 'user_lucee_gmail',
+      },
+    };
+    const ownerPwdProj = await executeGetHardwareDashboardProjection(ownerUidPwdAuth, deps);
+    assert.equal(ownerPwdProj.canViewFinancials, true);
+    assert.equal(ownerPwdProj.canViewPriceTrends, true);
+
+    const ownerPwdGrant = await executeUpsertHardwareUserPermissions(
+      ownerUidPwdAuth,
+      {
+        target_user_id: 'user_target',
+        permissions: makePerms(['dashboard.view', 'permissions.manage']),
+        reason: 'Owner UID+Password Super Admin grant',
+      },
+      deps
+    );
+    assert.equal(ownerPwdGrant.profile.status, 'ACTIVE');
+    assert.equal(
+      (ownerPwdGrant.profile.permissions as Record<string, boolean>)['permissions.manage'],
+      true
+    );
+
+    // 2. Forged / unbound / partial / inactive Owner claims MUST be rejected
+    await assert.rejects(
+      () =>
+        executeGetHardwareDashboardProjection(
+          {
+            uid: 'uid_attacker',
+            token: {
+              email: 'luceecode@gmail.com',
+              email_verified: false,
+              authMethod: 'uid_password',
+              bhisezStaff: true,
+              staffActive: true,
+              staffRole: 'admin',
+              staffUserId: 'user_lucee_gmail',
+            },
+          },
+          deps
+        ),
+      /not registered in \/userAuthMap/i
+    );
+
+    // Missing bhisezStaff=true or wrong staffUserId on actual Owner UID
+    await assert.rejects(
+      () =>
+        executeGetHardwareDashboardProjection(
+          {
+            uid: 'uid_owner',
+            token: {
+              email: 'luceecode@gmail.com',
+              email_verified: false,
+              authMethod: 'uid_password',
+              bhisezStaff: false,
+              staffActive: true,
+              staffUserId: 'user_lucee_gmail',
+            },
+          },
+          deps
+        ),
+      /dashboard\.view/i
+    );
+    await assert.rejects(
+      () =>
+        executeGetHardwareDashboardProjection(
+          {
+            uid: 'uid_owner',
+            token: {
+              email: 'luceecode@gmail.com',
+              email_verified: false,
+              authMethod: 'uid_password',
+              bhisezStaff: true,
+              staffActive: true,
+              staffUserId: 'user_other_id',
+            },
+          },
+          deps
+        ),
+      /dashboard\.view/i
+    );
+
+    // Unverified email without uid_password claims
+    await assert.rejects(
+      () =>
+        executeGetHardwareDashboardProjection(
+          {
+            uid: 'uid_owner',
+            token: {
+              email: 'luceecode@gmail.com',
+              email_verified: false,
+            },
+          },
+          deps
+        ),
+      /dashboard\.view/i
+    );
+
+    // Revoked / inactive staffActive=false Owner UID+Password session
+    await assert.rejects(
+      () =>
+        executeGetHardwareDashboardProjection(
+          {
+            uid: 'uid_owner',
+            token: {
+              email: 'luceecode@gmail.com',
+              email_verified: false,
+              authMethod: 'uid_password',
+              bhisezStaff: true,
+              staffActive: false,
+              staffUserId: 'user_lucee_gmail',
+            },
+          },
+          deps
+        ),
+      /inactive/i
+    );
+
+    // Unbound users/user_lucee_gmail (missing auth_uid) MUST NOT elevate via uid_password
+    const origOwner = db.getRaw('users/user_lucee_gmail')!;
+    db.setRaw('users/user_lucee_gmail', { ...origOwner, auth_uid: '' });
+    await assert.rejects(
+      () => executeGetHardwareDashboardProjection(ownerUidPwdAuth, deps),
+      /dashboard\.view/i
+    );
+    db.setRaw('users/user_lucee_gmail', origOwner);
+
+    // 3. Ordinary Admin (Google & UID+Password) CANNOT access Super Admin-only Hardware operations
+    for (const stdAdminAuth of [
+      { uid: 'uid_std_admin', token: { email: 'stdadmin@bhises.com', email_verified: true } },
+      {
+        uid: 'uid_std_admin',
+        token: {
+          email: 'stdadmin@bhises.com',
+          email_verified: false,
+          authMethod: 'uid_password',
+          bhisezStaff: true,
+          staffActive: true,
+          staffRole: 'admin',
+          staffUserId: 'user_std_admin',
+        },
+      },
+    ]) {
+      await assert.rejects(
+        () => executeGetHardwareDashboardProjection(stdAdminAuth, deps),
+        /dashboard\.view/i
+      );
+      await assert.rejects(
+        () =>
+          executeUpsertHardwareUserPermissions(
+            stdAdminAuth,
+            {
+              target_user_id: 'user_target',
+              permissions: makePerms(['dashboard.view', 'permissions.manage']),
+              reason: 'Ordinary admin privilege escalation attempt',
+            },
+            deps
+          ),
+        /permissions\.manage/i
+      );
+    }
+
+    // 4. Existing verified Google Super Admin / Owner & dedicated super_admin remain functional
+    const googleOwnerProj = await executeGetHardwareDashboardProjection(
+      { uid: 'uid_owner', token: { email: 'luceecode@gmail.com', email_verified: true } },
+      deps
+    );
+    assert.equal(googleOwnerProj.canViewFinancials, true);
+    const googleSuperProj = await executeGetHardwareDashboardProjection(
+      { uid: 'uid_super', token: { email: 'super@bhises.com', email_verified: true } },
+      deps
+    );
+    assert.equal(googleSuperProj.canViewFinancials, true);
+  });
 });

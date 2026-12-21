@@ -375,9 +375,21 @@ interface VerifiedServerActor {
   permissions: HardwareServerPermissionsMap;
 }
 
+const OWNER_USER_ID = 'user_lucee_gmail';
+
+interface VerifiedAuthContext {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  authMethod: string;
+  bhisezStaff: boolean;
+  staffActive: boolean;
+  staffUserId: string;
+}
+
 function assertVerifiedAuthContext(
   auth: CallableAuthContext | null | undefined
-): { uid: string; email: string; emailVerified: boolean; authMethod: string } {
+): VerifiedAuthContext {
   if (!auth || !auth.uid || !VALID_DOC_ID_RE.test(auth.uid)) {
     throw new ServerSoftDeleteError('unauthenticated', 'Authentication is required.');
   }
@@ -387,7 +399,10 @@ function assertVerifiedAuthContext(
   const tokenEmail = typeof auth.token?.email === 'string' ? auth.token.email.trim().toLowerCase() : '';
   const emailVerified = auth.token?.email_verified === true;
   const authMethod = typeof auth.token?.authMethod === 'string' ? auth.token.authMethod : '';
-  return { uid: auth.uid, email: tokenEmail, emailVerified, authMethod };
+  const bhisezStaff = auth.token?.bhisezStaff === true;
+  const staffActive = auth.token?.staffActive === true;
+  const staffUserId = typeof auth.token?.staffUserId === 'string' ? auth.token.staffUserId.trim() : '';
+  return { uid: auth.uid, email: tokenEmail, emailVerified, authMethod, bhisezStaff, staffActive, staffUserId };
 }
 
 function validateActorSnapshots(params: {
@@ -395,11 +410,25 @@ function validateActorSnapshots(params: {
   tokenEmail: string;
   emailVerified: boolean;
   authMethod?: string;
+  bhisezStaff?: boolean;
+  staffActive?: boolean;
+  staffUserId?: string;
   authMapSnap: HardwareDocSnapshot;
   userSnap: HardwareDocSnapshot | null;
   permSnap: HardwareDocSnapshot | null;
 }): VerifiedServerActor {
-  const { uid, tokenEmail, emailVerified, authMethod = '', authMapSnap, userSnap, permSnap } = params;
+  const {
+    uid,
+    tokenEmail,
+    emailVerified,
+    authMethod = '',
+    bhisezStaff = false,
+    staffActive = false,
+    staffUserId = '',
+    authMapSnap,
+    userSnap,
+    permSnap,
+  } = params;
   const isVerifiedOwner = tokenEmail === OWNER_ACCOUNT_EMAIL && emailVerified;
 
   if (!authMapSnap.exists) {
@@ -463,14 +492,30 @@ function validateActorSnapshots(params: {
     throw new ServerSoftDeleteError('permission-denied', 'Role mismatch between /userAuthMap and /users.');
   }
 
+  const userDocId = typeof userData.id === 'string' ? userData.id.trim() : '';
+  const isVerifiedUidPasswordStaffClaims =
+    authMethod === 'uid_password' &&
+    bhisezStaff === true &&
+    staffActive === true &&
+    staffUserId === mapUserId;
+  const isVerifiedOwnerUidPassword =
+    isVerifiedUidPasswordStaffClaims &&
+    mapUserId === OWNER_USER_ID &&
+    (!userDocId || userDocId === OWNER_USER_ID) &&
+    userAuthUid === uid &&
+    userEmail === OWNER_ACCOUNT_EMAIL &&
+    (!mapEmail || mapEmail === OWNER_ACCOUNT_EMAIL);
   const isCanonicalOwnerIdentity =
-    tokenEmail === OWNER_ACCOUNT_EMAIL || mapEmail === OWNER_ACCOUNT_EMAIL || userEmail === OWNER_ACCOUNT_EMAIL;
-  const isUidPasswordSession = authMethod === 'uid_password';
+    tokenEmail === OWNER_ACCOUNT_EMAIL ||
+    mapEmail === OWNER_ACCOUNT_EMAIL ||
+    userEmail === OWNER_ACCOUNT_EMAIL ||
+    mapUserId === OWNER_USER_ID;
   const isVerifiedSuperAdmin =
     isVerifiedOwner ||
+    isVerifiedOwnerUidPassword ||
     (mapRole === 'super_admin' &&
       userRole === 'super_admin' &&
-      (!isCanonicalOwnerIdentity || emailVerified || isUidPasswordSession));
+      (!isCanonicalOwnerIdentity || emailVerified || isVerifiedUidPasswordStaffClaims));
 
   let permissions = createEmptyPermissions();
   if (isVerifiedSuperAdmin) {
@@ -505,7 +550,8 @@ async function resolveVerifiedActor(
   auth: CallableAuthContext | null | undefined,
   db: HardwareServerFirestoreLike
 ): Promise<VerifiedServerActor> {
-  const { uid, email, emailVerified, authMethod } = assertVerifiedAuthContext(auth);
+  const { uid, email, emailVerified, authMethod, bhisezStaff, staffActive, staffUserId } =
+    assertVerifiedAuthContext(auth);
   const authMapSnap = await db.doc(`userAuthMap/${uid}`).get();
   if (!authMapSnap.exists) {
     return validateActorSnapshots({
@@ -513,6 +559,9 @@ async function resolveVerifiedActor(
       tokenEmail: email,
       emailVerified,
       authMethod,
+      bhisezStaff,
+      staffActive,
+      staffUserId,
       authMapSnap,
       userSnap: null,
       permSnap: null,
@@ -531,6 +580,9 @@ async function resolveVerifiedActor(
     tokenEmail: email,
     emailVerified,
     authMethod,
+    bhisezStaff,
+    staffActive,
+    staffUserId,
     authMapSnap,
     userSnap,
     permSnap,
@@ -542,7 +594,8 @@ async function resolveVerifiedActorInTx(
   auth: CallableAuthContext | null | undefined,
   db: HardwareServerFirestoreLike
 ): Promise<VerifiedServerActor> {
-  const { uid, email, emailVerified, authMethod } = assertVerifiedAuthContext(auth);
+  const { uid, email, emailVerified, authMethod, bhisezStaff, staffActive, staffUserId } =
+    assertVerifiedAuthContext(auth);
   const authMapSnap = await tx.get(db.doc(`userAuthMap/${uid}`));
   if (!authMapSnap.exists) {
     return validateActorSnapshots({
@@ -550,6 +603,9 @@ async function resolveVerifiedActorInTx(
       tokenEmail: email,
       emailVerified,
       authMethod,
+      bhisezStaff,
+      staffActive,
+      staffUserId,
       authMapSnap,
       userSnap: null,
       permSnap: null,
@@ -568,6 +624,9 @@ async function resolveVerifiedActorInTx(
     tokenEmail: email,
     emailVerified,
     authMethod,
+    bhisezStaff,
+    staffActive,
+    staffUserId,
     authMapSnap,
     userSnap,
     permSnap,

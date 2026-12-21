@@ -86,6 +86,11 @@ import Sidebar from './components/Sidebar';
 import {
   hasPermission,
   isUserAuthorized,
+  isSuperAdminUser,
+  isProtectedSuperAdminTarget,
+  canAssignStaffRole,
+  canManageStaffTarget,
+  canDeleteStaffTarget,
   canAutoInitializeBom,
   getDefaultTabForRole,
   getRoleDisplayName,
@@ -98,6 +103,11 @@ import { HardwarePermissionsMap } from './types';
 import { subscribeMyHardwarePermissions } from './db/hardwarePermissionService';
 import { createEmptyHardwarePermissions, hasAnyHardwareViewCapability } from './components/hardwarePermissions';
 import { usePreventNumberInputScroll } from './hooks/usePreventNumberInputScroll';
+import {
+  deleteStaffAccountRemote,
+  formatStaffLifecycleError,
+  formatStaffLifecyclePartialFailures,
+} from './db/staffAuthService';
 
 // Retry transient dynamic-import fetch errors once (e.g. during server restarts or brief network drops)
 function lazyWithRetry<T extends React.ComponentType<any>>(
@@ -1005,109 +1015,159 @@ export default function App() {
   };
 
   const handleAddUser = async (newUser: User): Promise<void> => {
-    const updatedUsers = [...db.users, newUser];
+    if (!currentUser || !canAssignStaffRole(currentUser, newUser.role)) {
+      logAccessDeniedTelemetry('user', newUser.id, `Permission denied creating user role ${newUser.role}`, 'users');
+      throw new Error('Permission Denied: Only an active Admin or Super Admin can create staff accounts.');
+    }
+    if (!isSuperAdminUser(currentUser) && isProtectedSuperAdminTarget(newUser)) {
+      logAccessDeniedTelemetry('user', newUser.id, `Permission denied creating protected user role ${newUser.role}`, 'users');
+      throw new Error('Permission Denied: Only an active Super Admin can create Super Admin or Owner accounts.');
+    }
+
+    await saveUserWithActivityToFirebase(newUser, currentUser, true);
+    if (!isInternalSyntheticAuthEmail(newUser.email)) {
+      await syncOperatorInviteToFirebase(newUser);
+    }
+
     const displayIdentifier = newUser.login_id || newUser.email;
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'USER_CREATED',
-      user_email: currentUser?.email || 'Admin',
-      user_role: currentUser?.role || 'admin',
+      user_email: currentUser.email || 'Admin',
+      user_role: currentUser.role || 'admin',
       details: `Created authorized user "${newUser.name}" (${displayIdentifier}) with role ${newUser.role} and status ${newUser.status || 'ACTIVE'}`,
       timestamp: new Date().toISOString()
     };
-    const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
     updateDbState({
       ...db,
-      users: updatedUsers,
-      auditLogs: updatedAuditLogs,
+      users: [...db.users, newUser],
+      auditLogs: [auditLog, ...(db.auditLogs || [])],
     });
-
-    if (currentUser) {
-      await saveUserWithActivityToFirebase(newUser, currentUser, true).catch(console.error);
-    } else {
-      await saveUserToFirebase(newUser);
-    }
-    if (!isInternalSyntheticAuthEmail(newUser.email)) {
-      void syncOperatorInviteToFirebase(newUser);
-    }
     void saveAuditLogToFirebase(auditLog);
   };
 
   const handleUpdateUser = async (updatedUser: User): Promise<void> => {
     const previousUser = db.users.find((u) => u.id === updatedUser.id);
-    const updatedUsers = db.users.map((u) => (u.id === updatedUser.id ? updatedUser : u));
+    if (!currentUser) {
+      throw new Error('Authentication required: Sign in as an active Admin or Super Admin to update staff accounts.');
+    }
+    const nextStatus = (updatedUser.status || (updatedUser.is_active === false ? 'INACTIVE' : 'ACTIVE')).toUpperCase();
+    if (currentUser.id === updatedUser.id && nextStatus !== 'ACTIVE') {
+      logAccessDeniedTelemetry('user', updatedUser.id, 'Blocked self-deactivation attempt', 'users');
+      throw new Error('Security Protection: You cannot deactivate your own active account.');
+    }
+    const targetForAuth = previousUser ?? updatedUser;
+    if (
+      !canManageStaffTarget(currentUser, targetForAuth) ||
+      (!isSuperAdminUser(currentUser) && isProtectedSuperAdminTarget(updatedUser)) ||
+      (updatedUser.role !== previousUser?.role && !canAssignStaffRole(currentUser, updatedUser.role))
+    ) {
+      logAccessDeniedTelemetry('user', updatedUser.id, `Permission denied modifying user ${updatedUser.id}`, 'users');
+      throw new Error('Permission Denied: You are not authorized to modify this staff account.');
+    }
+
+    await saveUserWithActivityToFirebase(updatedUser, currentUser, false);
+    if (updatedUser.auth_uid) {
+      await syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser);
+    }
+    if (!isInternalSyntheticAuthEmail(updatedUser.email)) {
+      await syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
+    }
+
     const displayIdentifier = updatedUser.login_id || updatedUser.email;
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'USER_MODIFIED',
-      user_email: currentUser?.email || 'Admin',
-      user_role: currentUser?.role || 'admin',
+      user_email: currentUser.email || 'Admin',
+      user_role: currentUser.role || 'admin',
       details: `Modified user "${updatedUser.name}" (${displayIdentifier}) - role: ${updatedUser.role}, status: ${updatedUser.status || 'ACTIVE'}`,
       timestamp: new Date().toISOString()
     };
-    const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
     updateDbState({
       ...db,
-      users: updatedUsers,
-      auditLogs: updatedAuditLogs,
+      users: db.users.map((u) => (u.id === updatedUser.id ? updatedUser : u)),
+      auditLogs: [auditLog, ...(db.auditLogs || [])],
     });
-
-    if (currentUser && currentUser.id === updatedUser.id) {
+    if (currentUser.id === updatedUser.id) {
       setCurrentUser(updatedUser);
-    }
-
-    if (currentUser) {
-      await saveUserWithActivityToFirebase(updatedUser, currentUser, false).catch(console.error);
-    } else {
-      await saveUserToFirebase(updatedUser);
-    }
-    if (!isInternalSyntheticAuthEmail(updatedUser.email)) {
-      void syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
-    }
-    if (updatedUser.auth_uid) {
-      void syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser).catch(() => {});
     }
     void saveAuditLogToFirebase(auditLog);
   };
 
-  const handleDeleteUser = async (userId: string) => {
+  const handleUserSyncedFromServer = (syncedUser: User, isNew: boolean): void => {
+    const exists = db.users.some((u) => u.id === syncedUser.id);
+    const updatedUsers = exists
+      ? db.users.map((u) => (u.id === syncedUser.id ? syncedUser : u))
+      : isNew
+        ? [...db.users, syncedUser]
+        : [...db.users, syncedUser];
+    updateDbState({
+      ...db,
+      users: updatedUsers,
+    });
+    if (currentUser && currentUser.id === syncedUser.id) {
+      setCurrentUser(syncedUser);
+    }
+  };
+
+  const handleDeleteUser = async (
+    userId: string
+  ): Promise<{ ok: boolean; error?: string; warning?: string }> => {
     if (!canMoveModuleRecordToTrash(currentUser, 'users', 'user')) {
       logAccessDeniedTelemetry('user', userId, `Permission denied revoking user ${userId}`, 'users');
-      alert('Permission Denied: Only Admin and Super Admin can revoke and archive staff accounts.');
-      return;
+      const error = 'Permission Denied: Only Admin and Super Admin can revoke and archive staff accounts.';
+      return { ok: false, error };
     }
 
     const targetUser = db.users.find(u => u.id === userId);
-    const auditLog: AuditLog = {
-      id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
-      event_type: 'USER_DELETED',
-      user_email: currentUser?.email || 'Admin',
-      user_role: currentUser?.role || 'admin',
-      details: `Revoked user authorization for "${targetUser?.name || userId}" (${targetUser?.email || 'N/A'})`,
-      timestamp: new Date().toISOString()
-    };
+    if (targetUser && !canDeleteStaffTarget(currentUser, targetUser)) {
+      logAccessDeniedTelemetry('user', userId, `Permission denied deleting protected or self account ${userId}`, 'users');
+      const error = 'Permission Denied: You cannot delete your own account, Super Admin accounts, or the Owner account.';
+      return { ok: false, error };
+    }
 
+    if (!auth.currentUser) {
+      const error = 'Authentication session required. Please sign back in as an active Admin or Super Admin to delete a staff account.';
+      return { ok: false, error };
+    }
+
+    const idempotencyKey = `del_${userId}_${Math.random().toString(36).substring(2, 10)}`;
     try {
-      await deleteUserFromFirebase(userId, currentUser);
-      if (!(currentUser && auth.currentUser) && targetUser?.email) {
-        deleteOperatorInviteFromFirebase(targetUser.email).catch(console.error);
-      }
+      const result = await deleteStaffAccountRemote({
+        userId,
+        disableAuth: true,
+        idempotencyKey,
+      });
 
       const updatedUsers = db.users.filter((u) => u.id !== userId);
-      const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
+      const displayIdentifier = targetUser?.login_id || targetUser?.email || 'N/A';
+      const auditLog: AuditLog = {
+        id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
+        event_type: 'USER_DELETED',
+        user_email: currentUser?.email || 'Admin',
+        user_role: currentUser?.role || 'admin',
+        details: `Archived staff account "${targetUser?.name || userId}" (${displayIdentifier}) via backend lifecycle service`,
+        timestamp: new Date().toISOString(),
+      };
       updateDbState({
         ...db,
         users: updatedUsers,
-        auditLogs: updatedAuditLogs,
+        auditLogs: [auditLog, ...(db.auditLogs || [])],
       });
 
       if (currentUser && currentUser.id === userId) {
         handleLogout();
       }
-      saveAuditLogToFirebase(auditLog);
-    } catch (err: any) {
-      console.error("Failed archiving user:", err);
-      alert(`Error revoking user: ${err?.message || 'Permission or network failure.'}`);
+      const warning = result.partialFailure
+        ? formatStaffLifecyclePartialFailures(result.partialFailures) || undefined
+        : undefined;
+      return { ok: true, warning };
+    } catch (err: unknown) {
+      console.error('Failed deleting user via Stage 1 callable:', err);
+      return {
+        ok: false,
+        error: formatStaffLifecycleError(err, 'delete and archive this staff account'),
+      };
     }
   };
 
@@ -2085,6 +2145,7 @@ export default function App() {
                 onAddUser={handleAddUser}
                 onUpdateUser={handleUpdateUser}
                 onDeleteUser={handleDeleteUser}
+                onUserSyncedFromServer={handleUserSyncedFromServer}
               />
             </motion.div>
           )}
@@ -2155,6 +2216,7 @@ export default function App() {
                 onAddUser={handleAddUser}
                 onUpdateUser={handleUpdateUser}
                 onDeleteUser={handleDeleteUser}
+                onUserSyncedFromServer={handleUserSyncedFromServer}
                 currentUser={currentUser}
               />
             </motion.div>

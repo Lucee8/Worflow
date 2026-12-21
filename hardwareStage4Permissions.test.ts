@@ -487,6 +487,7 @@
       inMemoryPersistence: {},
       browserPopupRedirectResolver: {},
       onAuthStateChanged: () => () => {},
+      onIdTokenChanged: () => () => {},
       signOut: async () => {
         MOCK_AUTH_STATE.currentUser = null;
       },
@@ -533,6 +534,7 @@
             'export const inMemoryPersistence = a.inMemoryPersistence;',
             'export const browserPopupRedirectResolver = a.browserPopupRedirectResolver;',
             'export const onAuthStateChanged = a.onAuthStateChanged;',
+            'export const onIdTokenChanged = a.onIdTokenChanged;',
             'export const signOut = a.signOut;',
             'export const sendPasswordResetEmail = a.sendPasswordResetEmail;',
           ].join('\\n');

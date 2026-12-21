@@ -11,6 +11,7 @@ import {
 } from 'firebase/auth';
 import { auth, authPersistenceReady, functions } from './firebase';
 import { normalizeLoginId, toInternalStaffAuthEmail } from './loginIdUtils';
+import type { User, UserRole, UserStatus } from '../types';
 
 export interface SetStaffLoginPasswordResponse {
   ok: true;
@@ -90,6 +91,399 @@ export async function changeOwnPasswordRemote(params: {
   >(functions, 'changeOwnPassword');
   const res = await fn(params);
   return res.data;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 — Stage 1 Staff Account Lifecycle Callable Contracts
+// ---------------------------------------------------------------------------
+
+export type StaffLifecycleInactiveStatus = 'INACTIVE' | 'SUSPENDED' | 'LOCKED';
+
+export interface StaffLifecyclePartialFailure {
+  step:
+    | 'auth_update'
+    | 'claims_sync'
+    | 'session_revocation'
+    | 'credential_cleanup'
+    | 'audit_log'
+    | 'rollback_firestore'
+    | 'rollback_auth';
+  message: string;
+  recoverable: boolean;
+}
+
+export interface StaffLifecycleSyncStatus {
+  authUpdated: boolean;
+  claimsSynced: boolean;
+  sessionsRevoked: boolean;
+  credentialsDeleted?: boolean;
+}
+
+export interface StaffAccountSummary {
+  id: string;
+  name: string;
+  email: string;
+  loginId: string;
+  role: UserRole;
+  initials: string;
+  status: UserStatus;
+  isActive: boolean;
+  authUid?: string;
+  passwordConfigured: boolean;
+  mustChangePassword: boolean;
+  activationStatus: 'ACTIVE' | 'PENDING_ACTIVATION';
+  googleLinked: boolean;
+  phone?: string;
+  hourlyRate?: number;
+  notes?: string;
+  permissions?: string[];
+  createdAt?: string;
+  createdBy?: string;
+  passwordUpdatedAt?: string;
+}
+
+export interface CreateStaffAccountParams {
+  userId?: string;
+  name: string;
+  loginId: string;
+  email?: string;
+  role: UserRole;
+  initials: string;
+  status?: UserStatus;
+  phone?: string;
+  hourlyRate?: number;
+  notes?: string;
+  permissions?: string[];
+  initialPassword?: string;
+  mustChangePassword?: boolean;
+  idempotencyKey?: string;
+}
+
+export interface CreateStaffAccountResponse {
+  ok: true;
+  userId: string;
+  authUid?: string;
+  loginId: string;
+  email: string;
+  role: UserRole;
+  status: UserStatus;
+  passwordConfigured: boolean;
+  mustChangePassword: boolean;
+  activationStatus: 'ACTIVE' | 'PENDING_ACTIVATION';
+  authAccountCreated: boolean;
+  idempotentReplay: boolean;
+  partialFailure: boolean;
+  partialFailures: StaffLifecyclePartialFailure[];
+  syncStatus: StaffLifecycleSyncStatus;
+  user: StaffAccountSummary;
+}
+
+export interface UpdateStaffAccountParams {
+  userId: string;
+  name?: string;
+  loginId?: string;
+  email?: string | null;
+  role?: UserRole;
+  initials?: string;
+  status?: UserStatus;
+  isActive?: boolean;
+  phone?: string | null;
+  hourlyRate?: number | null;
+  notes?: string | null;
+  permissions?: string[];
+  idempotencyKey?: string;
+}
+
+export interface UpdateStaffAccountResponse {
+  ok: true;
+  userId: string;
+  authUid?: string;
+  loginId?: string;
+  role: UserRole;
+  status: UserStatus;
+  isActive: boolean;
+  changed: boolean;
+  roleChanged: boolean;
+  statusChanged: boolean;
+  loginIdChanged: boolean;
+  idempotentReplay: boolean;
+  partialFailure: boolean;
+  partialFailures: StaffLifecyclePartialFailure[];
+  syncStatus: StaffLifecycleSyncStatus;
+  user: StaffAccountSummary;
+}
+
+export interface DeactivateStaffAccountParams {
+  userId: string;
+  status: StaffLifecycleInactiveStatus;
+  reason?: string;
+  idempotencyKey?: string;
+}
+
+export interface DeactivateStaffAccountResponse {
+  ok: true;
+  userId: string;
+  authUid?: string;
+  status: StaffLifecycleInactiveStatus;
+  alreadyDeactivated: boolean;
+  idempotentReplay: boolean;
+  partialFailure: boolean;
+  partialFailures: StaffLifecyclePartialFailure[];
+  syncStatus: StaffLifecycleSyncStatus;
+}
+
+export interface ReactivateStaffAccountParams {
+  userId: string;
+  reason?: string;
+  idempotencyKey?: string;
+}
+
+export interface ReactivateStaffAccountResponse {
+  ok: true;
+  userId: string;
+  authUid?: string;
+  status: 'ACTIVE';
+  alreadyActive: boolean;
+  idempotentReplay: boolean;
+  partialFailure: boolean;
+  partialFailures: StaffLifecyclePartialFailure[];
+  syncStatus: StaffLifecycleSyncStatus;
+}
+
+export interface RevokeStaffSessionsParams {
+  userId: string;
+  reason?: string;
+}
+
+export interface RevokeStaffSessionsResponse {
+  ok: true;
+  userId: string;
+  authUid?: string;
+  sessionsRevoked: boolean;
+  claimsSynced: boolean;
+  reason?: string;
+  partialFailure: boolean;
+  partialFailures: StaffLifecyclePartialFailure[];
+}
+
+export interface DeleteStaffAccountParams {
+  userId: string;
+  reason?: string;
+  disableAuth?: boolean;
+  idempotencyKey?: string;
+}
+
+export interface DeleteStaffAccountResponse {
+  ok: true;
+  userId: string;
+  authUid?: string;
+  trashId: string;
+  activityId: string;
+  status: 'IN_TRASH';
+  snapshotMode: 'inline' | 'chunked';
+  chunkCount: number;
+  relatedCount: number;
+  idempotentReplay: boolean;
+  partialFailure: boolean;
+  partialFailures: StaffLifecyclePartialFailure[];
+  syncStatus: StaffLifecycleSyncStatus;
+}
+
+export function staffAccountSummaryToUser(
+  summary: StaffAccountSummary,
+  existing?: User | null
+): User {
+  const loginId = summary.loginId || existing?.login_id || '';
+  const loginIdNormalized = loginId ? normalizeLoginId(loginId) : existing?.login_id_normalized;
+  return {
+    ...(existing || {}),
+    id: summary.id,
+    name: summary.name,
+    email: summary.email,
+    role: summary.role,
+    initials: summary.initials,
+    status: summary.status,
+    is_active: summary.isActive,
+    ...(loginId ? { login_id: loginId } : {}),
+    ...(loginIdNormalized ? { login_id_normalized: loginIdNormalized } : {}),
+    ...(summary.authUid !== undefined
+      ? { auth_uid: summary.authUid }
+      : existing?.auth_uid
+        ? { auth_uid: existing.auth_uid }
+        : {}),
+    password_configured: summary.passwordConfigured,
+    must_change_password: summary.mustChangePassword,
+    activation_status: summary.activationStatus,
+    google_linked: summary.googleLinked,
+    ...(summary.phone !== undefined ? { phone: summary.phone } : { phone: undefined }),
+    ...(summary.permissions !== undefined
+      ? { permissions: summary.permissions }
+      : existing?.permissions
+        ? { permissions: existing.permissions }
+        : {}),
+    created_at: summary.createdAt || existing?.created_at || new Date().toISOString(),
+    ...(summary.createdBy !== undefined
+      ? { created_by: summary.createdBy }
+      : existing?.created_by
+        ? { created_by: existing.created_by }
+        : {}),
+    ...(summary.passwordUpdatedAt !== undefined
+      ? { password_updated_at: summary.passwordUpdatedAt }
+      : existing?.password_updated_at
+        ? { password_updated_at: existing.password_updated_at }
+        : {}),
+    last_seen: existing?.last_seen || 'Never active yet',
+  };
+}
+
+export async function createStaffAccountRemote(
+  params: CreateStaffAccountParams
+): Promise<CreateStaffAccountResponse> {
+  const fn = httpsCallable<CreateStaffAccountParams, CreateStaffAccountResponse>(
+    functions,
+    'createStaffAccount'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function updateStaffAccountRemote(
+  params: UpdateStaffAccountParams
+): Promise<UpdateStaffAccountResponse> {
+  const fn = httpsCallable<UpdateStaffAccountParams, UpdateStaffAccountResponse>(
+    functions,
+    'updateStaffAccount'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function deactivateStaffAccountRemote(
+  params: DeactivateStaffAccountParams
+): Promise<DeactivateStaffAccountResponse> {
+  const fn = httpsCallable<DeactivateStaffAccountParams, DeactivateStaffAccountResponse>(
+    functions,
+    'deactivateStaffAccount'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function reactivateStaffAccountRemote(
+  params: ReactivateStaffAccountParams
+): Promise<ReactivateStaffAccountResponse> {
+  const fn = httpsCallable<ReactivateStaffAccountParams, ReactivateStaffAccountResponse>(
+    functions,
+    'reactivateStaffAccount'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function revokeStaffSessionsRemote(
+  params: RevokeStaffSessionsParams
+): Promise<RevokeStaffSessionsResponse> {
+  const fn = httpsCallable<RevokeStaffSessionsParams, RevokeStaffSessionsResponse>(
+    functions,
+    'revokeStaffSessions'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function deleteStaffAccountRemote(
+  params: DeleteStaffAccountParams
+): Promise<DeleteStaffAccountResponse> {
+  const fn = httpsCallable<DeleteStaffAccountParams, DeleteStaffAccountResponse>(
+    functions,
+    'deleteStaffAccount'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export function formatStaffLifecyclePartialFailures(
+  partialFailures: StaffLifecyclePartialFailure[] | undefined
+): string | null {
+  if (!Array.isArray(partialFailures) || partialFailures.length === 0) return null;
+  const labels: Record<StaffLifecyclePartialFailure['step'], string> = {
+    auth_update: 'Firebase Auth status update',
+    claims_sync: 'security claim sync',
+    session_revocation: 'session revocation',
+    credential_cleanup: 'credential cleanup',
+    audit_log: 'audit log recording',
+    rollback_firestore: 'profile rollback',
+    rollback_auth: 'Auth rollback',
+  };
+  const steps = partialFailures
+    .map((item) => labels[item.step] || item.step)
+    .filter((value, index, arr) => arr.indexOf(value) === index);
+  return `Follow-up sync incomplete (${steps.join(', ')}). Retry or revoke sessions to finish syncing.`;
+}
+
+/**
+ * Translates Firebase Cloud Function errors from Stage 1 staff account lifecycle callables
+ * into safe, plain-language messages without falling back to direct Firestore writes.
+ */
+export function formatStaffLifecycleError(error: unknown, actionLabel = 'update this account'): string {
+  const rawCode =
+    typeof (error as { code?: unknown })?.code === 'string'
+      ? (error as { code: string }).code.trim().toLowerCase()
+      : '';
+  const code = rawCode.startsWith('functions/') ? rawCode.slice('functions/'.length) : rawCode;
+  const rawMessage =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof (error as { message?: unknown })?.message === 'string'
+        ? (error as { message: string }).message.trim()
+        : '';
+  const lowerMessage = rawMessage.toLowerCase();
+
+  if (code === 'unauthenticated') {
+    return 'Your login session could not be verified. Please sign out, sign back in as an active Admin or Super Admin, and try again.';
+  }
+  if (code === 'permission-denied') {
+    return rawMessage && !rawMessage.includes('PERMISSION_DENIED') && !rawMessage.includes('projects/')
+      ? rawMessage
+      : 'Permission denied. Only an active Admin (for non-privileged staff) or Super Admin can perform this account action.';
+  }
+  if (code === 'already-exists') {
+    return rawMessage || 'This Login ID or staff account already exists. Choose a unique Login ID and try again.';
+  }
+  if (code === 'invalid-argument') {
+    return rawMessage || `Invalid account details provided while attempting to ${actionLabel}.`;
+  }
+  if (code === 'failed-precondition') {
+    return rawMessage || `This account is not in a valid state to ${actionLabel}.`;
+  }
+  if (code === 'not-found') {
+    if (lowerMessage.includes('staff') || lowerMessage.includes('account') || lowerMessage.includes('profile')) {
+      return 'This staff account could not be found. Refresh the directory and try again.';
+    }
+    return `The account lifecycle backend service is not deployed yet, so OrderFlow could not safely ${actionLabel}. Deploy Stage 1 Cloud Functions and retry.`;
+  }
+  if (code === 'unimplemented') {
+    return `The account lifecycle backend service is not deployed yet, so OrderFlow could not safely ${actionLabel}. Deploy Stage 1 Cloud Functions and retry.`;
+  }
+  if (code === 'internal') {
+    if (isUndeployedFunctionError(error)) {
+      return `The account lifecycle backend service is not deployed or could not be reached, so OrderFlow could not safely ${actionLabel}. Deploy Stage 1 Cloud Functions and retry.`;
+    }
+    return `An unexpected server error occurred while attempting to ${actionLabel}. No partial client-side write was performed.`;
+  }
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    lowerMessage.includes('network') ||
+    lowerMessage.includes('failed to fetch') ||
+    lowerMessage.includes('offline')
+  ) {
+    return `Unable to reach the account management service to ${actionLabel}. Check your connection and try again.`;
+  }
+  if (code === 'resource-exhausted') {
+    return 'Too many account management requests. Please wait a moment and try again.';
+  }
+  return `Unable to ${actionLabel}. No direct fallback write was performed.`;
 }
 
 function isUndeployedFunctionError(error: unknown): boolean {
@@ -265,11 +659,11 @@ export function formatStaffPasswordUpdateError(error: unknown): string {
   const lowerMessage = rawMessage.toLowerCase();
 
   if (code === 'unauthenticated') {
-    return 'Your login session could not be verified. Please sign out, sign back in as an active Super Admin, and try again.';
+    return 'Your login session could not be verified. Please sign out, sign back in as an active Admin or Super Admin, and try again.';
   }
 
   if (code === 'permission-denied') {
-    return 'Permission denied. Only an active Super Admin can assign or reset staff login credentials.';
+    return 'Permission denied. Only an active Admin (for non-privileged staff) or Super Admin can assign or reset staff login credentials.';
   }
 
   if (code === 'already-exists') {
