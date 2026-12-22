@@ -403,8 +403,8 @@ export type StaffLifecycleAuditEventType =
   | 'SENSITIVE_ACTION';
 
 export interface TrashRelatedRecordDraft {
-  entityType: 'user_login_id' | 'operator_invite' | 'user_auth_map';
-  originalCollection: 'userLoginIds' | 'operatorInvites' | 'userAuthMap';
+  entityType: 'user_login_id' | 'operator_invite' | 'user_auth_map' | 'user_role_assignment';
+  originalCollection: 'userLoginIds' | 'operatorInvites' | 'userAuthMap' | 'userRoleAssignments';
   originalId: string;
   payload: Record<string, unknown>;
   displayLabel: string;

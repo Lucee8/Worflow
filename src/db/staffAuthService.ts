@@ -441,6 +441,8 @@ export function formatStaffLifecycleError(error: unknown, actionLabel = 'update 
       ? (error as { code: string }).code.trim().toLowerCase()
       : '';
   const code = rawCode.startsWith('functions/') ? rawCode.slice('functions/'.length) : rawCode;
+  const details = (error as { details?: Record<string, unknown> })?.details;
+  const category = typeof details?.category === 'string' ? details.category.trim().toLowerCase() : '';
   const rawMessage =
     error instanceof Error
       ? error.message.trim()
@@ -453,6 +455,15 @@ export function formatStaffLifecycleError(error: unknown, actionLabel = 'update 
     return 'Your login session could not be verified. Please sign out, sign back in as an active Admin or Super Admin, and try again.';
   }
   if (code === 'permission-denied') {
+    if (category === 'self_deletion_blocked') {
+      return rawMessage || 'You cannot delete your own active account.';
+    }
+    if (category === 'protected_account') {
+      return rawMessage || 'This account is protected (Owner or Super Admin) and cannot be modified or deleted by your role.';
+    }
+    if (category === 'firestore_permission') {
+      return `The backend service lacks Firestore permission to ${actionLabel}. Verify the Cloud Functions runtime service account IAM role (roles/datastore.user).`;
+    }
     return rawMessage && !rawMessage.includes('PERMISSION_DENIED') && !rawMessage.includes('projects/')
       ? rawMessage
       : 'Permission denied. Only an active Admin (for non-privileged staff) or Super Admin can perform this account action.';
@@ -466,8 +477,17 @@ export function formatStaffLifecycleError(error: unknown, actionLabel = 'update 
   if (code === 'failed-precondition') {
     return rawMessage || `This account is not in a valid state to ${actionLabel}.`;
   }
+  if (code === 'aborted' || category === 'firestore_transaction') {
+    return `A Firestore transaction failure occurred while attempting to ${actionLabel}. No partial deletion was applied — please retry.`;
+  }
+  if (category === 'auth' || code.startsWith('auth/')) {
+    return rawMessage && lowerMessage !== 'internal'
+      ? `Firebase Authentication failure while attempting to ${actionLabel}: ${rawMessage.slice(0, 180)}.`
+      : `A Firebase Authentication failure occurred while attempting to ${actionLabel}. Verify Auth user state and runtime permissions.`;
+  }
   if (code === 'not-found') {
     if (
+      category === 'user_not_found' ||
       lowerMessage.includes('staff') ||
       lowerMessage.includes('account') ||
       lowerMessage.includes('profile') ||
@@ -492,6 +512,7 @@ export function formatStaffLifecycleError(error: unknown, actionLabel = 'update 
   if (
     code === 'unavailable' ||
     code === 'deadline-exceeded' ||
+    category === 'unavailable' ||
     lowerMessage.includes('network') ||
     lowerMessage.includes('failed to fetch') ||
     lowerMessage.includes('offline')

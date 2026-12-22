@@ -1167,7 +1167,8 @@ export default function App() {
       return { ok: false, error };
     }
 
-    const idempotencyKey = `del_${userId}_${Math.random().toString(36).substring(2, 10)}`;
+    const safeIdPart = userId.replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 64);
+    const idempotencyKey = `del_${safeIdPart}_${Math.random().toString(36).substring(2, 10)}`;
     try {
       const result = await deleteStaffAccountRemote({
         userId,

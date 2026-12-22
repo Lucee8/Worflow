@@ -304,15 +304,73 @@ function buildLifecycleAuthCtx(request: {
     : null;
 }
 
-function mapLifecycleError(err: unknown, fallbackMessage: string): HttpsError {
+function mapLifecycleError(
+  err: unknown,
+  fallbackMessage: string,
+  fnName = 'staffLifecycle'
+): HttpsError {
   if (err instanceof ServerStaffAccountError) {
+    console.error(`[${fnName}] ServerStaffAccountError`, {
+      code: err.code,
+      details: err.details,
+      message: err.message,
+    });
     return new HttpsError(err.code, err.message, err.details);
   }
   if (err instanceof ServerStaffPasswordError) {
-    return new HttpsError(err.code, err.message);
+    console.error(`[${fnName}] ServerStaffPasswordError`, {
+      code: err.code,
+      message: err.message,
+    });
+    return new HttpsError(err.code, err.message, { category: 'auth' });
   }
   const message = err instanceof Error ? err.message : fallbackMessage;
-  return new HttpsError('internal', message);
+  const rawCode = (err as { code?: unknown })?.code;
+  console.error(`[${fnName}] Unhandled error`, {
+    rawCode: rawCode ?? null,
+    name: err instanceof Error ? err.name : typeof err,
+    message,
+  });
+
+  // Map common Firestore gRPC / Auth runtime error codes cleanly
+  if (rawCode === 7 || rawCode === 'permission-denied' || rawCode === 'PERMISSION_DENIED') {
+    return new HttpsError('permission-denied', message, {
+      category: 'firestore_permission',
+      rawCode: String(rawCode),
+    });
+  }
+  if (rawCode === 10 || rawCode === 'aborted' || rawCode === 'ABORTED') {
+    return new HttpsError('aborted', message, {
+      category: 'firestore_transaction',
+      rawCode: String(rawCode),
+    });
+  }
+  if (rawCode === 4 || rawCode === 'deadline-exceeded' || rawCode === 'DEADLINE_EXCEEDED') {
+    return new HttpsError('deadline-exceeded', message, {
+      category: 'unavailable',
+      rawCode: String(rawCode),
+    });
+  }
+  if (rawCode === 14 || rawCode === 'unavailable' || rawCode === 'UNAVAILABLE') {
+    return new HttpsError('unavailable', message, {
+      category: 'unavailable',
+      rawCode: String(rawCode),
+    });
+  }
+  if (rawCode === 3 || rawCode === 'invalid-argument' || rawCode === 'INVALID_ARGUMENT') {
+    return new HttpsError('invalid-argument', message, {
+      category: 'firestore_validation',
+      rawCode: String(rawCode),
+    });
+  }
+  if (typeof rawCode === 'string' && rawCode.startsWith('auth/')) {
+    return new HttpsError('internal', message, {
+      category: 'auth',
+      rawCode,
+    });
+  }
+
+  return new HttpsError('internal', message, { category: 'runtime_internal' });
 }
 
 export const createStaffAccount = onCall({ region: 'us-central1' }, async (request) => {
@@ -323,7 +381,7 @@ export const createStaffAccount = onCall({ region: 'us-central1' }, async (reque
       buildLifecycleDeps()
     );
   } catch (err: unknown) {
-    throw mapLifecycleError(err, 'Failed to create staff account.');
+    throw mapLifecycleError(err, 'Failed to create staff account.', 'createStaffAccount');
   }
 });
 
@@ -383,7 +441,7 @@ export const deleteStaffAccount = onCall({ region: 'us-central1' }, async (reque
       buildLifecycleDeps()
     );
   } catch (err: unknown) {
-    throw mapLifecycleError(err, 'Failed to delete staff account.');
+    throw mapLifecycleError(err, 'Failed to delete staff account.', 'deleteStaffAccount');
   }
 });
 

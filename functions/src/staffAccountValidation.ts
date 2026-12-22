@@ -638,31 +638,74 @@ export function assertCallerCanManageTarget(params: {
   return {};
 }
 
-export function sanitizeValueForTrashSnapshot(value: unknown): unknown {
+export function sanitizeValueForTrashSnapshot(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet()
+): unknown {
   if (value === null || value === undefined) return undefined;
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'object' && value !== null) {
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'function' || typeof value === 'symbol') return undefined;
+  if (typeof value === 'number' && !Number.isFinite(value)) return undefined;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]';
+
+    // Handle binary buffers / Uint8Array safely without expanding into numeric index maps
+    if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
+      return {
+        _type: 'bytes',
+        byteLength: value.byteLength,
+      };
+    }
+
+    // Handle Firestore Timestamp-like objects
     const maybeToDate = value as { toDate?: () => Date };
     if (typeof maybeToDate.toDate === 'function') {
       try {
-        return maybeToDate.toDate().toISOString();
+        const d = maybeToDate.toDate();
+        return d instanceof Date && !Number.isNaN(d.getTime()) ? d.toISOString() : String(d);
       } catch {
         return String(value);
       }
     }
-    if (Array.isArray(value)) {
-      return value
-        .map((item) => sanitizeValueForTrashSnapshot(item))
-        .filter((item) => item !== undefined);
+
+    // Handle Firestore DocumentReference-like objects (avoid circular _firestore internals)
+    const maybeDocRef = value as { path?: unknown; id?: unknown; firestore?: unknown };
+    if (typeof maybeDocRef.path === 'string' && typeof maybeDocRef.id === 'string' && 'firestore' in maybeDocRef) {
+      return { _type: 'ref', path: maybeDocRef.path };
     }
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const sanitized = sanitizeValueForTrashSnapshot(v);
-      if (sanitized !== undefined) {
-        out[k] = sanitized;
+
+    // Handle Firestore GeoPoint-like objects
+    const maybeGeo = value as { latitude?: unknown; longitude?: unknown };
+    if (
+      typeof maybeGeo.latitude === 'number' &&
+      typeof maybeGeo.longitude === 'number' &&
+      Object.keys(value as Record<string, unknown>).length <= 4
+    ) {
+      return { latitude: maybeGeo.latitude, longitude: maybeGeo.longitude };
+    }
+
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value
+          .map((item) => sanitizeValueForTrashSnapshot(item, seen))
+          .filter((item) => item !== undefined);
       }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (!k || k.startsWith('__') && k.endsWith('__')) continue;
+        const sanitized = sanitizeValueForTrashSnapshot(v, seen);
+        if (sanitized !== undefined) {
+          out[k] = sanitized;
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   return value;
 }

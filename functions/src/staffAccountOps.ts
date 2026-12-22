@@ -490,6 +490,15 @@ async function synchronizePostCommitAuthState(
       existingClaims = authRecord.customClaims;
       currentAuthDisplayName = authRecord.displayName;
     } catch (err) {
+      const authMissing = isUserNotFoundAuthError(err);
+      if (authMissing) {
+        partialFailures.push({
+          step: 'auth_update',
+          message: `Firebase Auth user "${params.authUid}" was already missing (auth/user-not-found); no Auth disable or session revocation required.`,
+          recoverable: true,
+        });
+        return { syncStatus, partialFailures };
+      }
       if (params.updateAuthUser) {
         partialFailures.push({
           step: 'auth_update',
@@ -509,11 +518,13 @@ async function synchronizePostCommitAuthState(
           await deps.auth.revokeRefreshTokens(params.authUid);
           syncStatus.sessionsRevoked = true;
         } catch (revErr) {
-          partialFailures.push({
-            step: 'session_revocation',
-            message: `Failed to revoke refresh tokens: ${errorMessage(revErr)}`,
-            recoverable: true,
-          });
+          if (!isUserNotFoundAuthError(revErr)) {
+            partialFailures.push({
+              step: 'session_revocation',
+              message: `Failed to revoke refresh tokens: ${errorMessage(revErr)}`,
+              recoverable: true,
+            });
+          }
         }
       }
       return { syncStatus, partialFailures };
@@ -2113,6 +2124,7 @@ export async function executeDeleteStaffAccount(
 
   const targetRef = deps.db.doc(`users/${input.userId}`);
   const credRef = deps.db.doc(`userCredentials/${input.userId}`);
+  const roleAssignRef = deps.db.doc(`userRoleAssignments/${input.userId}`);
   const trashRef = deps.db.doc(`recentlyDeleted/${trashId}`);
   const activityRef = deps.db.doc(`activityTimeline/${activityId}`);
   const idempId = input.idempotencyKey
@@ -2121,60 +2133,73 @@ export async function executeDeleteStaffAccount(
   const idempRef = idempId ? deps.db.doc(`${IDEMPOTENCY_COLLECTION}/${idempId}`) : null;
 
   let deniedReason: string | undefined;
-  const txOutcome = await deps.db.runTransaction(async (tx) => {
-    const [targetSnap, credSnap] = await Promise.all([
-      tx.get(targetRef),
-      tx.get(credRef),
-    ]);
+  let txOutcome: {
+    authUid: string | undefined;
+    targetName: string;
+    currentRole: StaffAccountRole;
+    credentialsDeleted: boolean;
+    snapshotMode: 'inline' | 'chunked';
+    chunkCount: number;
+    relatedCount: number;
+  } | null = null;
+  try {
+    txOutcome = await deps.db.runTransaction(async (tx) => {
+      const [targetSnap, credSnap, roleAssignSnap] = await Promise.all([
+        tx.get(targetRef),
+        tx.get(credRef),
+        tx.get(roleAssignRef),
+      ]);
 
-    if (!targetSnap.exists) {
-      throw new ServerStaffAccountError(
-        'not-found',
-        `Staff user "${input.userId}" not found or already deleted.`
-      );
-    }
+      if (!targetSnap.exists) {
+        throw new ServerStaffAccountError(
+          'not-found',
+          `Staff user "${input.userId}" not found or already deleted.`,
+          { category: 'user_not_found', step: 'firestore_transaction' }
+        );
+      }
 
-    const rawUser = targetSnap.data() || {};
-    const currentRole = (normalizeRole(rawUser.role) || 'carpenter') as StaffAccountRole;
-    const currentEmail =
-      typeof rawUser.email === 'string' ? rawUser.email.trim().toLowerCase() : '';
-    const loginIdNorm = normalizeLoginId(rawUser.login_id_normalized || rawUser.login_id);
-    const authUid =
-      typeof rawUser.auth_uid === 'string' && rawUser.auth_uid.trim()
-        ? rawUser.auth_uid.trim()
-        : undefined;
-    const targetName =
-      (typeof rawUser.name === 'string' && rawUser.name.trim()) || input.userId;
+      const rawUser = targetSnap.data() || {};
+      const currentRole = (normalizeRole(rawUser.role) || 'carpenter') as StaffAccountRole;
+      const currentEmail =
+        typeof rawUser.email === 'string' ? rawUser.email.trim().toLowerCase() : '';
+      const loginIdNorm = normalizeLoginId(rawUser.login_id_normalized || rawUser.login_id);
+      const rawAuthUid =
+        typeof rawUser.auth_uid === 'string' && rawUser.auth_uid.trim()
+          ? rawUser.auth_uid.trim()
+          : undefined;
+      const authUid = rawAuthUid && isValidDocId(rawAuthUid) ? rawAuthUid : undefined;
+      const targetName =
+        (typeof rawUser.name === 'string' && rawUser.name.trim()) || input.userId;
 
-    const authz = assertCallerCanManageTarget({
-      caller,
-      targetUserId: input.userId,
-      targetEmail: currentEmail,
-      currentTargetRole: currentRole,
-      action: 'delete',
-    });
-    if (authz.deniedReason) {
-      deniedReason = authz.deniedReason;
-      return null;
-    }
+      const authz = assertCallerCanManageTarget({
+        caller,
+        targetUserId: input.userId,
+        targetEmail: currentEmail,
+        currentTargetRole: currentRole,
+        action: 'delete',
+      });
+      if (authz.deniedReason) {
+        deniedReason = authz.deniedReason;
+        return null;
+      }
 
-    const loginIdxRef = loginIdNorm
-      ? deps.db.doc(`userLoginIds/${sha256Hex(loginIdNorm)}`)
-      : null;
-    const inviteRef =
-      currentEmail && !isPlaceholderEmail(currentEmail)
-        ? deps.db.doc(`operatorInvites/${sha256Hex(currentEmail)}`)
+      const loginIdxRef = loginIdNorm
+        ? deps.db.doc(`userLoginIds/${sha256Hex(loginIdNorm)}`)
         : null;
-    const authMapRef = authUid ? deps.db.doc(`userAuthMap/${authUid}`) : null;
+      const inviteRef =
+        currentEmail && !isPlaceholderEmail(currentEmail)
+          ? deps.db.doc(`operatorInvites/${sha256Hex(currentEmail)}`)
+          : null;
+      const authMapRef = authUid ? deps.db.doc(`userAuthMap/${authUid}`) : null;
 
-    // Reads before writes
-    const [loginIdxSnap, inviteSnap, authMapSnap] = await Promise.all([
-      loginIdxRef ? tx.get(loginIdxRef) : Promise.resolve(null),
-      inviteRef ? tx.get(inviteRef) : Promise.resolve(null),
-      authMapRef ? tx.get(authMapRef) : Promise.resolve(null),
-    ]);
+      // Reads before writes
+      const [loginIdxSnap, inviteSnap, authMapSnap] = await Promise.all([
+        loginIdxRef ? tx.get(loginIdxRef) : Promise.resolve(null),
+        inviteRef ? tx.get(inviteRef) : Promise.resolve(null),
+        authMapRef ? tx.get(authMapRef) : Promise.resolve(null),
+      ]);
 
-    const hadPasswordConfigured = Boolean(rawUser.password_configured) || credSnap.exists;
+      const hadPasswordConfigured = Boolean(rawUser.password_configured) || credSnap.exists;
 
     // Archive user record cleanly: preserve auth_uid/id for recoverable UID continuity,
     // force INACTIVE and clear password_configured so restored users must be re-approved & re-credentialed.
@@ -2243,6 +2268,19 @@ export async function executeDeleteStaffAccount(
         });
         docsToDelete.push({ path: authMapRef.path, ownerMatch: true });
       }
+    }
+
+    if (roleAssignSnap.exists) {
+      const raData = roleAssignSnap.data() || {};
+      const cleanRa = (sanitizeValueForTrashSnapshot(raData) || {}) as Record<string, unknown>;
+      relatedRecords.push({
+        entityType: 'user_role_assignment',
+        originalCollection: 'userRoleAssignments',
+        originalId: roleAssignSnap.id,
+        payload: cleanRa,
+        displayLabel: `Role Assignment (${String(raData.roleName || raData.roleId || input.userId)})`,
+      });
+      docsToDelete.push({ path: roleAssignRef.path, ownerMatch: true });
     }
 
     const serialized = JSON.stringify(sanitizedUserPayload);
@@ -2370,16 +2408,31 @@ export async function executeDeleteStaffAccount(
     tx.set(activityRef, activityDoc);
     tx.set(deps.db.doc(`auditLogs/${auditDoc.id}`), auditDoc.data);
 
-    return {
-      authUid,
-      targetName,
-      currentRole,
-      credentialsDeleted: credSnap.exists,
-      snapshotMode: (isChunked ? 'chunked' : 'inline') as 'inline' | 'chunked',
-      chunkCount: chunks.length,
-      relatedCount: relatedRecords.length,
-    };
-  });
+      return {
+        authUid,
+        targetName,
+        currentRole,
+        credentialsDeleted: credSnap.exists,
+        snapshotMode: (isChunked ? 'chunked' : 'inline') as 'inline' | 'chunked',
+        chunkCount: chunks.length,
+        relatedCount: relatedRecords.length,
+      };
+    });
+  } catch (err) {
+    if (err instanceof ServerStaffAccountError) {
+      throw err;
+    }
+    const rawCode = String((err as { code?: unknown })?.code ?? '');
+    throw new ServerStaffAccountError(
+      'internal',
+      `Failed to archive and delete staff account in Firestore: ${errorMessage(err)}`,
+      {
+        category: 'firestore_transaction',
+        step: 'firestore_transaction',
+        ...(rawCode ? { rawCode } : {}),
+      }
+    );
+  }
 
   if (deniedReason || !txOutcome) {
     await recordAuditBestEffort(deps, {
@@ -2390,9 +2443,16 @@ export async function executeDeleteStaffAccount(
       targetResource: input.userId,
       details: deniedReason || 'Unauthorized delete attempt.',
     });
+    const lowerReason = (deniedReason || '').toLowerCase();
+    const denialCategory = lowerReason.includes('own ')
+      ? 'self_deletion_blocked'
+      : lowerReason.includes('owner') || lowerReason.includes('super admin')
+        ? 'protected_account'
+        : 'permission_denied';
     throw new ServerStaffAccountError(
       'permission-denied',
-      deniedReason || 'Permission denied.'
+      deniedReason || 'Permission denied.',
+      { category: denialCategory, step: 'authorization' }
     );
   }
 
