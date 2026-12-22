@@ -2913,6 +2913,9 @@ export default function CNCWorkshopTab({
                   must_change_password: Boolean(pwRes.mustChangePassword),
                   activation_status: 'ACTIVE',
                 };
+                if (pwRes.partialFailures?.length) {
+                  partialFailures.push(...pwRes.partialFailures);
+                }
               } catch (credErr) {
                 if (onUserSyncedFromServer && (hasProfileChanges || statusChanged)) {
                   onUserSyncedFromServer(workingOp, false);

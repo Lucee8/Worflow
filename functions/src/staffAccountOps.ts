@@ -316,11 +316,39 @@ async function resolveVerifiedLifecycleCaller(
         'Authenticated email does not match caller profile.'
       );
     }
+    const authMethod =
+      typeof authCtx.token?.authMethod === 'string'
+        ? authCtx.token.authMethod.trim().toLowerCase()
+        : '';
+    const bhisezStaff = authCtx.token?.bhisezStaff === true;
+    const staffActive = authCtx.token?.staffActive === true;
+    const staffUserId =
+      typeof authCtx.token?.staffUserId === 'string' ? authCtx.token.staffUserId.trim() : '';
+    const userDocId = typeof userData.id === 'string' ? userData.id.trim() : '';
+    const isVerifiedUidPasswordStaffClaims =
+      authMethod === 'uid_password' &&
+      bhisezStaff &&
+      staffActive &&
+      staffUserId === userId;
+    const isVerifiedOwnerUidPassword =
+      isVerifiedUidPasswordStaffClaims &&
+      userId === OWNER_USER_ID &&
+      (!userDocId || userDocId === OWNER_USER_ID) &&
+      userAuthUid === authCtx.uid &&
+      userEmail === OWNER_ACCOUNT_EMAIL &&
+      (!mapEmail || mapEmail === OWNER_ACCOUNT_EMAIL);
+    const isVerifiedOwnerCaller = isVerifiedOwner || isVerifiedOwnerUidPassword;
+    const isCanonicalOwnerIdentity =
+      tokenEmail === OWNER_ACCOUNT_EMAIL ||
+      mapEmail === OWNER_ACCOUNT_EMAIL ||
+      userEmail === OWNER_ACCOUNT_EMAIL ||
+      userId === OWNER_USER_ID;
+
     if (
       mapRole &&
       userRole &&
       mapRole !== userRole &&
-      !(isVerifiedOwner && ['admin', 'super_admin'].includes(userRole))
+      !(isVerifiedOwnerCaller && ['admin', 'super_admin'].includes(userRole))
     ) {
       throw new ServerStaffAccountError(
         'permission-denied',
@@ -328,9 +356,13 @@ async function resolveVerifiedLifecycleCaller(
       );
     }
 
-    const effectiveRole: 'admin' | 'super_admin' | null = isVerifiedOwner
+    const effectiveRole: 'admin' | 'super_admin' | null = isVerifiedOwnerCaller
       ? 'super_admin'
-      : userRole === 'super_admin' && mapRole === 'super_admin'
+      : userRole === 'super_admin' &&
+          mapRole === 'super_admin' &&
+          (!isCanonicalOwnerIdentity ||
+            authCtx.token?.email_verified === true ||
+            isVerifiedUidPasswordStaffClaims)
       ? 'super_admin'
       : userRole === 'admin' && (!mapRole || mapRole === 'admin')
       ? 'admin'
@@ -356,7 +388,7 @@ async function resolveVerifiedLifecycleCaller(
       name: userName,
       email: userEmail || tokenEmail,
       role: effectiveRole,
-      isVerifiedOwner,
+      isVerifiedOwner: isVerifiedOwnerCaller,
     };
   }
 

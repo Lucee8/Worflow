@@ -32,6 +32,7 @@ import {
   EyeOff,
   UserCheck,
   Mail,
+  LogOut,
 } from 'lucide-react';
 import {
   canAssignStaffRole,
@@ -58,6 +59,7 @@ import {
   formatStaffLifecyclePartialFailures,
   formatStaffPasswordUpdateError,
   reactivateStaffAccountRemote,
+  revokeStaffSessionsRemote,
   setStaffLoginPasswordRemote,
   staffAccountSummaryToUser,
   updateStaffAccountRemote,
@@ -94,6 +96,8 @@ export default function UsersTab({
   const [roleFilter, setRoleFilter] = React.useState<string>('All Roles');
   const [statusFilter, setStatusFilter] = React.useState<string>('All Statuses');
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = React.useState<string | null>(null);
+  const [revokingUserId, setRevokingUserId] = React.useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = React.useState<'users' | 'audit_logs'>('users');
   const [resetFeedback, setResetFeedback] = React.useState<{ email: string; status: 'success' | 'error'; message: string } | null>(null);
   const [presenceMap, setPresenceMap] = React.useState<PresenceMapByUid>({});
@@ -144,6 +148,62 @@ export default function UsersTab({
       return () => clearTimeout(timer);
     }
   }, [confirmDeleteId]);
+
+  // Auto-reset session revocation confirmation after 5 seconds
+  React.useEffect(() => {
+    if (confirmRevokeId) {
+      const timer = setTimeout(() => setConfirmRevokeId(null), 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [confirmRevokeId]);
+
+  const handleRevokeSessions = async (target: User) => {
+    if (!canManageStaffTarget(currentUser, target)) {
+      setResetFeedback({
+        email: getDisplayLoginId(target) || target.email,
+        status: 'error',
+        message: 'Permission denied. Only an active Super Admin can revoke sessions for Super Admin or Owner accounts.',
+      });
+      return;
+    }
+    setConfirmRevokeId(null);
+    setRevokingUserId(target.id);
+    try {
+      const res = await revokeStaffSessionsRemote({
+        userId: target.id,
+        reason: 'Manual session revocation from User Management',
+      });
+      const partialWarning = formatStaffLifecyclePartialFailures(res.partialFailures);
+      if (partialWarning) {
+        setResetFeedback({
+          email: getDisplayLoginId(target) || target.email,
+          status: 'error',
+          message: `Session revocation attempted for ${target.name}. ${partialWarning}`,
+        });
+      } else if (res.reason === 'no_auth_uid') {
+        setResetFeedback({
+          email: getDisplayLoginId(target) || target.email,
+          status: 'error',
+          message: `${target.name} does not have an active Firebase Auth identity linked yet.`,
+        });
+      } else {
+        setResetFeedback({
+          email: getDisplayLoginId(target) || target.email,
+          status: 'success',
+          message: `Revoked active sessions and refreshed security claims for ${target.name}. They must sign in again on active devices.`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
+      }
+    } catch (err) {
+      setResetFeedback({
+        email: getDisplayLoginId(target) || target.email,
+        status: 'error',
+        message: formatStaffLifecycleError(err, `revoke sessions for ${target.name}`),
+      });
+    } finally {
+      setRevokingUserId(null);
+    }
+  };
 
   // Modular user model edits
   const [editingUser, setEditingUser] = React.useState<User | null>(null);
@@ -575,6 +635,9 @@ export default function UsersTab({
             must_change_password: Boolean(pwRes.mustChangePassword),
             activation_status: 'ACTIVE',
           };
+          if (pwRes.partialFailures?.length) {
+            partialFailures.push(...pwRes.partialFailures);
+          }
           passwordActionMsg =
             pwRes.action === 'updated_existing_uid'
               ? `Updated Login ID "${pwRes.loginId || loginIdNormalized}" and password for ${workingUser.name} (existing UID preserved).`
@@ -995,6 +1058,41 @@ export default function UsersTab({
                               >
                                 <Lock size={10} /> Protected
                               </span>
+                            )}
+
+                            {/* Revoke Sessions & Re-Sync Claims */}
+                            {canManageRow && Boolean(user.auth_uid) && (
+                              confirmRevokeId === user.id ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={revokingUserId === user.id}
+                                    onClick={() => handleRevokeSessions(user)}
+                                    className="bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-mono px-2 py-1 text-[9px] font-black rounded uppercase shadow-sm cursor-pointer transition whitespace-nowrap"
+                                    title="Confirm revoking all active sessions and re-syncing claims"
+                                  >
+                                    {revokingUserId === user.id ? 'Revoking...' : 'Revoke'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={revokingUserId === user.id}
+                                    onClick={() => setConfirmRevokeId(null)}
+                                    className="bg-stone-100 hover:bg-stone-200 text-stone-600 px-2 py-1 text-[9px] font-bold rounded uppercase cursor-pointer transition whitespace-nowrap"
+                                  >
+                                    No
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={revokingUserId === user.id}
+                                  onClick={() => setConfirmRevokeId(user.id)}
+                                  className="bg-amber-50 hover:bg-amber-600 hover:text-white disabled:opacity-50 p-1.5 rounded-lg text-amber-700 transition cursor-pointer"
+                                  title="Revoke Active Sessions & Re-sync Security Claims"
+                                >
+                                  <LogOut size={12} strokeWidth={2.5} />
+                                </button>
+                              )
                             )}
 
                             {/* Delete User */}

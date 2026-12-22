@@ -26,6 +26,9 @@ export interface SetStaffLoginPasswordResponse {
   preservedGoogleProvider: boolean;
   sessionsRevoked?: boolean;
   claimsSynced?: boolean;
+  partialFailure?: boolean;
+  partialFailures?: StaffLifecyclePartialFailure[];
+  syncStatus?: StaffLifecycleSyncStatus;
 }
 
 export interface AuthenticateWithLoginIdResponse {

@@ -151,6 +151,18 @@ export interface SetStaffLoginPasswordRequest {
   isActive?: unknown;
 }
 
+export interface SetStaffLoginPasswordPartialFailure {
+  step: 'auth_update' | 'claims_sync' | 'session_revocation' | 'audit_log';
+  message: string;
+  recoverable: boolean;
+}
+
+export interface SetStaffLoginPasswordSyncStatus {
+  authUpdated: boolean;
+  claimsSynced: boolean;
+  sessionsRevoked: boolean;
+}
+
 export interface SetStaffLoginPasswordResult {
   ok: true;
   userId: string;
@@ -164,6 +176,9 @@ export interface SetStaffLoginPasswordResult {
   preservedGoogleProvider: boolean;
   sessionsRevoked: boolean;
   claimsSynced: boolean;
+  partialFailure: boolean;
+  partialFailures: SetStaffLoginPasswordPartialFailure[];
+  syncStatus: SetStaffLoginPasswordSyncStatus;
 }
 
 function sha256Hex(value: string): string {
@@ -314,16 +329,53 @@ async function resolveVerifiedCredentialCaller(
       );
     }
 
-    if (mapRole && userRole && mapRole !== userRole && !(isVerifiedOwner && ['admin', 'super_admin'].includes(userRole))) {
+    const authMethod =
+      typeof authCtx.token?.authMethod === 'string'
+        ? authCtx.token.authMethod.trim().toLowerCase()
+        : '';
+    const bhisezStaff = authCtx.token?.bhisezStaff === true;
+    const staffActive = authCtx.token?.staffActive === true;
+    const staffUserId =
+      typeof authCtx.token?.staffUserId === 'string' ? authCtx.token.staffUserId.trim() : '';
+    const userDocId = typeof userData.id === 'string' ? userData.id.trim() : '';
+    const isVerifiedUidPasswordStaffClaims =
+      authMethod === 'uid_password' &&
+      bhisezStaff &&
+      staffActive &&
+      staffUserId === userId;
+    const isVerifiedOwnerUidPassword =
+      isVerifiedUidPasswordStaffClaims &&
+      userId === OWNER_USER_ID &&
+      (!userDocId || userDocId === OWNER_USER_ID) &&
+      userAuthUid === authCtx.uid &&
+      userEmail === OWNER_ACCOUNT_EMAIL &&
+      (!mapEmail || mapEmail === OWNER_ACCOUNT_EMAIL);
+    const isVerifiedOwnerCaller = isVerifiedOwner || isVerifiedOwnerUidPassword;
+    const isCanonicalOwnerIdentity =
+      tokenEmail === OWNER_ACCOUNT_EMAIL ||
+      mapEmail === OWNER_ACCOUNT_EMAIL ||
+      userEmail === OWNER_ACCOUNT_EMAIL ||
+      userId === OWNER_USER_ID;
+
+    if (
+      mapRole &&
+      userRole &&
+      mapRole !== userRole &&
+      !(isVerifiedOwnerCaller && ['admin', 'super_admin'].includes(userRole))
+    ) {
       throw new ServerStaffPasswordError(
         'permission-denied',
         'Caller role mismatch between auth mapping and staff profile.'
       );
     }
 
-    const effectiveRole = isVerifiedOwner
+    const effectiveRole = isVerifiedOwnerCaller
       ? 'super_admin'
-      : userRole === 'super_admin' && mapRole === 'super_admin'
+      : userRole === 'super_admin' &&
+          mapRole === 'super_admin' &&
+          (!isCanonicalOwnerIdentity ||
+            authCtx.token?.email_verified === true ||
+            isVerifiedUidPasswordStaffClaims)
       ? 'super_admin'
       : userRole === 'admin' && (!mapRole || mapRole === 'admin')
       ? 'admin'
@@ -348,7 +400,7 @@ async function resolveVerifiedCredentialCaller(
       userId,
       email: userEmail || tokenEmail,
       role: effectiveRole,
-      isVerifiedOwner,
+      isVerifiedOwner: isVerifiedOwnerCaller,
     };
   }
 
@@ -830,25 +882,47 @@ export async function executeSetStaffLoginPassword(
     }
   });
 
+  const partialFailures: SetStaffLoginPasswordPartialFailure[] = [];
+  const formatErr = (err: unknown): string =>
+    err instanceof Error && err.message ? err.message : String(err || 'Unknown error');
+
   // Apply Auth disabled/displayName update strictly AFTER Firestore transaction commits
+  let authUpdated = !needsExistingAuthUpdate;
   if (needsExistingAuthUpdate) {
-    finalAuthUser = await deps.auth.updateUser(finalAuthUser.uid, {
-      disabled: shouldDisableAuth,
-      displayName: finalAuthUser.displayName || targetName.slice(0, 120),
-    });
+    try {
+      finalAuthUser = await deps.auth.updateUser(finalAuthUser.uid, {
+        disabled: shouldDisableAuth,
+        displayName: finalAuthUser.displayName || targetName.slice(0, 120),
+      });
+      authUpdated = true;
+    } catch (err) {
+      partialFailures.push({
+        step: 'auth_update',
+        message: `Failed to update Firebase Auth account state: ${formatErr(err)}`,
+        recoverable: true,
+      });
+    }
   }
 
   // Synchronize Firebase Auth custom claims while preserving unrelated existing claims
   let claimsSynced = false;
   if (typeof deps.auth.setCustomUserClaims === 'function') {
-    const staffClaims = buildStaffCustomClaims({
-      role: effectiveRole,
-      userId: targetUserId,
-      active: !shouldDisableAuth,
-    });
-    const mergedClaims = mergeStaffCustomClaims(finalAuthUser.customClaims, staffClaims);
-    await deps.auth.setCustomUserClaims(finalAuthUser.uid, mergedClaims);
-    claimsSynced = true;
+    try {
+      const staffClaims = buildStaffCustomClaims({
+        role: effectiveRole,
+        userId: targetUserId,
+        active: !shouldDisableAuth,
+      });
+      const mergedClaims = mergeStaffCustomClaims(finalAuthUser.customClaims, staffClaims);
+      await deps.auth.setCustomUserClaims(finalAuthUser.uid, mergedClaims);
+      claimsSynced = true;
+    } catch (err) {
+      partialFailures.push({
+        step: 'claims_sync',
+        message: `Failed to sync Firebase Auth custom claims: ${formatErr(err)}`,
+        recoverable: true,
+      });
+    }
   }
 
   // Revoke refresh tokens on password reset, deactivation, or security-sensitive role/status changes
@@ -859,41 +933,57 @@ export async function executeSetStaffLoginPassword(
 
   let sessionsRevoked = false;
   if (shouldRevokeSessions && typeof deps.auth.revokeRefreshTokens === 'function') {
-    await deps.auth.revokeRefreshTokens(finalAuthUser.uid);
-    sessionsRevoked = true;
+    try {
+      await deps.auth.revokeRefreshTokens(finalAuthUser.uid);
+      sessionsRevoked = true;
+    } catch (err) {
+      partialFailures.push({
+        step: 'session_revocation',
+        message: `Failed to revoke existing sessions: ${formatErr(err)}`,
+        recoverable: true,
+      });
+    }
   }
 
-  // Server-side audit logging (never logs passwords, hashes, or salts)
-  if (hasNewPassword) {
-    await recordAudit(deps, {
-      eventType: 'PASSWORD_RESET',
-      userId: caller.userId,
-      userEmail: caller.email,
-      userRole: caller.role,
-      targetResource: targetUserId,
-      details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} set/reset password${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''} for ${targetName} on UID ${finalAuthUser.uid} (must_change_password=${mustChangePassword}, sessionsRevoked=${sessionsRevoked}).`,
-    });
-  }
+  // Server-side audit logging (best-effort after commit; never logs passwords, hashes, or salts)
+  try {
+    if (hasNewPassword) {
+      await recordAudit(deps, {
+        eventType: 'PASSWORD_RESET',
+        userId: caller.userId,
+        userEmail: caller.email,
+        userRole: caller.role,
+        targetResource: targetUserId,
+        details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} set/reset password${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''} for ${targetName} on UID ${finalAuthUser.uid} (must_change_password=${mustChangePassword}, sessionsRevoked=${sessionsRevoked}, partialFailure=${partialFailures.length > 0}).`,
+      });
+    }
 
-  if (statusChanged) {
-    await recordAudit(deps, {
-      eventType: shouldDisableAuth ? 'ACCOUNT_DEACTIVATED' : 'ACCOUNT_ACTIVATED',
-      userId: caller.userId,
-      userEmail: caller.email,
-      userRole: caller.role,
-      targetResource: targetUserId,
-      details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} changed account status for ${targetName} from ${currentTargetStatus} to ${effectiveStatus} (sessionsRevoked=${sessionsRevoked}).`,
-    });
-  }
+    if (statusChanged) {
+      await recordAudit(deps, {
+        eventType: shouldDisableAuth ? 'ACCOUNT_DEACTIVATED' : 'ACCOUNT_ACTIVATED',
+        userId: caller.userId,
+        userEmail: caller.email,
+        userRole: caller.role,
+        targetResource: targetUserId,
+        details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} changed account status for ${targetName} from ${currentTargetStatus} to ${effectiveStatus} (sessionsRevoked=${sessionsRevoked}, partialFailure=${partialFailures.length > 0}).`,
+      });
+    }
 
-  if (!hasNewPassword && !statusChanged) {
-    await recordAudit(deps, {
-      eventType: 'SENSITIVE_ACTION',
-      userId: caller.userId,
-      userEmail: caller.email,
-      userRole: caller.role,
-      targetResource: targetUserId,
-      details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} updated account metadata${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''}${roleChanged ? ` (role: ${currentTargetRole} -> ${effectiveRole})` : ''} for ${targetName} on UID ${finalAuthUser.uid}.`,
+    if (!hasNewPassword && !statusChanged) {
+      await recordAudit(deps, {
+        eventType: 'SENSITIVE_ACTION',
+        userId: caller.userId,
+        userEmail: caller.email,
+        userRole: caller.role,
+        targetResource: targetUserId,
+        details: `${caller.role === 'super_admin' ? 'Super Admin' : 'Admin'} updated account metadata${effectiveLoginId ? ` (Login ID: ${effectiveLoginId})` : ''}${roleChanged ? ` (role: ${currentTargetRole} -> ${effectiveRole})` : ''} for ${targetName} on UID ${finalAuthUser.uid} (partialFailure=${partialFailures.length > 0}).`,
+      });
+    }
+  } catch (err) {
+    partialFailures.push({
+      step: 'audit_log',
+      message: `Failed to record audit log: ${formatErr(err)}`,
+      recoverable: true,
     });
   }
 
@@ -910,5 +1000,12 @@ export async function executeSetStaffLoginPassword(
     preservedGoogleProvider: hasGoogleProvider,
     sessionsRevoked,
     claimsSynced,
+    partialFailure: partialFailures.length > 0,
+    partialFailures,
+    syncStatus: {
+      authUpdated,
+      claimsSynced,
+      sessionsRevoked,
+    },
   };
 }

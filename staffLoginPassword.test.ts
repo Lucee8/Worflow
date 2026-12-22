@@ -36,7 +36,12 @@ import {
 } from './functions/src/hardwareServerOps';
 import { isVerifiedHardwareSuperAdminBinding } from './src/components/hardwarePermissions';
 import { isSuperAdminUser } from './src/permissions';
-import { formatStaffPasswordUpdateError, formatUserIdSignInError } from './src/db/staffAuthService';
+import { executeRevokeStaffSessions } from './functions/src/staffAccountOps';
+import {
+  formatStaffLifecyclePartialFailures,
+  formatStaffPasswordUpdateError,
+  formatUserIdSignInError,
+} from './src/db/staffAuthService';
 import {
   getDisplayContactEmail,
   getDisplayLoginId,
@@ -1146,4 +1151,323 @@ test('isSuperAdminUser and error formatting helpers work properly without leakin
       .isAccessDenied,
     true
   );
+});
+
+test('Owner UID+Password identity-bound elevation works in setStaffLoginPassword and staffAccountOps, while forged/unbound claims are rejected', async () => {
+  const { db } = createInMemoryFirestore({
+    'users/user_lucee_gmail': {
+      id: 'user_lucee_gmail',
+      name: 'Owner Lucee',
+      email: 'luceecode@gmail.com',
+      role: 'admin',
+      status: 'ACTIVE',
+      is_active: true,
+      auth_uid: 'uid_owner_pwd',
+    },
+    'userAuthMap/uid_owner_pwd': {
+      auth_uid: 'uid_owner_pwd',
+      userId: 'user_lucee_gmail',
+      email: 'luceecode@gmail.com',
+      role: 'admin',
+      status: 'ACTIVE',
+    },
+    'users/user_super_target': {
+      id: 'user_super_target',
+      name: 'Secondary Super Admin',
+      email: 'super2@gmail.com',
+      login_id: 'super.two',
+      login_id_normalized: 'super.two',
+      role: 'super_admin',
+      status: 'ACTIVE',
+      is_active: true,
+      auth_uid: 'uid_super_target',
+    },
+    'userAuthMap/uid_super_target': {
+      auth_uid: 'uid_super_target',
+      userId: 'user_super_target',
+      email: 'super2@gmail.com',
+      role: 'super_admin',
+      status: 'ACTIVE',
+    },
+    'users/user_ordinary_admin': {
+      id: 'user_ordinary_admin',
+      name: 'Ordinary Admin',
+      email: 'admin2@gmail.com',
+      role: 'admin',
+      status: 'ACTIVE',
+      is_active: true,
+      auth_uid: 'uid_ordinary_admin',
+    },
+    'userAuthMap/uid_ordinary_admin': {
+      auth_uid: 'uid_ordinary_admin',
+      userId: 'user_ordinary_admin',
+      email: 'admin2@gmail.com',
+      role: 'admin',
+      status: 'ACTIVE',
+    },
+  });
+
+  const { auth, revokedUids } = createFakeAuth([
+    {
+      uid: 'uid_super_target',
+      email: 'super2@gmail.com',
+      emailVerified: true,
+      disabled: false,
+      displayName: 'Secondary Super Admin',
+      providerData: [{ providerId: 'google.com', email: 'super2@gmail.com' }],
+    },
+  ]);
+
+  const ownerUidPwdCtx = {
+    uid: 'uid_owner_pwd',
+    token: {
+      email: 'luceecode@gmail.com',
+      email_verified: false,
+      authMethod: 'uid_password',
+      bhisezStaff: true,
+      staffActive: true,
+      staffUserId: 'user_lucee_gmail',
+    },
+  };
+
+  // 1. Identity-bound Owner UID+Password session succeeds on Super Admin target in setStaffLoginPassword
+  const pwRes = await executeSetStaffLoginPassword(
+    ownerUidPwdCtx,
+    {
+      userId: 'user_super_target',
+      loginId: 'super.two',
+      newPassword: 'StrongOwnerReset#2026!',
+    },
+    { db, auth, serverTimestamp: () => 'SERVER_TS' }
+  );
+  assert.equal(pwRes.ok, true);
+  assert.equal(pwRes.partialFailure, false);
+  assert.equal(pwRes.syncStatus.authUpdated, true);
+  assert.equal(pwRes.syncStatus.claimsSynced, true);
+  assert.equal(pwRes.syncStatus.sessionsRevoked, true);
+
+  // 2. Identity-bound Owner UID+Password session succeeds on Super Admin target in staffAccountOps (revokeStaffSessions)
+  const revRes = await executeRevokeStaffSessions(
+    ownerUidPwdCtx,
+    { userId: 'user_super_target', reason: 'Owner security review' },
+    {
+      db: db as any,
+      auth: auth as any,
+      serverTimestamp: () => 'SERVER_TS',
+      fromMillis: (ms: number) => ({ toMillis: () => ms }),
+    }
+  );
+  assert.equal(revRes.ok, true);
+  assert.equal(revRes.sessionsRevoked, true);
+  assert.equal(revRes.claimsSynced, true);
+  assert.ok(revokedUids.includes('uid_super_target'));
+
+  // 3. Forged/unmapped UID+Password Owner claims are strictly rejected in both modules
+  const forgedUnmappedCtx = {
+    uid: 'uid_attacker_fake',
+    token: {
+      email: 'luceecode@gmail.com',
+      email_verified: false,
+      authMethod: 'uid_password',
+      bhisezStaff: true,
+      staffActive: true,
+      staffUserId: 'user_lucee_gmail',
+    },
+  };
+  await assert.rejects(
+    executeSetStaffLoginPassword(
+      forgedUnmappedCtx,
+      { userId: 'user_super_target', newPassword: 'AttackerPassword#2026!' },
+      { db, auth, serverTimestamp: () => 'SERVER_TS' }
+    ),
+    /Only an active Admin or Super Admin/i
+  );
+  await assert.rejects(
+    executeRevokeStaffSessions(
+      forgedUnmappedCtx,
+      { userId: 'user_super_target' },
+      {
+        db: db as any,
+        auth: auth as any,
+        serverTimestamp: () => 'SERVER_TS',
+        fromMillis: (ms: number) => ({ toMillis: () => ms }),
+      }
+    ),
+    /Only an active Admin or Super Admin/i
+  );
+
+  // 4. Ordinary Admin with uid_password claims cannot manage Super Admin target
+  const ordinaryAdminCtx = {
+    uid: 'uid_ordinary_admin',
+    token: {
+      email: 'admin2@gmail.com',
+      email_verified: false,
+      authMethod: 'uid_password',
+      bhisezStaff: true,
+      staffActive: true,
+      staffUserId: 'user_ordinary_admin',
+    },
+  };
+  await assert.rejects(
+    executeSetStaffLoginPassword(
+      ordinaryAdminCtx,
+      { userId: 'user_super_target', newPassword: 'Unauthorized#2026!' },
+      { db, auth, serverTimestamp: () => 'SERVER_TS' }
+    ),
+    (err: unknown) => err instanceof ServerStaffPasswordError && err.code === 'permission-denied'
+  );
+  await assert.rejects(
+    executeRevokeStaffSessions(
+      ordinaryAdminCtx,
+      { userId: 'user_super_target' },
+      {
+        db: db as any,
+        auth: auth as any,
+        serverTimestamp: () => 'SERVER_TS',
+        fromMillis: (ms: number) => ({ toMillis: () => ms }),
+      }
+    ),
+    /Admins cannot manage Super Admin or owner accounts/i
+  );
+
+  // 5. Mapped Owner with inactive staffActive=false cannot elevate (or execute)
+  await assert.rejects(
+    executeSetStaffLoginPassword(
+      {
+        uid: 'uid_owner_pwd',
+        token: {
+          email: 'luceecode@gmail.com',
+          email_verified: false,
+          authMethod: 'uid_password',
+          bhisezStaff: true,
+          staffActive: false,
+          staffUserId: 'user_lucee_gmail',
+        },
+      },
+      { userId: 'user_super_target', newPassword: 'InactiveAttempt#2026!' },
+      { db, auth, serverTimestamp: () => 'SERVER_TS' }
+    ),
+    /inactive/i
+  );
+});
+
+test('setStaffLoginPassword reports recoverable partial failures after Firestore commit and retries cleanly without duplicate Auth users', async () => {
+  const { db } = createInMemoryFirestore({
+    'users/user_owner_google': {
+      id: 'user_owner_google',
+      name: 'Owner Google',
+      email: 'luceecode@gmail.com',
+      role: 'admin',
+      status: 'ACTIVE',
+      is_active: true,
+      auth_uid: 'uid_owner_google',
+    },
+    'userAuthMap/uid_owner_google': {
+      auth_uid: 'uid_owner_google',
+      userId: 'user_owner_google',
+      email: 'luceecode@gmail.com',
+      role: 'admin',
+      status: 'ACTIVE',
+    },
+    'users/user_carpenter_pf': {
+      id: 'user_carpenter_pf',
+      name: 'Ramesh Carpenter',
+      email: '',
+      login_id: 'ramesh.carp',
+      login_id_normalized: 'ramesh.carp',
+      role: 'carpenter',
+      status: 'ACTIVE',
+      is_active: true,
+      auth_uid: 'uid_carpenter_pf',
+    },
+    'userAuthMap/uid_carpenter_pf': {
+      auth_uid: 'uid_carpenter_pf',
+      userId: 'user_carpenter_pf',
+      email: toInternalStaffAuthEmail('ramesh.carp'),
+      role: 'carpenter',
+      status: 'ACTIVE',
+    },
+  });
+
+  const baseAuth = createFakeAuth([
+    {
+      uid: 'uid_carpenter_pf',
+      email: toInternalStaffAuthEmail('ramesh.carp'),
+      emailVerified: false,
+      disabled: false,
+      displayName: 'Ramesh Carpenter',
+      providerData: [],
+    },
+  ]);
+
+  let failPostCommit = true;
+  const flakyAuth: StaffPasswordAuthAdminLike = {
+    getUserByEmail: (email) => baseAuth.auth.getUserByEmail(email),
+    getUser: (uid) => baseAuth.auth.getUser(uid),
+    createUser: (props) => baseAuth.auth.createUser(props),
+    async updateUser(uid, props) {
+      if (failPostCommit) throw new Error('Transient auth_update outage');
+      return baseAuth.auth.updateUser(uid, props);
+    },
+    async setCustomUserClaims(uid, claims) {
+      if (failPostCommit) throw new Error('Transient claims_sync outage');
+      return baseAuth.auth.setCustomUserClaims!(uid, claims);
+    },
+    async revokeRefreshTokens(uid) {
+      if (failPostCommit) throw new Error('Transient revokeRefreshTokens outage');
+      return baseAuth.auth.revokeRefreshTokens!(uid);
+    },
+  };
+
+  const callerCtx = {
+    uid: 'uid_owner_google',
+    token: { email: 'luceecode@gmail.com', email_verified: true },
+  };
+
+  const partialRes = await executeSetStaffLoginPassword(
+    callerCtx,
+    {
+      userId: 'user_carpenter_pf',
+      loginId: 'ramesh.carp',
+      newPassword: 'TempPassword#2026!',
+    },
+    { db, auth: flakyAuth, serverTimestamp: () => 'SERVER_TS' }
+  );
+  assert.equal(partialRes.ok, true);
+  assert.equal(partialRes.partialFailure, true);
+  assert.equal(partialRes.action, 'updated_existing_uid');
+  assert.deepEqual(partialRes.syncStatus, {
+    authUpdated: false,
+    claimsSynced: false,
+    sessionsRevoked: false,
+  });
+  assert.equal(partialRes.partialFailures.length, 3);
+  assert.equal(
+    partialRes.partialFailures.every((f) => f.recoverable),
+    true
+  );
+  const warningText = formatStaffLifecyclePartialFailures(partialRes.partialFailures);
+  assert.ok(warningText && /Firebase Auth status update/i.test(warningText));
+  assert.equal(baseAuth.createCalls.length, 0);
+
+  failPostCommit = false;
+  const retryRes = await executeSetStaffLoginPassword(
+    callerCtx,
+    {
+      userId: 'user_carpenter_pf',
+      loginId: 'ramesh.carp',
+      newPassword: 'TempPasswordRetry#2026!',
+    },
+    { db, auth: flakyAuth, serverTimestamp: () => 'SERVER_TS' }
+  );
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.partialFailure, false);
+  assert.equal(retryRes.action, 'updated_existing_uid');
+  assert.equal(retryRes.uid, 'uid_carpenter_pf');
+  assert.deepEqual(retryRes.syncStatus, {
+    authUpdated: true,
+    claimsSynced: true,
+    sessionsRevoked: true,
+  });
+  assert.equal(baseAuth.createCalls.length, 0);
 });
