@@ -3131,5 +3131,32 @@ service cloud.firestore {
         );
       allow update, delete: if false;
     }
+
+    // 12. Customizable RBAC Collections (LOCAL UPDATE — DO NOT DEPLOY WITHOUT APPROVAL)
+    // All mutations are strictly enforced server-side via Admin SDK Cloud Functions.
+    match /roles/{roleId} {
+      allow get: if isValidId(roleId) && (isAdmin() || isActiveMappedUser());
+      allow list: if isAdmin() || isActiveMappedUser();
+      allow write: if false;
+    }
+
+    match /permissions/{permissionId} {
+      allow get: if isValidId(permissionId) && (isAdmin() || isActiveMappedUser());
+      allow list: if isAdmin() || isActiveMappedUser();
+      allow write: if false;
+    }
+
+    match /userRoleAssignments/{userId} {
+      allow get: if isValidId(userId) && (
+        isAdmin()
+        || (isActiveMappedUser() && userId == staffUserId())
+      );
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /authAccountIdempotency/{idempotencyId} {
+      allow read, write: if false;
+    }
   }
 }

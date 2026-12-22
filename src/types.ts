@@ -7,13 +7,15 @@ export type UserRole =
   | 'super_admin'
   | 'admin'
   | 'manager'
+  | 'staff'
   | 'wood_tab_manager'
   | 'cnc_workshop'
   | 'cnc_operator'
   | 'carpenter'
   | 'polish_person'
   | 'qc_staff'
-  | 'cnc_manager';
+  | 'cnc_manager'
+  | (string & {});
 
 export type UserStatus = 'ACTIVE' | 'INACTIVE' | 'SUSPENDED' | 'LOCKED';
 
@@ -78,6 +80,9 @@ export interface User {
   must_change_password?: boolean; // True when temporary password must be replaced on first login
   password_updated_at?: string;
   activation_status?: 'ACTIVE' | 'PENDING_ACTIVATION';
+  custom_role_id?: string;
+  custom_role_name?: string;
+  department?: string;
 }
 
 export interface Customer {

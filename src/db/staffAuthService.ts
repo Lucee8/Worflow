@@ -12,6 +12,13 @@ import {
 import { auth, authPersistenceReady, functions } from './firebase';
 import { normalizeLoginId, toInternalStaffAuthEmail } from './loginIdUtils';
 import type { User, UserRole, UserStatus } from '../types';
+import type {
+  CustomRoleDefinition,
+  RbacAction,
+  RbacModule,
+  RbacPermissionMatrix,
+  RoleScope,
+} from '../rbac';
 
 export interface SetStaffLoginPasswordResponse {
   ok: true;
@@ -460,19 +467,27 @@ export function formatStaffLifecycleError(error: unknown, actionLabel = 'update 
     return rawMessage || `This account is not in a valid state to ${actionLabel}.`;
   }
   if (code === 'not-found') {
-    if (lowerMessage.includes('staff') || lowerMessage.includes('account') || lowerMessage.includes('profile')) {
-      return 'This staff account could not be found. Refresh the directory and try again.';
+    if (
+      lowerMessage.includes('staff') ||
+      lowerMessage.includes('account') ||
+      lowerMessage.includes('profile') ||
+      lowerMessage.includes('role')
+    ) {
+      return 'This record could not be found. Refresh the directory and try again.';
     }
-    return `The account lifecycle backend service is not deployed yet, so OrderFlow could not safely ${actionLabel}. Deploy Stage 1 Cloud Functions and retry.`;
+    return `The backend function endpoint is not deployed yet, so OrderFlow could not safely ${actionLabel}. Deploy the Cloud Functions in us-central1 and retry.`;
   }
   if (code === 'unimplemented') {
-    return `The account lifecycle backend service is not deployed yet, so OrderFlow could not safely ${actionLabel}. Deploy Stage 1 Cloud Functions and retry.`;
+    return `This backend action is not implemented or not deployed yet, so OrderFlow could not safely ${actionLabel}. Deploy the Cloud Functions and retry.`;
   }
   if (code === 'internal') {
-    if (isUndeployedFunctionError(error)) {
-      return `The account lifecycle backend service is not deployed or could not be reached, so OrderFlow could not safely ${actionLabel}. Deploy Stage 1 Cloud Functions and retry.`;
+    if (lowerMessage.includes('cors') || lowerMessage.includes('404') || lowerMessage.includes('not found')) {
+      return `The backend service could not be reached (CORS or endpoint missing) while attempting to ${actionLabel}. Verify the Cloud Function is deployed in us-central1 and retry.`;
     }
-    return `An unexpected server error occurred while attempting to ${actionLabel}. No partial client-side write was performed.`;
+    if (!lowerMessage || lowerMessage === 'internal') {
+      return `The backend service returned an internal error while attempting to ${actionLabel}. Confirm the Cloud Function is deployed in us-central1 and inspect Cloud Functions logs if this persists. No partial client-side write was performed.`;
+    }
+    return `A server error occurred while attempting to ${actionLabel}: ${rawMessage.slice(0, 180)}. No partial client-side write was performed.`;
   }
   if (
     code === 'unavailable' ||
@@ -737,4 +752,125 @@ export function formatStaffPasswordUpdateError(error: unknown): string {
   }
 
   return 'An unexpected server failure occurred while updating the login password. Staff profile changes were saved, but the password was not changed. Please try again.';
+}
+
+// ---------------------------------------------------------------------------
+// RBAC — Custom Roles & Permission Management Callables
+// ---------------------------------------------------------------------------
+
+export interface ListRolesAndAssignmentsResponse {
+  ok: true;
+  roles: CustomRoleDefinition[];
+  permissionsCatalog: Array<{
+    id: string;
+    module: RbacModule;
+    action: RbacAction;
+    label: string;
+  }>;
+  modules: RbacModule[];
+  actions: RbacAction[];
+}
+
+export interface CreateCustomRoleParams {
+  name: string;
+  slug?: string;
+  description?: string;
+  permissions: RbacPermissionMatrix;
+  scope: RoleScope;
+  department?: string;
+}
+
+export interface UpdateCustomRoleParams {
+  roleId: string;
+  name?: string;
+  description?: string;
+  permissions?: RbacPermissionMatrix;
+  scope?: RoleScope;
+  department?: string;
+  isActive?: boolean;
+}
+
+export interface DuplicateCustomRoleParams {
+  sourceRoleId: string;
+  name: string;
+  slug?: string;
+  description?: string;
+}
+
+export interface AssignUserRoleParams {
+  userId: string;
+  roleId: string;
+  department?: string;
+  reason?: string;
+}
+
+export interface AssignUserRoleResponse {
+  ok: true;
+  userId: string;
+  roleId: string;
+  roleName: string;
+  previousRoleId: string;
+  department?: string;
+  version: number;
+  claimsSynced: boolean;
+  sessionsRevoked: boolean;
+  partialFailure: boolean;
+  partialFailures: Array<{
+    step: 'claims_sync' | 'session_revocation' | 'audit_log' | 'activity_timeline';
+    message: string;
+    recoverable: boolean;
+  }>;
+}
+
+export async function listRolesAndAssignmentsRemote(): Promise<ListRolesAndAssignmentsResponse> {
+  const fn = httpsCallable<Record<string, never>, ListRolesAndAssignmentsResponse>(
+    functions,
+    'listRolesAndAssignments'
+  );
+  const res = await fn({});
+  return res.data;
+}
+
+export async function createCustomRoleRemote(
+  params: CreateCustomRoleParams
+): Promise<{ ok: true; role: CustomRoleDefinition }> {
+  const fn = httpsCallable<CreateCustomRoleParams, { ok: true; role: CustomRoleDefinition }>(
+    functions,
+    'createCustomRole'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function updateCustomRoleRemote(
+  params: UpdateCustomRoleParams
+): Promise<{ ok: true; role: CustomRoleDefinition }> {
+  const fn = httpsCallable<UpdateCustomRoleParams, { ok: true; role: CustomRoleDefinition }>(
+    functions,
+    'updateCustomRole'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function duplicateCustomRoleRemote(
+  params: DuplicateCustomRoleParams
+): Promise<{ ok: true; role: CustomRoleDefinition; strippedPermissionCount: number }> {
+  const fn = httpsCallable<
+    DuplicateCustomRoleParams,
+    { ok: true; role: CustomRoleDefinition; strippedPermissionCount: number }
+  >(functions, 'duplicateCustomRole');
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function assignUserRoleRemote(
+  params: AssignUserRoleParams
+): Promise<AssignUserRoleResponse> {
+  const fn = httpsCallable<AssignUserRoleParams, AssignUserRoleResponse>(
+    functions,
+    'assignUserRole'
+  );
+  const res = await fn(params);
+  return res.data;
 }

@@ -4,6 +4,13 @@
  */
 
 import { TrashEntityType, TrashModule, UserRole } from './types';
+import {
+  canUserAccessModuleViaRole,
+  getCustomRoleDefaultTab,
+  getCustomRoleLabel,
+  resolveRoleDefinition,
+  type CustomRoleDefinition,
+} from './rbac';
 
 /**
  * Canonical Owner bootstrap email aligned with Firestore rules `isBootstrapAdmin()`.
@@ -22,6 +29,9 @@ export type AuthorizableUser =
       is_active?: boolean;
       permissions?: string[];
       google_linked?: boolean;
+      custom_role_id?: string | null;
+      custom_role_name?: string | null;
+      department?: string | null;
     }
   | null
   | undefined;
@@ -239,7 +249,11 @@ export function hasPermission(role: UserRole | string | undefined | null, permis
  * Robust authorization validator checking user existence, ACTIVE status, owner elevation,
  * and role/custom permissions. Fails closed on any invalid status or missing permission.
  */
-export function isUserAuthorized(user: AuthorizableUser, permission: string): boolean {
+export function isUserAuthorized(
+  user: AuthorizableUser,
+  permission: string,
+  customRoles?: CustomRoleDefinition[]
+): boolean {
   if (!isActiveUserRecord(user)) return false;
   if (isSuperAdminUser(user)) return true;
 
@@ -260,7 +274,20 @@ export function isUserAuthorized(user: AuthorizableUser, permission: string): bo
     }
   }
 
-  return hasPermission(user?.role, permission);
+  if (hasPermission(user?.role, permission)) return true;
+
+  // Custom role matrix fallback via src/rbac.ts (only for custom roles or 'staff', never expands legacy ROLE_PERMISSIONS)
+  const effectiveRoleId = user?.custom_role_id || user?.role;
+  const legacyKey = normalizeRoleKey(effectiveRoleId);
+  if (
+    effectiveRoleId &&
+    !ROLE_PERMISSIONS[legacyKey] &&
+    resolveRoleDefinition(effectiveRoleId, customRoles)
+  ) {
+    return canUserAccessModuleViaRole(user, permission, customRoles);
+  }
+
+  return false;
 }
 
 /**
@@ -367,21 +394,30 @@ export function canCreateStandaloneOrder(user: AuthorizableUser): boolean {
 /**
  * Get the initial landing / default tab for any user role upon login or redirect.
  */
-export function getDefaultTabForRole(role: UserRole | string | undefined | null): string {
+export function getDefaultTabForRole(
+  role: UserRole | string | undefined | null,
+  customRoles?: CustomRoleDefinition[]
+): string {
   if (!role) return 'dashboard';
   const normalized = role.toLowerCase().replace(/[\s-]+/g, '_');
   if (normalized === 'admin' || normalized === 'super_admin') return 'dashboard';
   if (normalized === 'manager') return 'orders';
   if (normalized === 'wood_tab_manager') return 'wood_management';
   if (normalized === 'cnc_manager' || normalized === 'cnc_workshop' || normalized === 'cnc_operator' || normalized === 'operator') return 'cnc_workshop';
-  if (normalized === 'carpenter' || normalized === 'polish_person' || normalized === 'qc_staff') return 'my_orders';
+  if (normalized === 'carpenter' || normalized === 'polish_person' || normalized === 'qc_staff' || normalized === 'staff') return 'my_orders';
+  if (customRoles?.length) {
+    return getCustomRoleDefaultTab(role, customRoles);
+  }
   return 'dashboard';
 }
 
 /**
  * Get formatted human-readable display name for any role.
  */
-export function getRoleDisplayName(role: UserRole | string | undefined | null): string {
+export function getRoleDisplayName(
+  role: UserRole | string | undefined | null,
+  customRoles?: CustomRoleDefinition[]
+): string {
   if (!role) return 'Unknown';
   const normalized = role.toLowerCase().replace(/[\s-]+/g, '_');
   switch (normalized) {
@@ -391,6 +427,8 @@ export function getRoleDisplayName(role: UserRole | string | undefined | null): 
       return 'Administrator';
     case 'manager':
       return 'Manager';
+    case 'staff':
+      return 'Staff';
     case 'wood_tab_manager':
       return 'Wood Tab Manager';
     case 'cnc_workshop':
@@ -406,6 +444,9 @@ export function getRoleDisplayName(role: UserRole | string | undefined | null): 
     case 'qc_staff':
       return 'QC Staff';
     default:
+      if (customRoles?.length) {
+        return getCustomRoleLabel(role, customRoles);
+      }
       return role.replace(/_/g, ' ');
   }
 }

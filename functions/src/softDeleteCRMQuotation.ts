@@ -213,18 +213,38 @@ export async function executeSoftDeleteCRMQuotation(
     if (userEmail && tokenEmail && userEmail !== tokenEmail) {
       throw new ServerSoftDeleteError('permission-denied', 'Authenticated email does not match staff record.');
     }
+    const userDocId = typeof userData.id === 'string' ? userData.id.trim() : '';
+    const authMethod =
+      typeof auth.token?.authMethod === 'string'
+        ? auth.token.authMethod.trim().toLowerCase()
+        : '';
+    const isVerifiedUidPasswordStaffClaims =
+      authMethod === 'uid_password' &&
+      auth.token?.bhisezStaff === true &&
+      auth.token?.staffActive === true &&
+      typeof auth.token?.staffUserId === 'string' &&
+      auth.token.staffUserId.trim() === mapUserId;
+    const isVerifiedOwnerUidPassword =
+      isVerifiedUidPasswordStaffClaims &&
+      mapUserId === 'user_lucee_gmail' &&
+      (!userDocId || userDocId === 'user_lucee_gmail') &&
+      userAuthUid === auth.uid &&
+      userEmail === OWNER_ACCOUNT_EMAIL &&
+      (!mapEmail || mapEmail === OWNER_ACCOUNT_EMAIL);
+    const isVerifiedOwnerCaller = isVerifiedOwner || isVerifiedOwnerUidPassword;
+
     const userRole = typeof userData.role === 'string' ? userData.role.trim().toLowerCase() : mapRole;
     if (
       mapRole &&
       userRole &&
       mapRole !== userRole &&
-      !(isVerifiedOwner && ['admin', 'super_admin'].includes(userRole))
+      !(isVerifiedOwnerCaller && ['admin', 'super_admin'].includes(userRole))
     ) {
       throw new ServerSoftDeleteError('permission-denied', 'Role mismatch between auth map and staff profile.');
     }
 
     resolvedUserId = mapUserId;
-    resolvedRole = isVerifiedOwner ? 'super_admin' : userRole || mapRole;
+    resolvedRole = isVerifiedOwnerCaller ? 'super_admin' : userRole || mapRole;
     resolvedName =
       (typeof userData.name === 'string' && userData.name.trim()) ||
       (typeof mapData.name === 'string' && mapData.name.trim()) ||

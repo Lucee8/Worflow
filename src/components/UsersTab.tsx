@@ -53,6 +53,7 @@ import {
   validateAssignedLoginId,
 } from '../db/loginIdUtils';
 import {
+  assignUserRoleRemote,
   createStaffAccountRemote,
   deactivateStaffAccountRemote,
   formatStaffLifecycleError,
@@ -66,6 +67,12 @@ import {
   type StaffLifecycleInactiveStatus,
   type StaffLifecyclePartialFailure,
 } from '../db/staffAuthService';
+import RoleManagementPanel from './RoleManagementPanel';
+import {
+  BUILT_IN_ROLE_DEFINITIONS,
+  getCustomRoleLabel,
+  type CustomRoleDefinition,
+} from '../rbac';
 
 interface DeleteUserActionResult {
   ok: boolean;
@@ -81,6 +88,8 @@ interface UsersTabProps {
   onDeleteUser: (userId: string) => void | Promise<void | DeleteUserActionResult>;
   onUserSyncedFromServer?: (user: User, isNew: boolean) => void;
   currentUser: User;
+  customRoles?: CustomRoleDefinition[];
+  onRolesChanged?: (roles: CustomRoleDefinition[]) => void;
 }
 
 export default function UsersTab({ 
@@ -90,7 +99,9 @@ export default function UsersTab({
   onUpdateUser: _onUpdateUser, 
   onDeleteUser, 
   onUserSyncedFromServer,
-  currentUser 
+  currentUser,
+  customRoles = [],
+  onRolesChanged,
 }: UsersTabProps) {
   const [searchTerm, setSearchTerm] = React.useState('');
   const [roleFilter, setRoleFilter] = React.useState<string>('All Roles');
@@ -98,7 +109,24 @@ export default function UsersTab({
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = React.useState<string | null>(null);
   const [revokingUserId, setRevokingUserId] = React.useState<string | null>(null);
-  const [activeSubTab, setActiveSubTab] = React.useState<'users' | 'audit_logs'>('users');
+  const [activeSubTab, setActiveSubTab] = React.useState<'users' | 'roles' | 'audit_logs'>('users');
+  const [localRoles, setLocalRoles] = React.useState<CustomRoleDefinition[]>(
+    customRoles.length ? customRoles : BUILT_IN_ROLE_DEFINITIONS
+  );
+  React.useEffect(() => {
+    if (customRoles.length > 0) setLocalRoles(customRoles);
+  }, [customRoles]);
+  const handleRolesUpdated = React.useCallback(
+    (next: CustomRoleDefinition[]) => {
+      setLocalRoles(next);
+      onRolesChanged?.(next);
+    },
+    [onRolesChanged]
+  );
+  const activeCustomOnlyRoles = React.useMemo(
+    () => localRoles.filter((r) => !r.isSystem && r.isActive),
+    [localRoles]
+  );
   const [resetFeedback, setResetFeedback] = React.useState<{ email: string; status: 'success' | 'error'; message: string } | null>(null);
   const [presenceMap, setPresenceMap] = React.useState<PresenceMapByUid>({});
   const [presenceNowMs, setPresenceNowMs] = React.useState<number>(() => Date.now());
@@ -252,6 +280,7 @@ export default function UsersTab({
     const matchesRole =
       roleFilter === 'All Roles' ||
       user.role === roleFilter ||
+      user.custom_role_id === roleFilter ||
       (roleFilter === 'cnc_workshop' && user.role === 'cnc_manager');
 
     let matchesStatus = true;
@@ -558,12 +587,13 @@ export default function UsersTab({
     const prevPhone = (editingUser.phone || '').trim();
     const phoneChanged = nextPhone !== prevPhone;
 
+    const isCustomRoleSelection = activeCustomOnlyRoles.some((r) => r.id === userRole);
     const updatePayload: Parameters<typeof updateStaffAccountRemote>[0] = {
       userId: editingUser.id,
       ...(nameChanged ? { name: fullName.trim() } : {}),
       ...(loginIdChanged && loginIdClean ? { loginId: loginIdClean } : {}),
       ...(emailChanged ? { email: emailClean || null } : {}),
-      ...(roleChanged ? { role: userRole } : {}),
+      ...(roleChanged && !isCustomRoleSelection ? { role: userRole } : {}),
       ...(initialsChanged ? { initials: initials.trim().toUpperCase() } : {}),
       ...(phoneChanged ? { phone: nextPhone || null } : {}),
       ...(permissionsChanged ? { permissions: nextPermissions } : {}),
@@ -589,6 +619,21 @@ export default function UsersTab({
           partialFailures.push(...updateRes.partialFailures);
         }
         editIdempotencyKeyRef.current = '';
+      }
+
+      // 1b. Assign custom role via dedicated RBAC backend callable
+      if (roleChanged && isCustomRoleSelection) {
+        const assignRes = await assignUserRoleRemote({
+          userId: editingUser.id,
+          roleId: userRole,
+        });
+        workingUser = {
+          ...workingUser,
+          role: assignRes.roleId,
+          custom_role_id: assignRes.roleId,
+          custom_role_name: assignRes.roleName,
+          ...(assignRes.department ? { department: assignRes.department } : {}),
+        };
       }
 
       // 2. Status transitions strictly via dedicated deactivate / reactivate Stage 1 callables
@@ -728,7 +773,7 @@ export default function UsersTab({
             <button
               id="subtab-users-btn"
               onClick={() => setActiveSubTab('users')}
-              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer ${
                 activeSubTab === 'users' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
               }`}
             >
@@ -736,9 +781,19 @@ export default function UsersTab({
               <span>Staff Directory ({totalUsers})</span>
             </button>
             <button
+              id="subtab-roles-btn"
+              onClick={() => setActiveSubTab('roles')}
+              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer ${
+                activeSubTab === 'roles' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              <Shield size={13} />
+              <span>Roles &amp; Permissions ({localRoles.length})</span>
+            </button>
+            <button
               id="subtab-audit-btn"
               onClick={() => setActiveSubTab('audit_logs')}
-              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer ${
                 activeSubTab === 'audit_logs' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
               }`}
             >
@@ -870,6 +925,12 @@ export default function UsersTab({
                 <option value="carpenter">Carpenter</option>
                 <option value="polish_person">Polish Person</option>
                 <option value="qc_staff">QC Staff</option>
+                <option value="staff">Staff</option>
+                {activeCustomOnlyRoles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} (Custom)
+                  </option>
+                ))}
               </select>
 
               <select
@@ -987,27 +1048,38 @@ export default function UsersTab({
                           </div>
                         </td>
                         <td className="py-3.5 px-4">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[9px] font-black border uppercase tracking-wider ${
-                              user.role === 'admin' || user.role === 'super_admin'
-                                ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                : user.role === 'manager'
-                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                : user.role === 'wood_tab_manager'
-                                ? 'bg-orange-50 text-orange-800 border-orange-200'
-                                : user.role === 'cnc_workshop' || user.role === 'cnc_manager' || user.role === 'cnc_operator'
-                                ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
-                                : user.role === 'carpenter'
-                                ? 'bg-amber-50 text-amber-800 border-amber-250'
-                                : 'bg-teal-50 text-teal-800 border-teal-200'
-                            }`}
-                          >
-                            {user.role === 'cnc_workshop' || user.role === 'cnc_manager'
-                              ? 'CNC WORKSHOP'
-                              : user.role === 'cnc_operator'
-                              ? 'CNC OPERATOR'
-                              : user.role.replace(/_/g, ' ')}
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[9px] font-black border uppercase tracking-wider ${
+                                user.role === 'admin' || user.role === 'super_admin'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : user.role === 'manager'
+                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                  : user.role === 'wood_tab_manager'
+                                  ? 'bg-orange-50 text-orange-800 border-orange-200'
+                                  : user.role === 'cnc_workshop' || user.role === 'cnc_manager' || user.role === 'cnc_operator'
+                                  ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
+                                  : user.role === 'carpenter'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-250'
+                                  : user.custom_role_id
+                                  ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                  : 'bg-teal-50 text-teal-800 border-teal-200'
+                              }`}
+                            >
+                              {user.custom_role_name
+                                ? user.custom_role_name
+                                : user.role === 'cnc_workshop' || user.role === 'cnc_manager'
+                                ? 'CNC WORKSHOP'
+                                : user.role === 'cnc_operator'
+                                ? 'CNC OPERATOR'
+                                : getCustomRoleLabel(user.role, localRoles)}
+                            </span>
+                            {user.department && (
+                              <span className="text-[10px] text-stone-500 font-medium">
+                                {user.department}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3.5 px-4 font-mono font-bold text-stone-800 text-center">{user.initials}</td>
                         <td className="py-3.5 px-4">
@@ -1160,6 +1232,28 @@ export default function UsersTab({
             </div>
           </div>
         </>
+      ) : activeSubTab === 'roles' ? (
+        <RoleManagementPanel
+          currentUser={currentUser}
+          users={users}
+          roles={localRoles}
+          onRolesUpdated={handleRolesUpdated}
+          onUserRoleAssigned={(uid, roleId, roleName, department) => {
+            const existing = users.find((u) => u.id === uid);
+            if (existing && onUserSyncedFromServer) {
+              onUserSyncedFromServer(
+                {
+                  ...existing,
+                  role: roleId,
+                  custom_role_id: localRoles.some((r) => r.id === roleId && r.isSystem) ? '' : roleId,
+                  custom_role_name: localRoles.some((r) => r.id === roleId && r.isSystem) ? '' : roleName,
+                  ...(department ? { department } : {}),
+                },
+                false
+              );
+            }
+          }}
+        />
       ) : (
         /* AUDIT LOGS SUB-VIEW */
         <div className="bg-white rounded-2xl border border-stone-200/80 shadow-xs p-6 space-y-4">
@@ -1301,6 +1395,16 @@ export default function UsersTab({
                     <option value="carpenter">Carpenter</option>
                     <option value="polish_person">Polish Person</option>
                     <option value="qc_staff">QC Staff</option>
+                    <option value="staff">Staff</option>
+                    {editingUser && activeCustomOnlyRoles.length > 0 && (
+                      <optgroup label="Custom Roles">
+                        {activeCustomOnlyRoles.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
 

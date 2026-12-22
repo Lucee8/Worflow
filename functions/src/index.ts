@@ -53,6 +53,20 @@ import {
   type StaffAccountFirestoreLike,
   type UpdateStaffAccountRequest,
 } from './staffAccountTypes.js';
+import {
+  executeAssignUserRole,
+  executeCreateCustomRole,
+  executeDuplicateCustomRole,
+  executeListRolesAndAssignments,
+  executeUpdateCustomRole,
+  type AssignUserRoleRequest,
+  type CreateCustomRoleRequest,
+  type DuplicateCustomRoleRequest,
+  type RbacAuthAdminLike,
+  type RbacFirestoreLike,
+  type UpdateCustomRoleRequest,
+} from './rbacOps.js';
+import { ServerRbacError } from './rbacTypes.js';
 
 const app = getApps().length ? getApp() : initializeApp();
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
@@ -370,6 +384,81 @@ export const deleteStaffAccount = onCall({ region: 'us-central1' }, async (reque
     );
   } catch (err: unknown) {
     throw mapLifecycleError(err, 'Failed to delete staff account.');
+  }
+});
+
+function buildRbacDeps() {
+  return {
+    db: adminDb as unknown as RbacFirestoreLike,
+    auth: adminAuth as unknown as RbacAuthAdminLike,
+    serverTimestamp: () => FieldValue.serverTimestamp(),
+  };
+}
+
+function mapRbacError(err: unknown, fallbackMessage: string): HttpsError {
+  if (err instanceof ServerRbacError) {
+    return new HttpsError(err.code, err.message);
+  }
+  const message = err instanceof Error ? err.message : fallbackMessage;
+  return new HttpsError('internal', message);
+}
+
+export const listRolesAndAssignments = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeListRolesAndAssignments(
+      buildLifecycleAuthCtx(request),
+      buildRbacDeps()
+    );
+  } catch (err: unknown) {
+    throw mapRbacError(err, 'Failed to load roles and assignments.');
+  }
+});
+
+export const createCustomRole = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeCreateCustomRole(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as CreateCustomRoleRequest,
+      buildRbacDeps()
+    );
+  } catch (err: unknown) {
+    throw mapRbacError(err, 'Failed to create custom role.');
+  }
+});
+
+export const updateCustomRole = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeUpdateCustomRole(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as UpdateCustomRoleRequest,
+      buildRbacDeps()
+    );
+  } catch (err: unknown) {
+    throw mapRbacError(err, 'Failed to update custom role.');
+  }
+});
+
+export const duplicateCustomRole = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeDuplicateCustomRole(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as DuplicateCustomRoleRequest,
+      buildRbacDeps()
+    );
+  } catch (err: unknown) {
+    throw mapRbacError(err, 'Failed to duplicate role.');
+  }
+});
+
+export const assignUserRole = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeAssignUserRole(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as AssignUserRoleRequest,
+      buildRbacDeps()
+    );
+  } catch (err: unknown) {
+    throw mapRbacError(err, 'Failed to assign user role.');
   }
 });
 

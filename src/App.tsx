@@ -61,12 +61,19 @@ import {
   recordClientTelemetryActivity,
 } from './db/firebaseService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { collection, getDocs } from 'firebase/firestore';
 import {
   auth,
   authPersistenceReady,
+  db as firestoreDb,
   isFirebaseSessionInvalidError,
   isFirebaseTransientError,
 } from './db/firebase';
+import {
+  BUILT_IN_ROLE_DEFINITIONS,
+  mergeRoleDefinitions,
+  type CustomRoleDefinition,
+} from './rbac';
 import {
   AuthLifecycleStatus,
   clearVerifiedSessionHint,
@@ -259,17 +266,45 @@ export default function App() {
     };
   }, [currentUser?.id]);
 
+  const [customRoles, setCustomRoles] = React.useState<CustomRoleDefinition[]>(
+    BUILT_IN_ROLE_DEFINITIONS
+  );
+
+  React.useEffect(() => {
+    if (!currentUser || authStatus !== 'authenticated') {
+      setCustomRoles(BUILT_IN_ROLE_DEFINITIONS);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const snap = await getDocs(collection(firestoreDb, 'roles'));
+        if (cancelled || snap.empty) return;
+        const docs: CustomRoleDefinition[] = snap.docs.map((d) => ({
+          ...(d.data() as CustomRoleDefinition),
+          id: d.id,
+        }));
+        setCustomRoles(mergeRoleDefinitions(docs));
+      } catch {
+        // Non-fatal: fall back cleanly to built-in role definitions
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, authStatus]);
+
   const canAccessTab = React.useCallback(
     (role: User['role'], tab: string) => {
       if (tab === 'hardware') {
         return hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
       }
       if (currentUser) {
-        return isUserAuthorized(currentUser, tab);
+        return isUserAuthorized(currentUser, tab, customRoles);
       }
       return hasPermission(role, tab);
     },
-    [currentUser, hardwareIsSuperAdmin, hardwarePermissions]
+    [currentUser, hardwareIsSuperAdmin, hardwarePermissions, customRoles]
   );
 
   // Debounced localStorage cache persistence (prevents main-thread JSON.stringify bursts on multi-collection sync)
@@ -721,9 +756,10 @@ export default function App() {
       typeof window !== 'undefined'
         ? resolveTabFromLocation(window.location.pathname, window.location.search)
         : null;
-    const defaultTab = getDefaultTabForRole(updatedUser.role);
+    const defaultTab = getDefaultTabForRole(updatedUser.custom_role_id || updatedUser.role, customRoles);
     setCurrentTab(
-      requestedTab === 'hardware' || (requestedTab && isUserAuthorized(updatedUser, requestedTab))
+      requestedTab === 'hardware' ||
+        (requestedTab && isUserAuthorized(updatedUser, requestedTab, customRoles))
         ? requestedTab
         : defaultTab
     );
@@ -1978,6 +2014,7 @@ export default function App() {
           hardwarePermissions={hardwarePermissions}
           hardwareIsSuperAdmin={hardwareIsSuperAdmin}
           connectionSnapshot={connectionSnapshot}
+          customRoles={customRoles}
         />
 
         {/* Dynamic Inner Application Page Canvas */}
@@ -1989,7 +2026,7 @@ export default function App() {
           <React.Suspense fallback={<TabLoadingFallback />}>
 
           {/* TAB: DASHBOARD VIEW (Admin Only) */}
-          {currentTab === 'dashboard' && isUserAuthorized(currentUser, 'dashboard') && (
+          {currentTab === 'dashboard' && isUserAuthorized(currentUser, 'dashboard', customRoles) && (
             <motion.div
               key="dashboard"
               initial={{ opacity: 0, y: 15 }}
@@ -2014,7 +2051,7 @@ export default function App() {
           )}
 
           {/* TAB: CRM MODULE TAB (Admin & Manager) */}
-          {currentTab === 'crm' && isUserAuthorized(currentUser, 'crm') && (
+          {currentTab === 'crm' && isUserAuthorized(currentUser, 'crm', customRoles) && (
             <motion.div
               key="crm"
               initial={{ opacity: 0, y: 15 }}
@@ -2054,7 +2091,7 @@ export default function App() {
           )}
 
           {/* TAB: ORDERS DIRECTORY LISTINGS (Admin & Manager) */}
-          {currentTab === 'orders' && isUserAuthorized(currentUser, 'orders') && (
+          {currentTab === 'orders' && isUserAuthorized(currentUser, 'orders', customRoles) && (
             <motion.div
               key="orders"
               initial={{ opacity: 0, y: 15 }}
@@ -2082,7 +2119,7 @@ export default function App() {
           )}
 
           {/* TAB: CUSTOMER PROFILES PIPELINES & HISTORY (Admin Only) */}
-          {currentTab === 'customers' && isUserAuthorized(currentUser, 'customers') && (
+          {currentTab === 'customers' && isUserAuthorized(currentUser, 'customers', customRoles) && (
             <motion.div
               key="customers"
               initial={{ opacity: 0, y: 15 }}
@@ -2106,7 +2143,7 @@ export default function App() {
           )}
 
           {/* TAB: WOOD MANAGEMENT REQUIREMENT REQUESTS (Admin & Wood Tab Manager) */}
-          {currentTab === 'wood_management' && isUserAuthorized(currentUser, 'wood_management') && (
+          {currentTab === 'wood_management' && isUserAuthorized(currentUser, 'wood_management', customRoles) && (
             <motion.div
               key="wood_management"
               initial={{ opacity: 0, y: 15 }}
@@ -2122,7 +2159,7 @@ export default function App() {
           )}
 
           {/* TAB: CNC WORKSHOP (Admin & CNC Manager) */}
-          {currentTab === 'cnc_workshop' && isUserAuthorized(currentUser, 'cnc_workshop') && (
+          {currentTab === 'cnc_workshop' && isUserAuthorized(currentUser, 'cnc_workshop', customRoles) && (
             <motion.div
               key="cnc_workshop"
               initial={{ opacity: 0, y: 15 }}
@@ -2151,7 +2188,7 @@ export default function App() {
           )}
 
           {/* TAB: CREATE NEW CUSTOM SERIAL ORDER (Wizard Form, Admin & Manager) */}
-          {currentTab === 'create_order' && isUserAuthorized(currentUser, 'create_order') && (
+          {currentTab === 'create_order' && isUserAuthorized(currentUser, 'create_order', customRoles) && (
             <motion.div
               key="create_order"
               initial={{ opacity: 0, y: 15 }}
@@ -2186,7 +2223,7 @@ export default function App() {
           )}
 
           {/* TAB: CALENDAR DEADLINES TRACKING (Admin Only) */}
-          {currentTab === 'calendar' && isUserAuthorized(currentUser, 'calendar') && (
+          {currentTab === 'calendar' && isUserAuthorized(currentUser, 'calendar', customRoles) && (
             <motion.div
               key="calendar"
               initial={{ opacity: 0, y: 15 }}
@@ -2203,7 +2240,7 @@ export default function App() {
           )}
 
           {/* TAB: TEAM MEMBERS DIRECTORY ROSTERS (Admin Only) */}
-          {currentTab === 'users' && isUserAuthorized(currentUser, 'users') && (
+          {currentTab === 'users' && isUserAuthorized(currentUser, 'users', customRoles) && (
             <motion.div
               key="users"
               initial={{ opacity: 0, y: 15 }}
@@ -2218,12 +2255,14 @@ export default function App() {
                 onDeleteUser={handleDeleteUser}
                 onUserSyncedFromServer={handleUserSyncedFromServer}
                 currentUser={currentUser}
+                customRoles={customRoles}
+                onRolesChanged={setCustomRoles}
               />
             </motion.div>
           )}
 
           {/* TAB: CARPENTER REPORTS VIEW (Admin Only) */}
-          {currentTab === 'carpenter-reports' && isUserAuthorized(currentUser, 'carpenter-reports') && (
+          {currentTab === 'carpenter-reports' && isUserAuthorized(currentUser, 'carpenter-reports', customRoles) && (
             <motion.div
               key="carpenter-reports"
               initial={{ opacity: 0, y: 15 }}
@@ -2236,7 +2275,7 @@ export default function App() {
           )}
 
           {/* TAB: SETTINGS & PARAMETERS (Simulated, Admin Only) */}
-          {currentTab === 'settings' && isUserAuthorized(currentUser, 'settings') && (
+          {currentTab === 'settings' && isUserAuthorized(currentUser, 'settings', customRoles) && (
             <motion.div
               key="settings"
               initial={{ opacity: 0, y: 15 }}
@@ -2287,7 +2326,7 @@ export default function App() {
           )}
 
           {/* TAB: DETAIL ORDER FORM (Admin & Manager) */}
-          {currentTab === 'detail_order_form' && isUserAuthorized(currentUser, 'detail_order_form') && (
+          {currentTab === 'detail_order_form' && isUserAuthorized(currentUser, 'detail_order_form', customRoles) && (
             <motion.div
               key="detail_order_form"
               initial={{ opacity: 0, y: 15 }}
@@ -2313,7 +2352,7 @@ export default function App() {
           )}
 
           {/* TAB: MATERIAL REQUIREMENT PLANNING (MRP) (Admin & authorized Wood MRP Operators) */}
-          {currentTab === 'mrp' && isUserAuthorized(currentUser, 'mrp') && (
+          {currentTab === 'mrp' && isUserAuthorized(currentUser, 'mrp', customRoles) && (
             <motion.div
               key="mrp"
               initial={{ opacity: 0, y: 15 }}
@@ -2352,7 +2391,7 @@ export default function App() {
           )}
 
           {/* TAB: WORKER ASSIGNED WORKBENCH (Carpenter, Polish Person, QC Staff) */}
-          {currentTab === 'my_orders' && isUserAuthorized(currentUser, 'my_orders') && (
+          {currentTab === 'my_orders' && isUserAuthorized(currentUser, 'my_orders', customRoles) && (
             <motion.div
               key="my_orders"
               initial={{ opacity: 0, y: 15 }}
@@ -2373,7 +2412,7 @@ export default function App() {
           )}
 
           {/* TAB: PROFILE PAGE (Carpenter / Worker Profile Dashboard) */}
-          {currentTab === 'profile' && isUserAuthorized(currentUser, 'profile') && (
+          {currentTab === 'profile' && isUserAuthorized(currentUser, 'profile', customRoles) && (
             <motion.div
               key="profile"
               initial={{ opacity: 0, y: 15 }}
@@ -2398,7 +2437,7 @@ export default function App() {
           )}
 
           {/* SUB-VIEW TAB: FULL SPEC SHEET & DETAILS */}
-          {currentTab === 'order_details' && selectedOrderId && isUserAuthorized(currentUser, 'order_details') && (
+          {currentTab === 'order_details' && selectedOrderId && isUserAuthorized(currentUser, 'order_details', customRoles) && (
             <motion.div
               key="order_details"
               initial={{ opacity: 0, y: 15 }}

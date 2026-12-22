@@ -5,6 +5,7 @@
 
 import { User, HardwarePermissionsMap } from '../types';
 import { hasPermission, isUserAuthorized, getRoleDisplayName, type AuthorizableUser } from '../permissions';
+import type { CustomRoleDefinition } from '../rbac';
 import { isAdminRole } from './cncHelpers';
 import { hasAnyHardwareViewCapability } from './hardwarePermissions';
 import { motion } from 'motion/react';
@@ -47,6 +48,7 @@ interface SidebarProps {
   hardwarePermissions?: HardwarePermissionsMap;
   hardwareIsSuperAdmin?: boolean;
   connectionSnapshot?: ConnectionMonitorSnapshot;
+  customRoles?: CustomRoleDefinition[];
 }
 
 export const ALL_NAV_ITEMS = [
@@ -73,13 +75,14 @@ export const MANAGER_NAV_ORDER = ['crm', 'orders', 'create_order', 'detail_order
 export function getNavItemsForUser(
   userOrRole: string | AuthorizableUser,
   hardwarePermissions?: HardwarePermissionsMap,
-  hardwareIsSuperAdmin = false
+  hardwareIsSuperAdmin = false,
+  customRoles?: CustomRoleDefinition[]
 ) {
   const userObj: AuthorizableUser | null =
     typeof userOrRole === 'object' && userOrRole !== null ? userOrRole : null;
   const role = typeof userOrRole === 'string' ? userOrRole : String(userObj?.role || '');
   const canSeeTab = (tabId: string): boolean =>
-    userObj ? isUserAuthorized(userObj, tabId) : hasPermission(role, tabId);
+    userObj ? isUserAuthorized(userObj, tabId, customRoles) : hasPermission(role, tabId);
 
   const canSeeHardware = hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
   const hardwareNav = ALL_NAV_ITEMS.find((item) => item.id === 'hardware');
@@ -128,6 +131,7 @@ export default function Sidebar({
   hardwarePermissions,
   hardwareIsSuperAdmin = false,
   connectionSnapshot,
+  customRoles,
 }: SidebarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const [confirmLogout, setConfirmLogout] = React.useState(false);
@@ -142,10 +146,10 @@ export default function Sidebar({
     }
   }, [confirmLogout]);
 
-  // Dynamically filter navigation links based on centralized RBAC permissions + custom user.permissions + Hardware capabilities
+  // Dynamically filter navigation links based on centralized RBAC permissions + custom roles + Hardware capabilities
   const navItems = React.useMemo(
-    () => getNavItemsForUser(currentUser, hardwarePermissions, hardwareIsSuperAdmin),
-    [currentUser, hardwareIsSuperAdmin, hardwarePermissions]
+    () => getNavItemsForUser(currentUser, hardwarePermissions, hardwareIsSuperAdmin, customRoles),
+    [currentUser, hardwareIsSuperAdmin, hardwarePermissions, customRoles]
   );
 
   const handleLinkClick = (tabId: string) => {
