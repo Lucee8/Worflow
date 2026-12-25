@@ -12,6 +12,7 @@ import { normalizeLoginId } from './loginIdUtils.js';
 import {
   buildStaffCustomClaims,
   mergeStaffCustomClaims,
+  resolveCustomRoleIdFromUserData,
 } from './passwordCredentials.js';
 import {
   executeSetStaffLoginPassword,
@@ -130,6 +131,13 @@ function buildUserSummary(userId: string, data: Record<string, unknown>): StaffA
     ...(typeof data.password_updated_at === 'string'
       ? { passwordUpdatedAt: data.password_updated_at }
       : {}),
+    ...(typeof data.custom_role_id === 'string' ? { customRoleId: data.custom_role_id } : {}),
+    ...(typeof data.custom_role_name === 'string' ? { customRoleName: data.custom_role_name } : {}),
+    ...(typeof data.department === 'string' && data.department
+      ? { department: data.department }
+      : {}),
+    ...(typeof data.role_updated_at === 'string' ? { roleUpdatedAt: data.role_updated_at } : {}),
+    ...(typeof data.role_updated_by === 'string' ? { roleUpdatedBy: data.role_updated_by } : {}),
   };
 }
 
@@ -301,8 +309,18 @@ async function resolveVerifiedLifecycleCaller(
       userEmail ||
       userId;
 
-    if (userStatus !== 'ACTIVE' || userData.is_active === false) {
-      throw new ServerStaffAccountError('permission-denied', `Caller account is ${userStatus}.`);
+    if (
+      userData.deleted === true ||
+      userData.is_deleted === true ||
+      userStatus !== 'ACTIVE' ||
+      userData.is_active === false
+    ) {
+      throw new ServerStaffAccountError(
+        'permission-denied',
+        userData.deleted === true || userData.is_deleted === true
+          ? 'Caller account has been deleted.'
+          : `Caller account is ${userStatus}.`
+      );
     }
     if (userAuthUid && userAuthUid !== authCtx.uid) {
       throw new ServerStaffAccountError(
@@ -356,15 +374,44 @@ async function resolveVerifiedLifecycleCaller(
       );
     }
 
+    // Authoritative RBAC assignment check: prevent demoted admins from exercising stale role claims
+    const assignmentSnap = await deps.db.doc(`userRoleAssignments/${userId}`).get();
+    const assignmentRoleRaw = assignmentSnap.exists
+      ? String(assignmentSnap.data()?.roleId || '').trim().toLowerCase()
+      : '';
+    const userCustomRoleRaw =
+      typeof userData.custom_role_id === 'string' ? userData.custom_role_id.trim().toLowerCase() : '';
+    const authoritativeNonOwnerRole = assignmentRoleRaw || userCustomRoleRaw;
+    if (
+      !isVerifiedOwnerCaller &&
+      authoritativeNonOwnerRole &&
+      !['admin', 'super_admin'].includes(authoritativeNonOwnerRole)
+    ) {
+      await recordAuditBestEffort(deps, {
+        eventType: 'ACCESS_DENIED',
+        userId,
+        userEmail: userEmail || tokenEmail,
+        userRole: authoritativeNonOwnerRole,
+        details: `Unauthorized attempt to execute ${attemptedAction} (authoritative role '${authoritativeNonOwnerRole}' lacks Admin access).`,
+      });
+      throw new ServerStaffAccountError(
+        'permission-denied',
+        `Permission Denied: Role '${authoritativeNonOwnerRole}' is not authorized to manage staff accounts.`
+      );
+    }
+
     const effectiveRole: 'admin' | 'super_admin' | null = isVerifiedOwnerCaller
       ? 'super_admin'
       : userRole === 'super_admin' &&
           mapRole === 'super_admin' &&
+          (!assignmentRoleRaw || assignmentRoleRaw === 'super_admin') &&
           (!isCanonicalOwnerIdentity ||
             authCtx.token?.email_verified === true ||
             isVerifiedUidPasswordStaffClaims)
       ? 'super_admin'
-      : userRole === 'admin' && (!mapRole || mapRole === 'admin')
+      : userRole === 'admin' &&
+          (!mapRole || mapRole === 'admin') &&
+          (!assignmentRoleRaw || assignmentRoleRaw === 'admin')
       ? 'admin'
       : null;
 
@@ -465,6 +512,7 @@ async function synchronizePostCommitAuthState(
     targetUserId: string;
     targetName: string;
     role: StaffAccountRole;
+    customRoleId?: string | null;
     isActive: boolean;
     updateAuthUser: boolean;
     syncClaims: boolean;
@@ -554,6 +602,7 @@ async function synchronizePostCommitAuthState(
           role: params.role,
           userId: params.targetUserId,
           active: params.isActive,
+          customRoleId: params.customRoleId,
         });
         const mergedClaims = mergeStaffCustomClaims(existingClaims, staffClaims);
         await deps.auth.setCustomUserClaims(params.authUid, mergedClaims);
@@ -763,6 +812,7 @@ export async function executeCreateStaffAccount(
     created_at: nowIso,
     created_by: caller.userId,
     ...(input.phone ? { phone: input.phone } : {}),
+    ...(input.department ? { department: input.department } : {}),
     ...(input.hourlyRate !== undefined ? { hourly_rate: input.hourlyRate } : {}),
     ...(input.notes ? { notes: input.notes } : {}),
     ...(input.permissions ? { permissions: input.permissions } : {}),
@@ -1295,6 +1345,8 @@ export async function executeUpdateStaffAccount(
     }
     if (roleChanged) {
       userUpdate.role = effectiveRole;
+      userUpdate.custom_role_id = '';
+      userUpdate.custom_role_name = '';
       changedFields.push('role');
     }
     if (initialsChanged) {
@@ -1315,6 +1367,17 @@ export async function executeUpdateStaffAccount(
       } else if (input.phone !== currentData.phone) {
         userUpdate.phone = input.phone;
         changedFields.push('phone');
+      }
+    }
+    if (input.department !== undefined) {
+      if (input.department === null) {
+        if (currentData.department !== undefined) {
+          userUpdate.department = deleteSentinel !== undefined ? deleteSentinel : '';
+          changedFields.push('department');
+        }
+      } else if (input.department !== currentData.department) {
+        userUpdate.department = input.department;
+        changedFields.push('department');
       }
     }
     if (input.hourlyRate !== undefined) {
@@ -1395,6 +1458,7 @@ export async function executeUpdateStaffAccount(
         ...(effectiveLoginNorm ? { login_id: effectiveLoginNorm } : {}),
         name: effectiveName.slice(0, 120),
         role: effectiveRole,
+        custom_role_id: roleChanged ? '' : resolveCustomRoleIdFromUserData(nextMergedUserData) ?? '',
         status: effectiveStatus,
         updated_at: nowIso,
       };
@@ -1495,6 +1559,9 @@ export async function executeUpdateStaffAccount(
       targetUserId: input.userId,
       targetName: txOutcome.effectiveName,
       role: txOutcome.effectiveRole,
+      customRoleId: txOutcome.roleChanged
+        ? null
+        : resolveCustomRoleIdFromUserData(txOutcome.nextMergedUserData),
       isActive: txOutcome.effectiveIsActive,
       updateAuthUser: txOutcome.statusChanged || txOutcome.nameChanged,
       syncClaims: txOutcome.roleChanged || txOutcome.statusChanged,
@@ -1688,6 +1755,7 @@ export async function executeDeactivateStaffAccount(
       authUid,
       targetName,
       currentRole,
+      customRoleId: resolveCustomRoleIdFromUserData(data),
       alreadyDeactivated,
     };
   });
@@ -1720,6 +1788,7 @@ export async function executeDeactivateStaffAccount(
       targetUserId: input.userId,
       targetName: txOutcome.targetName,
       role: txOutcome.currentRole,
+      customRoleId: txOutcome.customRoleId,
       isActive: false,
       updateAuthUser: true,
       syncClaims: true,
@@ -1906,6 +1975,7 @@ export async function executeReactivateStaffAccount(
       authUid,
       targetName,
       currentRole,
+      customRoleId: resolveCustomRoleIdFromUserData(data),
       alreadyActive,
     };
   });
@@ -1938,6 +2008,7 @@ export async function executeReactivateStaffAccount(
       targetUserId: input.userId,
       targetName: txOutcome.targetName,
       role: txOutcome.currentRole,
+      customRoleId: txOutcome.customRoleId,
       isActive: true,
       updateAuthUser: true,
       syncClaims: true,
@@ -2058,6 +2129,7 @@ export async function executeRevokeStaffSessions(
     targetUserId: input.userId,
     targetName,
     role: currentRole,
+    customRoleId: resolveCustomRoleIdFromUserData(data),
     isActive: currentIsActive,
     updateAuthUser: false,
     syncClaims: true,

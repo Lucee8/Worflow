@@ -175,7 +175,18 @@ export async function resolvePersistedStaffSession(
   // 1. Validate token if online (catches disabled accounts or revoked/expired refresh tokens)
   if (online && typeof firebaseUser.getIdTokenResult === 'function') {
     try {
-      await firebaseUser.getIdTokenResult();
+      const tokenResult = (await firebaseUser.getIdTokenResult()) as
+        | { claims?: Record<string, unknown> }
+        | undefined;
+      const claims = tokenResult?.claims;
+      if (claims && claims.bhisezStaff === true && claims.staffActive === false) {
+        return {
+          status: 'unauthenticated',
+          user: null,
+          shouldSignOut: true,
+          reason: 'Access denied: Your staff session has been deactivated. Contact an Administrator.',
+        };
+      }
     } catch (tokenErr) {
       if (deps.isInvalidSessionError(tokenErr)) {
         return {

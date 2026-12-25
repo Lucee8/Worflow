@@ -732,10 +732,16 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
     );
     assert.equal(jobImagesSrc.includes('Array.from(e.target.files)'), true);
     assert.equal(
-      jobImagesSrc.includes("request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')"),
+      jobImagesSrc.includes('firebase deploy --only storage'),
+      true
+    );
+    assert.equal(
+      storageRules.includes("request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')"),
       true
     );
     assert.equal(storageRules.includes('request.resource.size <= 15 * 1024 * 1024'), true);
+    assert.equal(storageRules.includes('isCNCManager()'), true);
+    assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*request\.auth\s*!=\s*null\s*;/.test(storageRules), false);
     assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(storageRules), false);
     assert.equal(/allow\s+(read,\s*)?write\s*:\s*if\s*true\s*;/.test(firestoreRules), false);
   });
@@ -1033,8 +1039,9 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
       null
     );
 
-    // Unverified owner email with activityRole=super_admin vs authMap.role=admin is flagged
-    const unverifiedReason = diagnoseCNCJobWriteRuleIssue({
+    // Unverified owner email with active bound admin map flags activity_role_mismatch
+    // without falsely raising owner_email_unverified (supports UID+Password owner sessions).
+    const boundUnverifiedReason = diagnoseCNCJobWriteRuleIssue({
       jobId: 'cnc_job_92bf0697',
       sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697' }),
       prevData: { id: 'cnc_job_92bf0697', status: 'In Progress' },
@@ -1048,8 +1055,25 @@ describe('Mobile CNC Job Images Compatibility (iPhone Safari & Android Chrome)',
       authMap: { userId: 'user_lucee_gmail', role: 'admin', status: 'ACTIVE' },
       authMapLookupSucceeded: true,
     });
-    assert.ok(unverifiedReason?.includes('activity_role_mismatch:map=admin,activity=super_admin'));
-    assert.ok(unverifiedReason?.includes('owner_email_unverified'));
+    assert.ok(boundUnverifiedReason?.includes('activity_role_mismatch:map=admin,activity=super_admin'));
+    assert.equal(boundUnverifiedReason?.includes('owner_email_unverified'), false);
+
+    // Unverified owner email without an active bound admin map (or with mismatched UID) flags owner_email_unverified
+    const unboundUnverifiedReason = diagnoseCNCJobWriteRuleIssue({
+      jobId: 'cnc_job_92bf0697',
+      sanitizedJob: makeBaseJob({ id: 'cnc_job_92bf0697' }),
+      prevData: { id: 'cnc_job_92bf0697', status: 'In Progress' },
+      actorId: 'user_lucee_gmail',
+      actorRole: 'admin',
+      actorAuthUid: 'uid_owner',
+      activityRole: 'super_admin',
+      authUid: 'uid_owner',
+      authEmail: 'luceecode@gmail.com',
+      authEmailVerified: false,
+      authMap: null,
+      authMapLookupSucceeded: true,
+    });
+    assert.ok(unboundUnverifiedReason?.includes('owner_email_unverified'));
 
     // authMap read failure and actor UID mismatch are surfaced instead of returning null
     const lookupFailReason = diagnoseCNCJobWriteRuleIssue({

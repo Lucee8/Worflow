@@ -553,13 +553,24 @@ test('rejects duplicate loginId, contact email, and explicit userId', async () =
 
 test('rolls back Firestore draft and newly created Auth user when credential provisioning fails', async () => {
   const targetEmail = 'rollback.test@staff.bhisesworkshop.local';
-  const deps = makeDeps({
-    auth: {
-      setCustomUserClaims: async () => {
-        throw new Error('Simulated claims service outage');
-      },
+  const baseDeps = makeDeps();
+  let txCount = 0;
+  const failingDb: StaffAccountFirestoreLike = {
+    collection: (path) => baseDeps.db.collection(path),
+    doc: (path) => baseDeps.db.doc(path),
+    runTransaction: async (fn) => {
+      txCount += 1;
+      // tx #1: draft reservation; tx #2: credential commit (after Auth createUser); tx #3: compensating rollback
+      if (txCount === 2) {
+        throw new Error('Simulated credential store outage before commit');
+      }
+      return baseDeps.db.runTransaction(fn);
     },
-  });
+  };
+  const deps: StaffAccountLifecycleExtendedDeps = {
+    ...baseDeps,
+    db: failingDb,
+  };
 
   await assert.rejects(
     () =>
@@ -580,6 +591,7 @@ test('rolls back Firestore draft and newly created Auth user when credential pro
       err instanceof ServerStaffAccountError &&
       err.details?.rolledBack === true
   );
+  assert.equal(txCount, 3);
 
   // Draft Firestore documents must all be cleaned up
   assert.equal((await db.doc('users/user_rollback_1').get()).exists, false);
@@ -595,6 +607,38 @@ test('rolls back Firestore draft and newly created Auth user when credential pro
   await assert.rejects(
     () => auth.getUserByEmail(targetEmail),
     (err: unknown) => (err as { code?: string })?.code === 'auth/user-not-found'
+  );
+});
+
+test('reports explicit recoverable partial failure when post-commit claims sync fails during create', async () => {
+  const deps = makeDeps({
+    auth: {
+      setCustomUserClaims: async () => {
+        throw new Error('Simulated claims service outage');
+      },
+    },
+  });
+
+  const created = await executeCreateStaffAccount(
+    superAdmin.ctx,
+    {
+      userId: 'user_claims_pf_1',
+      name: 'Claims Partial Target',
+      loginId: 'claims.partial',
+      role: 'carpenter',
+      initials: 'CP',
+      initialPassword: 'ValidPassword1',
+      idempotencyKey: 'claims-pf-key-001',
+    },
+    deps
+  );
+
+  assert.equal(created.ok, true);
+  assert.equal(created.syncStatus.claimsSynced, false);
+  assert.ok(
+    (created.partialFailures || []).some(
+      (pf) => pf.step === 'claims_sync' && pf.recoverable === true
+    )
   );
 });
 

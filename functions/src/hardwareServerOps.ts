@@ -326,6 +326,7 @@ function diffPermissions(
 
 function isActiveUserData(userData: Record<string, unknown> | undefined): boolean {
   if (!userData) return false;
+  if (userData.deleted === true || userData.is_deleted === true) return false;
   const status = String(userData.status || (userData.is_active === false ? 'INACTIVE' : 'ACTIVE'))
     .trim()
     .toUpperCase();
@@ -416,6 +417,7 @@ function validateActorSnapshots(params: {
   authMapSnap: HardwareDocSnapshot;
   userSnap: HardwareDocSnapshot | null;
   permSnap: HardwareDocSnapshot | null;
+  assignmentSnap?: HardwareDocSnapshot | null;
 }): VerifiedServerActor {
   const {
     uid,
@@ -428,6 +430,7 @@ function validateActorSnapshots(params: {
     authMapSnap,
     userSnap,
     permSnap,
+    assignmentSnap = null,
   } = params;
   const isVerifiedOwner = tokenEmail === OWNER_ACCOUNT_EMAIL && emailVerified;
 
@@ -510,11 +513,16 @@ function validateActorSnapshots(params: {
     mapEmail === OWNER_ACCOUNT_EMAIL ||
     userEmail === OWNER_ACCOUNT_EMAIL ||
     mapUserId === OWNER_USER_ID;
+  const assignmentRole =
+    assignmentSnap?.exists && typeof assignmentSnap.data()?.roleId === 'string'
+      ? String(assignmentSnap.data()?.roleId).trim().toLowerCase()
+      : '';
   const isVerifiedSuperAdmin =
     isVerifiedOwner ||
     isVerifiedOwnerUidPassword ||
     (mapRole === 'super_admin' &&
       userRole === 'super_admin' &&
+      (!assignmentRole || assignmentRole === 'super_admin') &&
       (!isCanonicalOwnerIdentity || emailVerified || isVerifiedUidPasswordStaffClaims));
 
   let permissions = createEmptyPermissions();
@@ -571,9 +579,10 @@ async function resolveVerifiedActor(
   if (!mapUserId || !VALID_DOC_ID_RE.test(mapUserId)) {
     throw new ServerSoftDeleteError('permission-denied', 'Invalid userId in /userAuthMap.');
   }
-  const [userSnap, permSnap] = await Promise.all([
+  const [userSnap, permSnap, assignmentSnap] = await Promise.all([
     db.doc(`users/${mapUserId}`).get(),
     db.doc(`mrp_hardware_permissions/${mapUserId}`).get(),
+    db.doc(`userRoleAssignments/${mapUserId}`).get(),
   ]);
   return validateActorSnapshots({
     uid,
@@ -586,6 +595,7 @@ async function resolveVerifiedActor(
     authMapSnap,
     userSnap,
     permSnap,
+    assignmentSnap,
   });
 }
 
@@ -615,9 +625,10 @@ async function resolveVerifiedActorInTx(
   if (!mapUserId || !VALID_DOC_ID_RE.test(mapUserId)) {
     throw new ServerSoftDeleteError('permission-denied', 'Invalid userId in /userAuthMap.');
   }
-  const [userSnap, permSnap] = await Promise.all([
+  const [userSnap, permSnap, assignmentSnap] = await Promise.all([
     tx.get(db.doc(`users/${mapUserId}`)),
     tx.get(db.doc(`mrp_hardware_permissions/${mapUserId}`)),
+    tx.get(db.doc(`userRoleAssignments/${mapUserId}`)),
   ]);
   return validateActorSnapshots({
     uid,
@@ -630,6 +641,7 @@ async function resolveVerifiedActorInTx(
     authMapSnap,
     userSnap,
     permSnap,
+    assignmentSnap,
   });
 }
 

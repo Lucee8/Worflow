@@ -61,7 +61,7 @@ import {
   recordClientTelemetryActivity,
 } from './db/firebaseService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { collection, getDocs } from 'firebase/firestore';
+import { collection, onSnapshot } from 'firebase/firestore';
 import {
   auth,
   authPersistenceReady,
@@ -275,22 +275,26 @@ export default function App() {
       setCustomRoles(BUILT_IN_ROLE_DEFINITIONS);
       return;
     }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const snap = await getDocs(collection(firestoreDb, 'roles'));
-        if (cancelled || snap.empty) return;
+    const unsub = onSnapshot(
+      collection(firestoreDb, 'roles'),
+      (snap) => {
+        if (snap.empty) {
+          setCustomRoles(BUILT_IN_ROLE_DEFINITIONS);
+          return;
+        }
         const docs: CustomRoleDefinition[] = snap.docs.map((d) => ({
           ...(d.data() as CustomRoleDefinition),
           id: d.id,
         }));
         setCustomRoles(mergeRoleDefinitions(docs));
-      } catch {
+      },
+      () => {
         // Non-fatal: fall back cleanly to built-in role definitions
+        setCustomRoles(BUILT_IN_ROLE_DEFINITIONS);
       }
-    })();
+    );
     return () => {
-      cancelled = true;
+      unsub();
     };
   }, [currentUser?.id, authStatus]);
 

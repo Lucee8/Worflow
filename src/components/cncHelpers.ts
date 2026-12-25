@@ -1640,9 +1640,12 @@
     }
 
     const hasActiveBoundAdminMap = Boolean(
-      authMap &&
+      authMapLookupSucceeded !== false &&
+        authMap &&
         String(authMap.status || '').toUpperCase() === 'ACTIVE' &&
-        ['admin', 'super_admin'].includes(normalizeUserRole(authMap.role))
+        ['admin', 'super_admin'].includes(normalizeUserRole(authMap.role)) &&
+        (!actorId || !authMap.userId || authMap.userId === actorId) &&
+        (!authUid || !actorAuthUid || authUid === actorAuthUid)
     );
     if (
       authEmail &&

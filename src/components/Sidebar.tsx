@@ -87,8 +87,10 @@ export function getNavItemsForUser(
   const canSeeHardware = hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
   const hardwareNav = ALL_NAV_ITEMS.find((item) => item.id === 'hardware');
 
-  // For workers (carpenter, polish_person, qc_staff), show their worker items (+ Hardware / custom granted tabs)
-  if (['carpenter', 'polish_person', 'qc_staff'].includes(role)) {
+  const hasCustomRole = Boolean(userObj?.custom_role_id && String(userObj.custom_role_id).trim());
+
+  // For workers (carpenter, polish_person, qc_staff) without a custom role override, show their worker items (+ Hardware / custom granted tabs)
+  if (['carpenter', 'polish_person', 'qc_staff'].includes(role) && !hasCustomRole) {
     const base = ALL_NAV_ITEMS.filter(
       (item) =>
         ['my_orders', 'profile'].includes(item.id) ||
@@ -96,8 +98,8 @@ export function getNavItemsForUser(
     );
     return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
   }
-  // For manager specifically, preserve exact requested order: CRM -> Orders -> Work Order -> Detail Order Form (+ custom granted tabs / Hardware)
-  if (role === 'manager') {
+  // For manager specifically (without custom role override), preserve exact requested order: CRM -> Orders -> Work Order -> Detail Order Form (+ custom granted tabs / Hardware)
+  if (role === 'manager' && !hasCustomRole) {
     const base = MANAGER_NAV_ORDER
       .map((id) => ALL_NAV_ITEMS.find((item) => item.id === id))
       .filter((item): item is typeof ALL_NAV_ITEMS[number] => Boolean(item && canSeeTab(item.id)));
@@ -114,12 +116,17 @@ export function getNavItemsForUser(
     const combined = [...base, ...customExtras];
     return canSeeHardware && hardwareNav ? [...combined, hardwareNav] : combined;
   }
-  // For admin, wood_tab_manager, and others, filter by permission (+ independent Hardware link if granted)
+  // For admin, wood_tab_manager, and custom roles, filter by permission (+ independent Hardware link if granted)
   const base = ALL_NAV_ITEMS.filter((item) => {
     if (item.id === 'my_orders' || item.id === 'profile' || item.id === 'hardware') return false;
     return canSeeTab(item.id);
   });
-  return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
+  const withHardware = canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
+  if (withHardware.length === 0) {
+    const profileNav = ALL_NAV_ITEMS.find((item) => item.id === 'profile');
+    return profileNav ? [profileNav] : [];
+  }
+  return withHardware;
 }
 
 export default function Sidebar({

@@ -337,7 +337,7 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
                   type="button"
                   onClick={() => {
                     navigator.clipboard?.writeText(
-                      "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /cnc-programs/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /cnc-job-images/{allPaths=**} {\n      allow read: if request.auth != null;\n      allow write: if request.auth != null\n        && (\n          request.resource == null\n          || (\n            request.resource.size <= 15 * 1024 * 1024\n            && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')\n          )\n        );\n    }\n    match /{allPaths=**} {\n      allow read, write: if false;\n    }\n  }\n}"
+                      'firebase deploy --only storage'
                     );
                     setCopiedRules(true);
                     setTimeout(() => setCopiedRules(false), 2500);
@@ -348,7 +348,7 @@ export const CNCJobImages: React.FC<CNCJobImagesProps> = ({
                     size={10}
                     className={copiedRules ? 'text-emerald-600' : 'text-stone-400'}
                   />
-                  <span>{copiedRules ? 'Rules Copied!' : 'Copy Storage Rules'}</span>
+                  <span>{copiedRules ? 'Command Copied!' : 'Copy Deploy Command'}</span>
                 </button>
               </div>
             </div>

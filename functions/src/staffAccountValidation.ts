@@ -236,6 +236,19 @@ function validateOptionalPhone(raw: unknown, allowNull: boolean): string | null 
   return clean || (allowNull ? null : undefined);
 }
 
+function validateOptionalDepartment(raw: unknown, allowNull: boolean): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return allowNull ? null : undefined;
+  if (typeof raw !== 'string') {
+    throw new ServerStaffAccountError('invalid-argument', 'Department must be a string.');
+  }
+  const clean = raw.trim();
+  if (clean.length > 64) {
+    throw new ServerStaffAccountError('invalid-argument', 'Department cannot exceed 64 characters.');
+  }
+  return clean || (allowNull ? null : undefined);
+}
+
 function validateOptionalNotes(raw: unknown, allowNull: boolean): string | null | undefined {
   if (raw === undefined) return undefined;
   if (raw === null || raw === '') return allowNull ? null : undefined;
@@ -329,6 +342,7 @@ export function validateCreateStaffAccountInput(
       : 'ACTIVE';
 
   const phone = validateOptionalPhone(rawData.phone, false) ?? undefined;
+  const department = validateOptionalDepartment(rawData.department, false) ?? undefined;
   const hourlyRate = validateOptionalHourlyRate(rawData.hourlyRate, false) ?? undefined;
   const notes = validateOptionalNotes(rawData.notes, false) ?? undefined;
   const permissions = validatePermissions(rawData.permissions);
@@ -362,6 +376,7 @@ export function validateCreateStaffAccountInput(
     initials,
     status,
     phone,
+    department,
     hourlyRate,
     notes,
     permissions,
@@ -422,6 +437,7 @@ export function validateUpdateStaffAccountInput(
   const isActive = typeof rawData.isActive === 'boolean' ? rawData.isActive : undefined;
 
   const phone = validateOptionalPhone(rawData.phone, true);
+  const department = validateOptionalDepartment(rawData.department, true);
   const hourlyRate = validateOptionalHourlyRate(rawData.hourlyRate, true);
   const notes = validateOptionalNotes(rawData.notes, true);
   const permissions = validatePermissions(rawData.permissions);
@@ -436,6 +452,7 @@ export function validateUpdateStaffAccountInput(
     status !== undefined ||
     isActive !== undefined ||
     phone !== undefined ||
+    department !== undefined ||
     hourlyRate !== undefined ||
     notes !== undefined ||
     permissions !== undefined;
@@ -458,6 +475,7 @@ export function validateUpdateStaffAccountInput(
     status,
     isActive,
     phone,
+    department,
     hourlyRate,
     notes,
     permissions,

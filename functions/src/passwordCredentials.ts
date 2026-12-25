@@ -208,11 +208,44 @@ export async function verifyPasswordScrypt(
   }
 }
 
+export const BUILT_IN_STAFF_ROLE_IDS = new Set<string>([
+  'super_admin',
+  'admin',
+  'manager',
+  'staff',
+  'wood_tab_manager',
+  'cnc_workshop',
+  'cnc_manager',
+  'cnc_operator',
+  'operator',
+  'carpenter',
+  'polish_person',
+  'qc_staff',
+]);
+
+export function normalizeCustomRoleIdClaim(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length < 2 || trimmed.length > 48) return null;
+  if (BUILT_IN_STAFF_ROLE_IDS.has(trimmed)) return null;
+  return /^[a-z0-9][a-z0-9_]{1,47}$/.test(trimmed) ? trimmed : null;
+}
+
+export function resolveCustomRoleIdFromUserData(
+  userData: Record<string, unknown> | undefined | null
+): string | null {
+  if (!userData || typeof userData !== 'object') return null;
+  const explicit = normalizeCustomRoleIdClaim(userData.custom_role_id);
+  if (explicit) return explicit;
+  return normalizeCustomRoleIdClaim(userData.role);
+}
+
 export interface StaffCustomClaims {
   bhisezStaff: boolean;
   staffActive: boolean;
   staffRole: StaffRole;
   staffUserId: string;
+  staffCustomRoleId: string | null;
   authMethod: typeof AUTH_METHOD_UID_PASSWORD;
 }
 
@@ -220,12 +253,14 @@ export function buildStaffCustomClaims(params: {
   role: StaffRole;
   userId: string;
   active: boolean;
+  customRoleId?: string | null;
 }): StaffCustomClaims {
   return {
     bhisezStaff: true,
     staffActive: params.active,
     staffRole: params.role,
     staffUserId: params.userId,
+    staffCustomRoleId: normalizeCustomRoleIdClaim(params.customRoleId),
     authMethod: AUTH_METHOD_UID_PASSWORD,
   };
 }
@@ -245,6 +280,7 @@ export function mergeStaffCustomClaims(
     staffActive: staffClaims.staffActive,
     staffRole: staffClaims.staffRole,
     staffUserId: staffClaims.staffUserId,
+    staffCustomRoleId: staffClaims.staffCustomRoleId ?? null,
     authMethod: staffClaims.authMethod,
   };
 }
@@ -254,11 +290,17 @@ export function hasMatchingStaffCustomClaims(
   expected: StaffCustomClaims
 ): boolean {
   if (!existingClaims || typeof existingClaims !== 'object') return false;
+  const existingCustomRoleId =
+    existingClaims.staffCustomRoleId === undefined || existingClaims.staffCustomRoleId === null
+      ? null
+      : existingClaims.staffCustomRoleId;
+  const expectedCustomRoleId = expected.staffCustomRoleId ?? null;
   return (
     existingClaims.bhisezStaff === expected.bhisezStaff &&
     existingClaims.staffActive === expected.staffActive &&
     existingClaims.staffRole === expected.staffRole &&
     existingClaims.staffUserId === expected.staffUserId &&
+    existingCustomRoleId === expectedCustomRoleId &&
     existingClaims.authMethod === expected.authMethod
   );
 }

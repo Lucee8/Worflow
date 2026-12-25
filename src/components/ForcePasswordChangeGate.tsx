@@ -5,7 +5,11 @@
 
 import React, { useState } from 'react';
 import { Lock, Loader2, LogOut, CheckCircle2, AlertCircle } from 'lucide-react';
-import { changeOwnPasswordRemote } from '../db/staffAuthService';
+import {
+  changeOwnPasswordRemote,
+  formatChangePasswordError,
+  validateStaffPasswordPolicy,
+} from '../db/staffAuthService';
 import type { User } from '../types';
 
 interface ForcePasswordChangeGateProps {
@@ -34,8 +38,9 @@ export const ForcePasswordChangeGate: React.FC<ForcePasswordChangeGateProps> = (
       setError('Enter your temporary or current password.');
       return;
     }
-    if (newPassword.length < 8 || newPassword.length > 128) {
-      setError('New password must be between 8 and 128 characters.');
+    const policy = validateStaffPasswordPolicy(newPassword);
+    if (!policy.valid) {
+      setError(policy.error || 'New password does not meet security requirements.');
       return;
     }
     if (newPassword === currentPassword) {
@@ -56,11 +61,7 @@ export const ForcePasswordChangeGate: React.FC<ForcePasswordChangeGateProps> = (
       setSuccess(true);
       await onPasswordChanged();
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error && err.message
-          ? err.message
-          : 'Could not update password. Please check your current password and try again.';
-      setError(msg);
+      setError(formatChangePasswordError(err));
     } finally {
       setIsSubmitting(false);
     }

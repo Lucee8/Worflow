@@ -56,11 +56,13 @@ import {
 import {
   executeAssignUserRole,
   executeCreateCustomRole,
+  executeDeleteCustomRole,
   executeDuplicateCustomRole,
   executeListRolesAndAssignments,
   executeUpdateCustomRole,
   type AssignUserRoleRequest,
   type CreateCustomRoleRequest,
+  type DeleteCustomRoleRequest,
   type DuplicateCustomRoleRequest,
   type RbacAuthAdminLike,
   type RbacFirestoreLike,
@@ -79,7 +81,7 @@ export const softDeleteCRMQuotation = onCall({ region: 'us-central1' }, async (r
       request.auth
         ? {
             uid: request.auth.uid,
-            token: request.auth.token as { email?: string; email_verified?: boolean },
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
           }
         : null,
       (request.data || {}) as { quotationId?: unknown },
@@ -104,7 +106,7 @@ export const getHardwareDashboardProjection = onCall({ region: 'us-central1' }, 
       request.auth
         ? {
             uid: request.auth.uid,
-            token: request.auth.token as { email?: string; email_verified?: boolean },
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
           }
         : null,
       {
@@ -127,7 +129,7 @@ export const getHardwareLinkedUsersDirectory = onCall({ region: 'us-central1' },
       request.auth
         ? {
             uid: request.auth.uid,
-            token: request.auth.token as { email?: string; email_verified?: boolean },
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
           }
         : null,
       {
@@ -150,7 +152,7 @@ export const upsertHardwareUserPermissions = onCall({ region: 'us-central1' }, a
       request.auth
         ? {
             uid: request.auth.uid,
-            token: request.auth.token as { email?: string; email_verified?: boolean },
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
           }
         : null,
       (request.data || {}) as {
@@ -178,7 +180,7 @@ export const flagLinkedHardwareJobsForOrderEvent = onCall({ region: 'us-central1
       request.auth
         ? {
             uid: request.auth.uid,
-            token: request.auth.token as { email?: string; email_verified?: boolean },
+            token: request.auth.token as { email?: string; email_verified?: boolean; [key: string]: unknown },
           }
         : null,
       (request.data || {}) as {
@@ -520,3 +522,14 @@ export const assignUserRole = onCall({ region: 'us-central1' }, async (request) 
   }
 });
 
+export const deleteCustomRole = onCall({ region: 'us-central1' }, async (request) => {
+  try {
+    return await executeDeleteCustomRole(
+      buildLifecycleAuthCtx(request),
+      (request.data || {}) as DeleteCustomRoleRequest,
+      buildRbacDeps()
+    );
+  } catch (err: unknown) {
+    throw mapRbacError(err, 'Failed to delete custom role.');
+  }
+});

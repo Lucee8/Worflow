@@ -415,7 +415,7 @@ export function getCustomRoleDefaultTab(
   customRoles?: CustomRoleDefinition[]
 ): string {
   const def = resolveRoleDefinition(roleId, customRoles);
-  if (!def) return 'orders';
+  if (!def) return 'profile';
   if (def.isWildcard || def.permissions.dashboard?.includes('view')) return 'dashboard';
   if (def.permissions.crm?.includes('view')) return 'crm';
   if (def.permissions.orders?.includes('view')) return def.scope === 'assigned' ? 'my_orders' : 'orders';

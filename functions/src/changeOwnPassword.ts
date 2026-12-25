@@ -9,6 +9,7 @@ import {
   buildStaffCustomClaims,
   hashPasswordScrypt,
   mergeStaffCustomClaims,
+  resolveCustomRoleIdFromUserData,
   validatePasswordPolicy,
   verifyPasswordScrypt,
 } from './passwordCredentials.js';
@@ -166,14 +167,21 @@ export async function executeChangeOwnPassword(
 
   const userData = userSnap.data() || {};
   const userStatus = normalizeStatus(userData);
-  const userRole = normalizeRole(userData.role) || 'carpenter';
+  const userRole = normalizeRole(userData.role) || 'staff';
   const userAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
   const userEmail = typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
 
-  if (userStatus !== 'ACTIVE' || userData.is_active === false) {
+  if (
+    userData.deleted === true ||
+    userData.is_deleted === true ||
+    userStatus !== 'ACTIVE' ||
+    userData.is_active === false
+  ) {
     throw new ServerChangePasswordError(
       'permission-denied',
-      'Your account is inactive. Contact an Administrator.'
+      userData.deleted === true || userData.is_deleted === true
+        ? 'Your account has been deleted. Contact an Administrator.'
+        : 'Your account is inactive. Contact an Administrator.'
     );
   }
 
@@ -238,6 +246,8 @@ export async function executeChangeOwnPassword(
       txMapStatus !== 'ACTIVE' ||
       String(txMapData.userId || '').trim() !== userId ||
       (txMapData.auth_uid && String(txMapData.auth_uid).trim() !== authCtx.uid) ||
+      txUserData.deleted === true ||
+      txUserData.is_deleted === true ||
       txUserStatus !== 'ACTIVE' ||
       txUserData.is_active === false ||
       (txUserData.auth_uid && String(txUserData.auth_uid).trim() !== authCtx.uid)
@@ -264,13 +274,24 @@ export async function executeChangeOwnPassword(
     });
   });
 
-  // Sync custom claims (preserving unrelated claims)
+  // Sync custom claims (preserving unrelated claims and honoring authoritative userRoleAssignments)
+  let effectiveClaimRole = userRole;
+  let effectiveClaimCustomRoleId = resolveCustomRoleIdFromUserData(userData);
+  const assignmentSnap = await deps.db.doc(`userRoleAssignments/${userId}`).get();
+  if (assignmentSnap?.exists) {
+    const assignedRole = normalizeRole(assignmentSnap.data()?.roleId);
+    if (assignedRole) {
+      effectiveClaimRole = assignedRole;
+      effectiveClaimCustomRoleId = resolveCustomRoleIdFromUserData({ role: assignedRole });
+    }
+  }
   if (typeof deps.auth.setCustomUserClaims === 'function') {
     const authUser = await deps.auth.getUser(authCtx.uid);
     const staffClaims = buildStaffCustomClaims({
-      role: userRole,
+      role: effectiveClaimRole,
       userId,
       active: true,
+      customRoleId: effectiveClaimCustomRoleId,
     });
     const mergedClaims = mergeStaffCustomClaims(authUser.customClaims, staffClaims);
     await deps.auth.setCustomUserClaims(authCtx.uid, mergedClaims);

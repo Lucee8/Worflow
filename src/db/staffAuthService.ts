@@ -6,11 +6,10 @@
 import { httpsCallable } from 'firebase/functions';
 import {
   signInWithCustomToken,
-  signInWithEmailAndPassword,
   type UserCredential,
 } from 'firebase/auth';
 import { auth, authPersistenceReady, functions } from './firebase';
-import { normalizeLoginId, toInternalStaffAuthEmail } from './loginIdUtils';
+import { normalizeLoginId } from './loginIdUtils';
 import type { User, UserRole, UserStatus } from '../types';
 import type {
   CustomRoleDefinition,
@@ -116,6 +115,7 @@ export interface StaffLifecyclePartialFailure {
     | 'session_revocation'
     | 'credential_cleanup'
     | 'audit_log'
+    | 'activity_timeline'
     | 'rollback_firestore'
     | 'rollback_auth';
   message: string;
@@ -150,6 +150,11 @@ export interface StaffAccountSummary {
   createdAt?: string;
   createdBy?: string;
   passwordUpdatedAt?: string;
+  customRoleId?: string;
+  customRoleName?: string;
+  department?: string;
+  roleUpdatedAt?: string;
+  roleUpdatedBy?: string;
 }
 
 export interface CreateStaffAccountParams {
@@ -161,6 +166,7 @@ export interface CreateStaffAccountParams {
   initials: string;
   status?: UserStatus;
   phone?: string;
+  department?: string;
   hourlyRate?: number;
   notes?: string;
   permissions?: string[];
@@ -198,6 +204,7 @@ export interface UpdateStaffAccountParams {
   status?: UserStatus;
   isActive?: boolean;
   phone?: string | null;
+  department?: string | null;
   hourlyRate?: number | null;
   notes?: string | null;
   permissions?: string[];
@@ -326,6 +333,16 @@ export function staffAccountSummaryToUser(
     activation_status: summary.activationStatus,
     google_linked: summary.googleLinked,
     ...(summary.phone !== undefined ? { phone: summary.phone } : { phone: undefined }),
+    ...(summary.hourlyRate !== undefined
+      ? { hourly_rate: summary.hourlyRate }
+      : existing?.hourly_rate !== undefined
+        ? { hourly_rate: existing.hourly_rate }
+        : {}),
+    ...(summary.notes !== undefined
+      ? { notes: summary.notes }
+      : existing?.notes !== undefined
+        ? { notes: existing.notes }
+        : {}),
     ...(summary.permissions !== undefined
       ? { permissions: summary.permissions }
       : existing?.permissions
@@ -341,6 +358,31 @@ export function staffAccountSummaryToUser(
       ? { password_updated_at: summary.passwordUpdatedAt }
       : existing?.password_updated_at
         ? { password_updated_at: existing.password_updated_at }
+        : {}),
+    ...(summary.customRoleId !== undefined
+      ? { custom_role_id: summary.customRoleId }
+      : existing?.custom_role_id !== undefined
+        ? { custom_role_id: existing.custom_role_id }
+        : {}),
+    ...(summary.customRoleName !== undefined
+      ? { custom_role_name: summary.customRoleName }
+      : existing?.custom_role_name !== undefined
+        ? { custom_role_name: existing.custom_role_name }
+        : {}),
+    ...(summary.department !== undefined
+      ? { department: summary.department }
+      : existing?.department !== undefined
+        ? { department: existing.department }
+        : {}),
+    ...(summary.roleUpdatedAt !== undefined
+      ? { role_updated_at: summary.roleUpdatedAt }
+      : existing?.role_updated_at !== undefined
+        ? { role_updated_at: existing.role_updated_at }
+        : {}),
+    ...(summary.roleUpdatedBy !== undefined
+      ? { role_updated_by: summary.roleUpdatedBy }
+      : existing?.role_updated_by !== undefined
+        ? { role_updated_by: existing.role_updated_by }
         : {}),
     last_seen: existing?.last_seen || 'Never active yet',
   };
@@ -422,6 +464,7 @@ export function formatStaffLifecyclePartialFailures(
     session_revocation: 'session revocation',
     credential_cleanup: 'credential cleanup',
     audit_log: 'audit log recording',
+    activity_timeline: 'activity timeline recording',
     rollback_firestore: 'profile rollback',
     rollback_auth: 'Auth rollback',
   };
@@ -543,13 +586,59 @@ function isUndeployedFunctionError(error: unknown): boolean {
   return false;
 }
 
+export const STAFF_PASSWORD_POLICY = {
+  minLength: 8,
+  maxLength: 128,
+} as const;
+
 /**
- * Authenticates a user strictly via User ID + Password using Firebase Authentication.
- * - Primary path: resolves User ID on the server via `authenticateWithLoginId` (no email exposure)
- *   and signs in with the returned Firebase Custom Token while preserving UID and persistence.
- * - Pre-deployment fallback: if `authenticateWithLoginId` Cloud Function is not yet deployed,
- *   attempts Firebase Email/Password using deterministic internal staff identifier (or legacy
- *   email during migration) without querying Firestore or exposing user emails.
+ * Mirrors server-side password policy (`functions/src/passwordCredentials.ts`)
+ * so frontend validation gives consistent feedback before invoking Cloud Functions.
+ */
+export function validateStaffPasswordPolicy(password: unknown): {
+  valid: boolean;
+  error?: string;
+} {
+  if (typeof password !== 'string') {
+    return { valid: false, error: 'Password must be a string.' };
+  }
+  if (password.length < STAFF_PASSWORD_POLICY.minLength) {
+    return {
+      valid: false,
+      error: `Password must be at least ${STAFF_PASSWORD_POLICY.minLength} characters long.`,
+    };
+  }
+  if (password.length > STAFF_PASSWORD_POLICY.maxLength) {
+    return {
+      valid: false,
+      error: `Password must not exceed ${STAFF_PASSWORD_POLICY.maxLength} characters.`,
+    };
+  }
+  if (password.trim().length === 0) {
+    return { valid: false, error: 'Password cannot be whitespace only.' };
+  }
+
+  let charClasses = 0;
+  if (/[a-z]/.test(password)) charClasses += 1;
+  if (/[A-Z]/.test(password)) charClasses += 1;
+  if (/[0-9]/.test(password)) charClasses += 1;
+  if (/[^a-zA-Z0-9\s]/.test(password)) charClasses += 1;
+
+  if (charClasses < 2) {
+    return {
+      valid: false,
+      error:
+        'Password must include at least two character types (uppercase, lowercase, numbers, or symbols).',
+    };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Authenticates a user strictly via User ID + Password using server-side scrypt
+ * verification (`authenticateWithLoginId`) and Firebase Custom Token sign-in.
+ * No client-side password verification or Email/Password shortcut is performed.
  */
 export async function signInWithUserIdAndPassword(
   rawLoginId: string,
@@ -576,15 +665,14 @@ export async function signInWithUserIdAndPassword(
     });
     return await signInWithCustomToken(auth, remote.customToken);
   } catch (remoteErr: unknown) {
-    if (!isUndeployedFunctionError(remoteErr)) {
-      throw remoteErr;
+    if (isUndeployedFunctionError(remoteErr)) {
+      const err = new Error(
+        'Authentication service is currently unavailable. Please contact your Super Admin.'
+      ) as Error & { code: string };
+      err.code = 'auth/service-unavailable';
+      throw err;
     }
-
-    // Cloud Function not deployed yet: use deterministic internal identifier (never queries /users)
-    const fallbackAuthEmail = cleanLoginId.includes('@')
-      ? cleanLoginId
-      : toInternalStaffAuthEmail(cleanLoginId);
-    return await signInWithEmailAndPassword(auth, fallbackAuthEmail, password);
+    throw remoteErr;
   }
 }
 
@@ -661,10 +749,24 @@ export function formatUserIdSignInError(error: unknown): {
       isAccessDenied: false,
     };
   }
+  if (code === 'auth/service-unavailable') {
+    return {
+      message:
+        'Authentication service is currently unavailable. Please contact your Super Admin.',
+      isAccessDenied: false,
+    };
+  }
+  if (code === 'auth/invalid-custom-token' || code === 'auth/custom-token-mismatch') {
+    return {
+      message:
+        'Your authentication token could not be verified. Please try signing in again or contact your Super Admin.',
+      isAccessDenied: false,
+    };
+  }
   if (code === 'auth/operation-not-allowed' || lowerMsg.includes('operation-not-allowed')) {
     return {
       message:
-        'Firebase Email/Password authentication provider is disabled. Enable it in Firebase Console → Authentication → Sign-in method.',
+        'Firebase authentication provider configuration is incomplete. Contact your Super Admin.',
       isAccessDenied: false,
     };
   }
@@ -673,6 +775,40 @@ export function formatUserIdSignInError(error: unknown): {
     message: 'Sign-in could not be completed. Please verify your User ID and password and try again.',
     isAccessDenied: false,
   };
+}
+
+export function formatChangePasswordError(error: unknown): string {
+  const rawCode =
+    typeof (error as { code?: unknown })?.code === 'string'
+      ? (error as { code: string }).code.trim().toLowerCase()
+      : '';
+  const code = rawCode.startsWith('functions/') ? rawCode.slice('functions/'.length) : rawCode;
+  const rawMsg =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof (error as { message?: unknown })?.message === 'string'
+      ? (error as { message: string }).message.trim()
+      : '';
+
+  if (code === 'unauthenticated') {
+    return 'Your session expired. Please sign in again and retry.';
+  }
+  if (code === 'permission-denied') {
+    if (rawMsg.toLowerCase().includes('current password')) {
+      return 'Current password is incorrect.';
+    }
+    return 'Password update was denied. Confirm your account is active and your current password is correct.';
+  }
+  if (code === 'invalid-argument' && rawMsg && !rawMsg.includes('projects/')) {
+    return rawMsg;
+  }
+  if (code === 'failed-precondition' && rawMsg && !rawMsg.includes('projects/')) {
+    return rawMsg;
+  }
+  if (code === 'unavailable' || code === 'deadline-exceeded') {
+    return 'Unable to reach the authentication service. Please check your connection and try again.';
+  }
+  return 'Could not update password. Please verify your current password and try again.';
 }
 
 /**
@@ -714,12 +850,12 @@ export function formatStaffPasswordUpdateError(error: unknown): string {
       return 'Invalid Login ID. Use 3 to 64 characters (letters, numbers, dots, underscores, or hyphens).';
     }
     if (lowerMessage.includes('password')) {
-      return 'Invalid password. Enter 8 to 128 characters and avoid blank spaces.';
+      return 'Invalid password. Use 8 to 128 characters with at least two character types (uppercase, lowercase, numbers, or symbols).';
     }
     if (lowerMessage.includes('user id') || lowerMessage.includes('userid')) {
       return 'Invalid staff account selected. Please reopen this user and try again.';
     }
-    return 'Invalid input provided. Please check the Login ID and password (8 to 128 characters), then try again.';
+    return 'Invalid input provided. Check the Login ID and password (8 to 128 characters, at least two character types), then try again.';
   }
 
   if (code === 'failed-precondition') {
@@ -895,3 +1031,15 @@ export async function assignUserRoleRemote(
   const res = await fn(params);
   return res.data;
 }
+
+export async function deleteCustomRoleRemote(params: {
+  roleId: string;
+}): Promise<{ ok: true; roleId: string; roleName: string }> {
+  const fn = httpsCallable<
+    { roleId: string },
+    { ok: true; roleId: string; roleName: string }
+  >(functions, 'deleteCustomRole');
+  const res = await fn(params);
+  return res.data;
+}
+

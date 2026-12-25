@@ -83,6 +83,10 @@ export interface User {
   custom_role_id?: string;
   custom_role_name?: string;
   department?: string;
+  hourly_rate?: number;
+  notes?: string;
+  role_updated_at?: string;
+  role_updated_by?: string;
 }
 
 export interface Customer {

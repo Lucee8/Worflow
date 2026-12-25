@@ -17,6 +17,7 @@ import {
   RateLimitRecord,
   RateLimitStore,
   recordFailedAttempt,
+  resolveCustomRoleIdFromUserData,
   verifyPasswordScrypt,
 } from './passwordCredentials.js';
 import type {
@@ -288,7 +289,7 @@ export async function executeAuthenticateWithLoginId(
 
   const { userId, data: userData } = resolved;
   const userStatus = normalizeStatus(userData);
-  const userRole = normalizeRole(userData.role) || 'carpenter';
+  const userRole = normalizeRole(userData.role) || 'staff';
   const storedAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
   const storedEmail = typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
 
@@ -320,13 +321,18 @@ export async function executeAuthenticateWithLoginId(
   }
 
   // Enforce active account status & activation state AFTER password verification
-  if (userStatus !== 'ACTIVE' || userData.is_active === false) {
+  if (
+    userData.deleted === true ||
+    userData.is_deleted === true ||
+    userStatus !== 'ACTIVE' ||
+    userData.is_active === false
+  ) {
     await recordLoginAudit(deps, {
       eventType: 'LOGIN_DENIED',
       userId,
       userEmail: storedEmail || undefined,
       userRole,
-      details: `Login rejected: staff status is ${userStatus}.`,
+      details: `Login rejected: staff status is ${userData.deleted === true || userData.is_deleted === true ? 'DELETED' : userStatus}.`,
     }).catch(() => {});
     throw new ServerLoginAuthError(
       'permission-denied',
@@ -434,6 +440,18 @@ export async function executeAuthenticateWithLoginId(
       ? userData.login_id.trim()
       : normalizeLoginId(userData.login_id_normalized) || undefined;
 
+  // Authoritative RBAC resolution: /userRoleAssignments/{userId} takes precedence over stale profile fields
+  let effectiveRole = userRole;
+  let customRoleId = resolveCustomRoleIdFromUserData(userData);
+  const assignmentSnap = await deps.db.doc(`userRoleAssignments/${userId}`).get();
+  if (assignmentSnap?.exists) {
+    const assignedRole = normalizeRole(assignmentSnap.data()?.roleId);
+    if (assignedRole) {
+      effectiveRole = assignedRole;
+      customRoleId = resolveCustomRoleIdFromUserData({ role: assignedRole });
+    }
+  }
+
   await mapRef.set(
     {
       auth_uid: authUser.uid,
@@ -444,7 +462,8 @@ export async function executeAuthenticateWithLoginId(
         (typeof userData.name === 'string' && userData.name.trim()) ||
         assignedLoginId ||
         'Staff User',
-      role: userRole,
+      role: effectiveRole,
+      custom_role_id: customRoleId ?? '',
       status: userStatus,
       updated_at: nowIso,
     },
@@ -453,9 +472,10 @@ export async function executeAuthenticateWithLoginId(
 
   // Sync Firebase Auth custom claims (preserving unrelated claims)
   const staffClaims = buildStaffCustomClaims({
-    role: userRole,
+    role: effectiveRole,
     userId,
     active: true,
+    customRoleId,
   });
 
   if (

@@ -46,6 +46,7 @@ export interface RbacDocRefLike {
   get(): Promise<RbacDocSnapshotLike>;
   set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<unknown>;
   update(data: Record<string, unknown>): Promise<unknown>;
+  delete?(): Promise<unknown>;
 }
 
 export interface RbacCollectionSnapshotLike {
@@ -60,6 +61,7 @@ export interface RbacTransactionLike {
   get(ref: RbacDocRefLike): Promise<RbacDocSnapshotLike>;
   set(ref: RbacDocRefLike, data: Record<string, unknown>, options?: { merge?: boolean }): void;
   update(ref: RbacDocRefLike, data: Record<string, unknown>): void;
+  delete?(ref: RbacDocRefLike): void;
 }
 
 export interface RbacFirestoreLike {
@@ -137,6 +139,16 @@ export interface AssignUserRoleRequest {
   roleId?: unknown;
   department?: unknown;
   reason?: unknown;
+}
+
+export interface DeleteCustomRoleRequest {
+  roleId?: unknown;
+}
+
+export interface DeleteCustomRoleResult {
+  ok: true;
+  roleId: string;
+  roleName: string;
 }
 
 export interface AssignUserRoleResult {
@@ -227,7 +239,7 @@ function hydrateRoleRecord(id: string, data: Record<string, unknown>): RoleDefin
   };
 }
 
-function callerHasModuleAction(
+export function callerHasModuleAction(
   caller: VerifiedRbacCaller,
   module: RbacModule,
   action: RbacAction
@@ -306,7 +318,7 @@ async function resolveRoleById(
   return BUILT_IN_ROLE_MAP.get(roleId) || null;
 }
 
-async function resolveVerifiedRbacCaller(
+export async function resolveVerifiedRbacCaller(
   authCtx: CallableAuthContext | null | undefined,
   deps: RbacOpsDeps
 ): Promise<VerifiedRbacCaller> {
@@ -370,8 +382,18 @@ async function resolveVerifiedRbacCaller(
   const userAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
   const userDocId = typeof userData.id === 'string' ? userData.id.trim() : '';
 
-  if (userStatus !== 'ACTIVE' || userData.is_active === false) {
-    throw new ServerRbacError('permission-denied', `Caller account is ${userStatus}.`);
+  if (
+    userData.deleted === true ||
+    userData.is_deleted === true ||
+    userStatus !== 'ACTIVE' ||
+    userData.is_active === false
+  ) {
+    throw new ServerRbacError(
+      'permission-denied',
+      userData.deleted === true || userData.is_deleted === true
+        ? 'Caller account has been deleted.'
+        : `Caller account is ${userStatus}.`
+    );
   }
   if (userAuthUid && userAuthUid !== authCtx.uid) {
     throw new ServerRbacError('permission-denied', 'Caller profile UID does not match session.');
@@ -444,7 +466,7 @@ async function resolveVerifiedRbacCaller(
   };
 }
 
-function assertCallerPermission(
+export function assertCallerPermission(
   caller: VerifiedRbacCaller,
   module: RbacModule,
   action: RbacAction,
@@ -631,7 +653,7 @@ export async function executeCreateCustomRole(
   }
 
   const rawSlug = typeof rawData?.slug === 'string' && rawData.slug.trim() ? rawData.slug : name;
-  const roleId = normalizeRoleSlug(rawSlug);
+  const roleId = normalizeCanonicalRoleId(rawSlug);
   if (!roleId || roleId.length < 2 || !isValidDocId(roleId)) {
     throw new ServerRbacError('invalid-argument', 'Role slug must contain valid alphanumeric characters.');
   }
@@ -657,7 +679,7 @@ export async function executeCreateCustomRole(
     typeof rawData?.description === 'string' ? rawData.description.trim().slice(0, 300) : '';
   const scope = normalizeScope(rawData?.scope, 'all');
   const department =
-    scope === 'department' && typeof rawData?.department === 'string' && rawData.department.trim()
+    typeof rawData?.department === 'string' && rawData.department.trim()
       ? rawData.department.trim().slice(0, 64)
       : undefined;
 
@@ -738,13 +760,18 @@ export async function executeUpdateCustomRole(
     ? hydrateRoleRecord(roleId, existingSnap.data() || {})
     : { ...builtIn! };
 
+  // Prevent non-Super-Admin from modifying a role whose existing permissions exceed their own authority
+  if (!caller.isSuperAdmin) {
+    assertMatrixWithinAuthority(caller, current.permissions);
+  }
+
   const wantsActiveChange =
     typeof rawData?.isActive === 'boolean' && rawData.isActive !== current.isActive;
   if (wantsActiveChange && rawData.isActive === false) {
-    if (current.isProtected || builtIn?.isProtected) {
+    if (current.isProtected || builtIn?.isProtected || current.isSystem || builtIn) {
       throw new ServerRbacError(
         'permission-denied',
-        `Role "${current.name}" is protected and cannot be deactivated.`
+        `Role "${current.name}" is a protected system role and cannot be deactivated.`
       );
     }
     // Block deactivating any role that still has active users assigned
@@ -762,6 +789,7 @@ export async function executeUpdateCustomRole(
     const activeCount = usersSnap.docs.filter((doc) => {
       if (!doc.exists) return false;
       const u = doc.data() || {};
+      if (u.deleted === true || u.is_deleted === true) return false;
       if (normalizeUserStatus(u) !== 'ACTIVE' || u.is_active === false) return false;
       const effectiveRole =
         assignedRoleMap.get(doc.id) ||
@@ -788,11 +816,11 @@ export async function executeUpdateCustomRole(
       : current.description;
   const nextScope = normalizeScope(rawData?.scope, current.scope);
   const nextDepartment =
-    nextScope === 'department'
-      ? typeof rawData?.department === 'string' && rawData.department.trim()
+    rawData?.department !== undefined
+      ? typeof rawData.department === 'string' && rawData.department.trim()
         ? rawData.department.trim().slice(0, 64)
-        : current.department
-      : undefined;
+        : undefined
+      : current.department;
 
   let nextPermissions = current.permissions;
   if (rawData?.permissions !== undefined) {
@@ -803,11 +831,12 @@ export async function executeUpdateCustomRole(
     assertMatrixWithinAuthority(caller, nextPermissions);
   }
 
-  const nextIsActive = builtIn?.isProtected
-    ? true
-    : typeof rawData?.isActive === 'boolean'
-      ? rawData.isActive
-      : current.isActive;
+  const nextIsActive =
+    builtIn?.isProtected || builtIn || current.isSystem
+      ? true
+      : typeof rawData?.isActive === 'boolean'
+        ? rawData.isActive
+        : current.isActive;
 
   const nowIso = new Date(deps.nowMs ? deps.nowMs() : Date.now()).toISOString();
   const updated: RoleDefinitionRecord = {
@@ -870,13 +899,13 @@ export async function executeDuplicateCustomRole(
     typeof rawData?.name === 'string' && rawData.name.trim()
       ? rawData.name.trim().slice(0, 64)
       : `${sourceRole.name} Copy`.slice(0, 64);
-  const newSlug = normalizeRoleSlug(
+  const newSlug = normalizeCanonicalRoleId(
     typeof rawData?.slug === 'string' && rawData.slug.trim() ? rawData.slug : newName
   );
   if (!newSlug || newSlug.length < 2 || !isValidDocId(newSlug)) {
     throw new ServerRbacError('invalid-argument', 'New role slug is invalid.');
   }
-  if (BUILT_IN_ROLE_MAP.has(newSlug)) {
+  if (newSlug === 'super_admin' || newSlug === 'admin' || BUILT_IN_ROLE_MAP.has(newSlug)) {
     throw new ServerRbacError('already-exists', `Role ID "${newSlug}" is reserved.`);
   }
   const existingSnap = await deps.db.doc(`roles/${newSlug}`).get();
@@ -946,7 +975,11 @@ export async function executeAssignUserRole(
   );
 
   const targetUserId = typeof rawData?.userId === 'string' ? rawData.userId.trim() : '';
-  const targetRoleId = normalizeCanonicalRoleId(rawData?.roleId);
+  const rawRoleId = typeof rawData?.roleId === 'string' ? rawData.roleId.trim() : '';
+  if (!rawRoleId || !/^[a-zA-Z0-9 _-]{2,64}$/.test(rawRoleId)) {
+    throw new ServerRbacError('invalid-argument', 'Valid roleId is required.');
+  }
+  const targetRoleId = normalizeCanonicalRoleId(rawRoleId);
   if (!isValidDocId(targetUserId)) {
     throw new ServerRbacError('invalid-argument', 'Valid userId is required.');
   }
@@ -1000,6 +1033,12 @@ export async function executeAssignUserRole(
     }
 
     const userData = userSnap.data() || {};
+    if (userData.deleted === true || userData.is_deleted === true) {
+      throw new ServerRbacError(
+        'failed-precondition',
+        `Cannot assign a role to deleted staff account "${targetUserId}".`
+      );
+    }
     const targetEmail =
       typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
     const targetCurrentRole =
@@ -1087,7 +1126,7 @@ export async function executeAssignUserRole(
       tx.update(mapRef, {
         role: targetRoleId,
         custom_role_id: isBuiltInTargetRole ? '' : targetRoleId,
-        updatedAt: nowIso,
+        updated_at: nowIso,
       });
     }
 
@@ -1113,6 +1152,7 @@ export async function executeAssignUserRole(
         userId: targetUserId,
         role: normalizeRole(targetRoleId) || targetRoleId,
         active: txResult.targetStatus === 'ACTIVE',
+        customRoleId: isBuiltInTargetRole ? null : targetRoleId,
       });
       const merged = mergeStaffCustomClaims(authRecord.customClaims, staffClaims);
       if (!txResult.authMethod) {
@@ -1122,7 +1162,6 @@ export async function executeAssignUserRole(
           delete merged.authMethod;
         }
       }
-      merged.staffCustomRoleId = isBuiltInTargetRole ? null : targetRoleId;
       await deps.auth.setCustomUserClaims(txResult.authUid, merged);
       claimsSynced = true;
     } catch (err) {
@@ -1196,3 +1235,153 @@ export async function executeAssignUserRole(
     partialFailures,
   };
 }
+
+export async function executeDeleteCustomRole(
+  authCtx: CallableAuthContext | null | undefined,
+  rawData: DeleteCustomRoleRequest,
+  deps: RbacOpsDeps
+): Promise<DeleteCustomRoleResult> {
+  const caller = await resolveVerifiedRbacCaller(authCtx, deps);
+  assertCallerPermission(
+    caller,
+    'role_management',
+    'delete',
+    'Only an active Super Admin can delete custom roles.'
+  );
+
+  const rawRoleId = typeof rawData?.roleId === 'string' ? rawData.roleId.trim() : '';
+  if (!rawRoleId || !/^[a-zA-Z0-9 _-]{2,64}$/.test(rawRoleId)) {
+    throw new ServerRbacError('invalid-argument', 'Valid roleId is required.');
+  }
+  const roleId = normalizeCanonicalRoleId(rawRoleId);
+  if (!roleId || !isValidDocId(roleId)) {
+    throw new ServerRbacError('invalid-argument', 'Valid roleId is required.');
+  }
+
+  if (roleId === 'super_admin' || roleId === 'admin' || BUILT_IN_ROLE_MAP.has(roleId)) {
+    throw new ServerRbacError(
+      'permission-denied',
+      `Built-in system role "${roleId}" is protected and cannot be deleted.`
+    );
+  }
+
+  const roleRef = deps.db.doc(`roles/${roleId}`);
+  const roleSnap = await roleRef.get();
+  if (!roleSnap.exists) {
+    throw new ServerRbacError('not-found', `Custom role "${roleId}" was not found.`);
+  }
+
+  const roleRecord = hydrateRoleRecord(roleId, roleSnap.data() || {});
+  if (roleRecord.isSystem || roleRecord.isProtected) {
+    throw new ServerRbacError(
+      'permission-denied',
+      `Role "${roleRecord.name}" is protected and cannot be deleted.`
+    );
+  }
+
+  // Block deleting if any user (active or inactive) still references this role to avoid dangling assignments
+  const [usersSnap, assignmentsSnap] = await Promise.all([
+    deps.db.collection('users').get(),
+    deps.db.collection('userRoleAssignments').get(),
+  ]);
+
+  const assignedRoleByUser = new Map<string, string>();
+  let danglingAssignmentCount = 0;
+  for (const doc of assignmentsSnap.docs) {
+    if (!doc.exists) continue;
+    const rid = normalizeCanonicalRoleId(doc.data()?.roleId);
+    if (rid) assignedRoleByUser.set(doc.id, rid);
+  }
+
+  let activeAssignedCount = 0;
+  let totalAssignedCount = 0;
+  const seenUserIds = new Set<string>();
+
+  for (const doc of usersSnap.docs) {
+    if (!doc.exists) continue;
+    seenUserIds.add(doc.id);
+    const u = doc.data() || {};
+    const effectiveRole =
+      assignedRoleByUser.get(doc.id) ||
+      normalizeCanonicalRoleId(u.custom_role_id) ||
+      normalizeCanonicalRoleId(u.role);
+    const hasDirectRef =
+      normalizeCanonicalRoleId(u.custom_role_id) === roleId ||
+      normalizeCanonicalRoleId(u.role) === roleId;
+    if (effectiveRole === roleId || hasDirectRef) {
+      totalAssignedCount += 1;
+      if (
+        u.deleted !== true &&
+        u.is_deleted !== true &&
+        normalizeUserStatus(u) === 'ACTIVE' &&
+        u.is_active !== false
+      ) {
+        activeAssignedCount += 1;
+      }
+    }
+  }
+
+  for (const [userId, rid] of assignedRoleByUser.entries()) {
+    if (rid === roleId && !seenUserIds.has(userId)) {
+      danglingAssignmentCount += 1;
+    }
+  }
+
+  if (totalAssignedCount > 0 || danglingAssignmentCount > 0) {
+    const details =
+      activeAssignedCount > 0
+        ? `${activeAssignedCount} active user(s) (${totalAssignedCount + danglingAssignmentCount} total assignment(s))`
+        : `${totalAssignedCount + danglingAssignmentCount} user assignment(s)`;
+    throw new ServerRbacError(
+      'failed-precondition',
+      `Cannot delete "${roleRecord.name}" because it still has ${details}. Reassign all users to another role first.`
+    );
+  }
+
+  if (typeof roleRef.delete !== 'function') {
+    throw new ServerRbacError(
+      'internal',
+      'Firestore adapter does not support role deletion.'
+    );
+  }
+  await roleRef.delete();
+
+  await writeRbacAuditLog(
+    deps,
+    caller,
+    'ROLE_CHANGED',
+    `roles/${roleId}`,
+    `Deleted custom role "${roleRecord.name}" (${roleId}).`
+  );
+
+  try {
+    const actId = generateId('act');
+    await deps.db.doc(`activityTimeline/${actId}`).set({
+      id: actId,
+      module: 'users',
+      action: 'DELETE',
+      entityType: 'role',
+      entityId: roleId,
+      entityLabel: roleRecord.name.slice(0, 200),
+      actorAuthUid: caller.uid,
+      actorUserId: caller.userId,
+      actorName: caller.name.slice(0, 120),
+      actorEmail: caller.email.slice(0, 180),
+      actorRole: caller.roleId,
+      summary: `Deleted custom role "${roleRecord.name}" (${roleId}).`,
+      proof: { collection: 'roles', documentId: roleId },
+      verificationStatus: 'SERVER_VERIFIED',
+      source: 'server_trusted',
+      createdAt: deps.serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal: role deletion & audit log already completed
+  }
+
+  return {
+    ok: true,
+    roleId,
+    roleName: roleRecord.name,
+  };
+}
+

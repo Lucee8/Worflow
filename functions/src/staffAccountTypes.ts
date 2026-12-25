@@ -21,6 +21,7 @@ export const ALLOWED_STAFF_ROLES = new Set<string>([
   'super_admin',
   'admin',
   'manager',
+  'staff',
   'wood_tab_manager',
   'cnc_workshop',
   'cnc_manager',
@@ -47,6 +48,7 @@ export type StaffAccountRole =
   | 'super_admin'
   | 'admin'
   | 'manager'
+  | 'staff'
   | 'wood_tab_manager'
   | 'cnc_workshop'
   | 'cnc_manager'
@@ -170,6 +172,11 @@ export interface StaffAccountSummary {
   createdAt?: string;
   createdBy?: string;
   passwordUpdatedAt?: string;
+  customRoleId?: string;
+  customRoleName?: string;
+  department?: string;
+  roleUpdatedAt?: string;
+  roleUpdatedBy?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +192,7 @@ export interface CreateStaffAccountRequest {
   initials?: unknown;
   status?: unknown;
   phone?: unknown;
+  department?: unknown;
   hourlyRate?: unknown;
   notes?: unknown;
   permissions?: unknown;
@@ -203,6 +211,7 @@ export interface UpdateStaffAccountRequest {
   status?: unknown;
   isActive?: unknown;
   phone?: unknown;
+  department?: unknown;
   hourlyRate?: unknown;
   notes?: unknown;
   permissions?: unknown;
@@ -248,6 +257,7 @@ export interface ValidatedCreateStaffAccountInput {
   initials: string;
   status: StaffAccountStatus;
   phone?: string;
+  department?: string;
   hourlyRate?: number;
   notes?: string;
   permissions?: string[];
@@ -267,6 +277,7 @@ export interface ValidatedUpdateStaffAccountInput {
   status?: StaffAccountStatus;
   isActive?: boolean;
   phone?: string | null;
+  department?: string | null;
   hourlyRate?: number | null;
   notes?: string | null;
   permissions?: string[];

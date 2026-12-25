@@ -33,6 +33,7 @@ import {
   UserCheck,
   Mail,
   LogOut,
+  Power,
 } from 'lucide-react';
 import {
   canAssignStaffRole,
@@ -54,8 +55,10 @@ import {
 } from '../db/loginIdUtils';
 import {
   assignUserRoleRemote,
+  changeOwnPasswordRemote,
   createStaffAccountRemote,
   deactivateStaffAccountRemote,
+  formatChangePasswordError,
   formatStaffLifecycleError,
   formatStaffLifecyclePartialFailures,
   formatStaffPasswordUpdateError,
@@ -64,6 +67,7 @@ import {
   setStaffLoginPasswordRemote,
   staffAccountSummaryToUser,
   updateStaffAccountRemote,
+  validateStaffPasswordPolicy,
   type StaffLifecycleInactiveStatus,
   type StaffLifecyclePartialFailure,
 } from '../db/staffAuthService';
@@ -108,7 +112,9 @@ export default function UsersTab({
   const [statusFilter, setStatusFilter] = React.useState<string>('All Statuses');
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = React.useState<string | null>(null);
+  const [confirmToggleStatusId, setConfirmToggleStatusId] = React.useState<string | null>(null);
   const [revokingUserId, setRevokingUserId] = React.useState<string | null>(null);
+  const [togglingUserId, setTogglingUserId] = React.useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = React.useState<'users' | 'roles' | 'audit_logs'>('users');
   const [localRoles, setLocalRoles] = React.useState<CustomRoleDefinition[]>(
     customRoles.length ? customRoles : BUILT_IN_ROLE_DEFINITIONS
@@ -185,6 +191,99 @@ export default function UsersTab({
     }
   }, [confirmRevokeId]);
 
+  // Auto-reset activate/deactivate confirmation after 5 seconds
+  React.useEffect(() => {
+    if (confirmToggleStatusId) {
+      const timer = setTimeout(() => setConfirmToggleStatusId(null), 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [confirmToggleStatusId]);
+
+  const handleQuickToggleStatus = async (target: User) => {
+    const currentStatus = (target.status || (target.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+    const isCurrentlyActive = currentStatus === 'ACTIVE';
+
+    if (target.id === currentUser.id && isCurrentlyActive) {
+      setResetFeedback({
+        email: getDisplayLoginId(target) || target.email,
+        status: 'error',
+        message: 'Security Protection: You cannot deactivate your own active account.',
+      });
+      return;
+    }
+    if (isCurrentlyActive && !canDeactivateStaffTarget(currentUser, target)) {
+      setResetFeedback({
+        email: getDisplayLoginId(target) || target.email,
+        status: 'error',
+        message: 'Permission denied. You are not authorized to deactivate this account.',
+      });
+      return;
+    }
+    if (!isCurrentlyActive && !canManageStaffTarget(currentUser, target)) {
+      setResetFeedback({
+        email: getDisplayLoginId(target) || target.email,
+        status: 'error',
+        message: 'Permission denied. Only an active Super Admin can reactivate this account.',
+      });
+      return;
+    }
+
+    setConfirmToggleStatusId(null);
+    setTogglingUserId(target.id);
+    const idempotencyKey = `sts_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
+    try {
+      if (isCurrentlyActive) {
+        const res = await deactivateStaffAccountRemote({
+          userId: target.id,
+          status: 'INACTIVE',
+          reason: 'Deactivated from Staff Directory',
+          idempotencyKey,
+        });
+        if (onUserSyncedFromServer) {
+          onUserSyncedFromServer({ ...target, status: res.status, is_active: false }, false);
+        }
+        const partialWarning = formatStaffLifecyclePartialFailures(res.partialFailures);
+        setResetFeedback({
+          email: getDisplayLoginId(target) || target.email,
+          status: partialWarning ? 'error' : 'success',
+          message: partialWarning
+            ? `Deactivated ${target.name}. ${partialWarning}`
+            : `Deactivated ${target.name} and revoked active sessions.`,
+        });
+        if (!partialWarning) setTimeout(() => setResetFeedback(null), 5000);
+      } else {
+        const res = await reactivateStaffAccountRemote({
+          userId: target.id,
+          reason: 'Reactivated from Staff Directory',
+          idempotencyKey,
+        });
+        if (onUserSyncedFromServer) {
+          onUserSyncedFromServer({ ...target, status: 'ACTIVE', is_active: true }, false);
+        }
+        const partialWarning = formatStaffLifecyclePartialFailures(res.partialFailures);
+        setResetFeedback({
+          email: getDisplayLoginId(target) || target.email,
+          status: partialWarning ? 'error' : 'success',
+          message: partialWarning
+            ? `Reactivated ${target.name}. ${partialWarning}`
+            : `Reactivated ${target.name}. They can sign in again.`,
+        });
+        if (!partialWarning) setTimeout(() => setResetFeedback(null), 5000);
+      }
+    } catch (err) {
+      setResetFeedback({
+        email: getDisplayLoginId(target) || target.email,
+        status: 'error',
+        message: formatStaffLifecycleError(
+          err,
+          isCurrentlyActive ? `deactivate ${target.name}` : `reactivate ${target.name}`
+        ),
+      });
+    } finally {
+      setTogglingUserId(null);
+    }
+  };
+
   const handleRevokeSessions = async (target: User) => {
     if (!canManageStaffTarget(currentUser, target)) {
       setResetFeedback({
@@ -245,14 +344,77 @@ export default function UsersTab({
   const [initials, setInitials] = React.useState('');
   const [userStatus, setUserStatus] = React.useState<UserStatus>('ACTIVE');
   const [userPhone, setUserPhone] = React.useState('');
+  const [userDepartment, setUserDepartment] = React.useState('');
+  const [userHourlyRate, setUserHourlyRate] = React.useState('');
+  const [userNotes, setUserNotes] = React.useState('');
   const [customMrpAccess, setCustomMrpAccess] = React.useState(false);
   const [loginPassword, setLoginPassword] = React.useState('');
+  const [mustChangePassword, setMustChangePassword] = React.useState(true);
   const [showLoginPassword, setShowLoginPassword] = React.useState(false);
   const [passwordUpdateError, setPasswordUpdateError] = React.useState<string | null>(null);
   const [isSavingUserEdit, setIsSavingUserEdit] = React.useState(false);
   const createIdempotencyKeyRef = React.useRef<string>('');
   const editIdempotencyKeyRef = React.useRef<string>('');
   const statusIdempotencyKeyRef = React.useRef<string>('');
+
+  // Self-service password change modal state
+  const [showMyPasswordModal, setShowMyPasswordModal] = React.useState(false);
+  const [myCurrentPassword, setMyCurrentPassword] = React.useState('');
+  const [myNewPassword, setMyNewPassword] = React.useState('');
+  const [myConfirmPassword, setMyConfirmPassword] = React.useState('');
+  const [showMyPasswords, setShowMyPasswords] = React.useState(false);
+  const [myPasswordError, setMyPasswordError] = React.useState<string | null>(null);
+  const [isChangingMyPassword, setIsChangingMyPassword] = React.useState(false);
+
+  const resetMyPasswordModal = () => {
+    setMyCurrentPassword('');
+    setMyNewPassword('');
+    setMyConfirmPassword('');
+    setShowMyPasswords(false);
+    setMyPasswordError(null);
+    setShowMyPasswordModal(false);
+  };
+
+  const handleChangeMyPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isChangingMyPassword) return;
+    setMyPasswordError(null);
+    if (!myCurrentPassword) {
+      setMyPasswordError('Please enter your current password.');
+      return;
+    }
+    const policy = validateStaffPasswordPolicy(myNewPassword);
+    if (!policy.valid) {
+      setMyPasswordError(policy.error || 'New password does not meet security requirements.');
+      return;
+    }
+    if (myNewPassword !== myConfirmPassword) {
+      setMyPasswordError('New password and confirmation do not match.');
+      return;
+    }
+    if (myNewPassword === myCurrentPassword) {
+      setMyPasswordError('New password must be different from your current password.');
+      return;
+    }
+    setIsChangingMyPassword(true);
+    try {
+      await changeOwnPasswordRemote({
+        currentPassword: myCurrentPassword,
+        newPassword: myNewPassword,
+      });
+      resetMyPasswordModal();
+      setResetFeedback({
+        email: getDisplayLoginId(currentUser) || currentUser.email,
+        status: 'success',
+        message: 'Your password was updated. Please sign in again if prompted on other devices.',
+      });
+      setTimeout(() => setResetFeedback(null), 5000);
+    } catch (err) {
+      setMyPasswordError(formatChangePasswordError(err));
+    } finally {
+      setIsChangingMyPassword(false);
+    }
+  };
 
   // Compute metric cards
   const totalUsers = users.length;
@@ -308,11 +470,17 @@ export default function UsersTab({
     setInitials(u.initials);
     setUserStatus(u.status || (u.is_active ? 'ACTIVE' : 'INACTIVE'));
     setUserPhone(u.phone || '');
+    setUserDepartment(u.department || '');
+    setUserHourlyRate(
+      typeof u.hourly_rate === 'number' && Number.isFinite(u.hourly_rate) ? String(u.hourly_rate) : ''
+    );
+    setUserNotes(u.notes || '');
     const existingPerms = Array.isArray(u.permissions)
       ? u.permissions.map((p) => String(p).trim().toLowerCase())
       : [];
     setCustomMrpAccess(existingPerms.includes('mrp') || existingPerms.includes('*'));
     setLoginPassword('');
+    setMustChangePassword(true);
     setShowLoginPassword(false);
     setPasswordUpdateError(null);
     setIsSavingUserEdit(false);
@@ -330,8 +498,12 @@ export default function UsersTab({
     setInitials('');
     setUserStatus('ACTIVE');
     setUserPhone('');
+    setUserDepartment('');
+    setUserHourlyRate('');
+    setUserNotes('');
     setCustomMrpAccess(false);
     setLoginPassword('');
+    setMustChangePassword(true);
     setShowLoginPassword(false);
     setPasswordUpdateError(null);
     setIsSavingUserEdit(false);
@@ -398,12 +570,37 @@ export default function UsersTab({
       }
     }
 
+    const departmentClean = userDepartment.trim();
+    if (departmentClean.length > 64) {
+      setPasswordUpdateError('Department cannot exceed 64 characters.');
+      return;
+    }
+
+    const hourlyRateRaw = userHourlyRate.trim();
+    let hourlyRateValue: number | undefined;
+    if (hourlyRateRaw) {
+      const parsed = Number(hourlyRateRaw);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) {
+        setPasswordUpdateError('Hourly rate must be a valid number between 0 and 1,000,000.');
+        return;
+      }
+      hourlyRateValue = parsed;
+    }
+
+    const notesClean = userNotes.trim();
+    if (notesClean.length > 1000) {
+      setPasswordUpdateError('Notes cannot exceed 1,000 characters.');
+      return;
+    }
+
     const canSetNewUserCredentials = canManageStaffCredentials(currentUser);
     const hasExplicitPassword = canSetNewUserCredentials && loginPassword.length > 0;
     if (hasExplicitPassword) {
-      if (loginPassword.length < 8 || loginPassword.length > 128 || !loginPassword.trim()) {
+      const policy = validateStaffPasswordPolicy(loginPassword);
+      if (!policy.valid) {
         setPasswordUpdateError(
-          'Login password must be between 8 and 128 characters and cannot be blank spaces.'
+          policy.error ||
+            'Password must be 8 to 128 characters with at least two character types (uppercase, lowercase, numbers, or symbols).'
         );
         return;
       }
@@ -413,6 +610,8 @@ export default function UsersTab({
       createIdempotencyKeyRef.current = `crt_${generateUUID().replace(/-/g, '').slice(0, 16)}`;
     }
     const newUserId = 'user_' + generateUUID().split('-')[0];
+    const isCustomRoleSelection = activeCustomOnlyRoles.some((r) => r.id === userRole);
+    const baselineRole: UserRole = isCustomRoleSelection ? 'staff' : userRole;
     setIsSavingUserEdit(true);
     try {
       const result = await createStaffAccountRemote({
@@ -420,37 +619,67 @@ export default function UsersTab({
         name: fullName.trim(),
         loginId: loginIdClean,
         ...(emailClean ? { email: emailClean } : {}),
-        role: userRole,
+        role: baselineRole,
         initials: initials.trim().toUpperCase(),
         status: userStatus,
         ...(userPhone.trim() ? { phone: userPhone.trim() } : {}),
+        ...(departmentClean ? { department: departmentClean } : {}),
+        ...(hourlyRateValue !== undefined ? { hourlyRate: hourlyRateValue } : {}),
+        ...(notesClean ? { notes: notesClean } : {}),
         ...(customMrpAccess ? { permissions: ['mrp'] } : {}),
-        ...(hasExplicitPassword ? { initialPassword: loginPassword, mustChangePassword: true } : {}),
+        ...(hasExplicitPassword ? { initialPassword: loginPassword, mustChangePassword } : {}),
         idempotencyKey: createIdempotencyKeyRef.current,
       });
 
-      const createdUser = staffAccountSummaryToUser(result.user);
+      let createdUser = staffAccountSummaryToUser(result.user);
+      const partialFailures: StaffLifecyclePartialFailure[] = [...(result.partialFailures || [])];
+      let customRoleErrorMessage: string | null = null;
+
+      if (isCustomRoleSelection) {
+        try {
+          const assignRes = await assignUserRoleRemote({
+            userId: createdUser.id,
+            roleId: userRole,
+            ...(departmentClean ? { department: departmentClean } : {}),
+          });
+          createdUser = {
+            ...createdUser,
+            role: assignRes.roleId,
+            custom_role_id: assignRes.roleId,
+            custom_role_name: assignRes.roleName,
+            ...(assignRes.department ? { department: assignRes.department } : {}),
+          };
+          if (assignRes.partialFailures?.length) {
+            partialFailures.push(...assignRes.partialFailures);
+          }
+        } catch (assignErr) {
+          customRoleErrorMessage = formatStaffLifecycleError(assignErr, 'assign the selected custom role');
+        }
+      }
+
       if (onUserSyncedFromServer) {
         onUserSyncedFromServer(createdUser, true);
       }
 
-      const partialWarning = result.partialFailure
-        ? formatStaffLifecyclePartialFailures(result.partialFailures)
-        : null;
+      const partialWarning = formatStaffLifecyclePartialFailures(partialFailures);
+      const hasIssue = Boolean(partialWarning || customRoleErrorMessage);
       setResetFeedback({
         email: result.loginId || loginIdNormalized,
-        status: partialWarning ? 'error' : 'success',
-        message: partialWarning
-          ? `Created staff account "${createdUser.name}" (${result.loginId || loginIdNormalized}). ${partialWarning}`
-          : hasExplicitPassword
-            ? `Created staff account "${createdUser.name}" with Login ID "${result.loginId || loginIdNormalized}" and assigned password.`
-            : `Created staff account "${createdUser.name}" (Login ID: ${result.loginId || loginIdNormalized}).`,
+        status: hasIssue ? 'error' : 'success',
+        message: customRoleErrorMessage
+          ? `Created "${createdUser.name}" (${result.loginId || loginIdNormalized}) with baseline role "staff", but custom role assignment failed: ${customRoleErrorMessage}. Reassign the role from Edit User Authorization.`
+          : partialWarning
+            ? `Created staff account "${createdUser.name}" (${result.loginId || loginIdNormalized}). ${partialWarning}`
+            : hasExplicitPassword
+              ? `Created staff account "${createdUser.name}" with Login ID "${result.loginId || loginIdNormalized}"${createdUser.custom_role_name ? ` and role "${createdUser.custom_role_name}"` : ''} and assigned password.`
+              : `Created staff account "${createdUser.name}" (Login ID: ${result.loginId || loginIdNormalized})${createdUser.custom_role_name ? ` with role "${createdUser.custom_role_name}"` : ''}.`,
       });
-      if (!partialWarning) {
+      if (!hasIssue) {
         setTimeout(() => setResetFeedback(null), 5000);
       }
       createIdempotencyKeyRef.current = '';
       setLoginPassword('');
+      setMustChangePassword(true);
       setShowLoginPassword(false);
       setShowAddModal(false);
     } catch (createErr) {
@@ -555,10 +784,35 @@ export default function UsersTab({
       }
     }
 
+    const departmentClean = userDepartment.trim();
+    if (departmentClean.length > 64) {
+      setPasswordUpdateError('Department cannot exceed 64 characters.');
+      return;
+    }
+
+    const hourlyRateRaw = userHourlyRate.trim();
+    let nextHourlyRate: number | null = null;
+    if (hourlyRateRaw) {
+      const parsed = Number(hourlyRateRaw);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) {
+        setPasswordUpdateError('Hourly rate must be a valid number between 0 and 1,000,000.');
+        return;
+      }
+      nextHourlyRate = parsed;
+    }
+
+    const notesClean = userNotes.trim();
+    if (notesClean.length > 1000) {
+      setPasswordUpdateError('Notes cannot exceed 1,000 characters.');
+      return;
+    }
+
     if (hasExplicitNewPassword) {
-      if (loginPassword.length < 8 || loginPassword.length > 128 || !loginPassword.trim()) {
+      const policy = validateStaffPasswordPolicy(loginPassword);
+      if (!policy.valid) {
         setPasswordUpdateError(
-          'Login password must be between 8 and 128 characters and cannot be blank spaces.'
+          policy.error ||
+            'Password must be 8 to 128 characters with at least two character types (uppercase, lowercase, numbers, or symbols).'
         );
         return;
       }
@@ -586,16 +840,30 @@ export default function UsersTab({
     const nextPhone = userPhone.trim();
     const prevPhone = (editingUser.phone || '').trim();
     const phoneChanged = nextPhone !== prevPhone;
+    const prevDepartment = (editingUser.department || '').trim();
+    const departmentChanged = departmentClean !== prevDepartment;
+    const prevHourlyRate =
+      typeof editingUser.hourly_rate === 'number' && Number.isFinite(editingUser.hourly_rate)
+        ? editingUser.hourly_rate
+        : null;
+    const hourlyRateChanged = nextHourlyRate !== prevHourlyRate;
+    const prevNotes = (editingUser.notes || '').trim();
+    const notesChanged = notesClean !== prevNotes;
 
     const isCustomRoleSelection = activeCustomOnlyRoles.some((r) => r.id === userRole);
+    const customRoleAssigned = roleChanged && isCustomRoleSelection;
+    const builtInRoleChanged = roleChanged && !isCustomRoleSelection;
     const updatePayload: Parameters<typeof updateStaffAccountRemote>[0] = {
       userId: editingUser.id,
       ...(nameChanged ? { name: fullName.trim() } : {}),
       ...(loginIdChanged && loginIdClean ? { loginId: loginIdClean } : {}),
       ...(emailChanged ? { email: emailClean || null } : {}),
-      ...(roleChanged && !isCustomRoleSelection ? { role: userRole } : {}),
+      ...(builtInRoleChanged ? { role: userRole } : {}),
       ...(initialsChanged ? { initials: initials.trim().toUpperCase() } : {}),
       ...(phoneChanged ? { phone: nextPhone || null } : {}),
+      ...(departmentChanged ? { department: departmentClean || null } : {}),
+      ...(hourlyRateChanged ? { hourlyRate: nextHourlyRate } : {}),
+      ...(notesChanged ? { notes: notesClean || null } : {}),
       ...(permissionsChanged ? { permissions: nextPermissions } : {}),
     };
     const hasProfileChanges = Object.keys(updatePayload).length > 1;
@@ -615,6 +883,18 @@ export default function UsersTab({
           idempotencyKey: editIdempotencyKeyRef.current,
         });
         workingUser = staffAccountSummaryToUser(updateRes.user, workingUser);
+        if (builtInRoleChanged) {
+          workingUser = { ...workingUser, custom_role_id: '', custom_role_name: '' };
+        }
+        if (departmentChanged && !departmentClean) {
+          workingUser = { ...workingUser, department: undefined };
+        }
+        if (hourlyRateChanged && nextHourlyRate === null) {
+          workingUser = { ...workingUser, hourly_rate: undefined };
+        }
+        if (notesChanged && !notesClean) {
+          workingUser = { ...workingUser, notes: undefined };
+        }
         if (updateRes.partialFailures?.length) {
           partialFailures.push(...updateRes.partialFailures);
         }
@@ -622,18 +902,22 @@ export default function UsersTab({
       }
 
       // 1b. Assign custom role via dedicated RBAC backend callable
-      if (roleChanged && isCustomRoleSelection) {
+      if (customRoleAssigned) {
         const assignRes = await assignUserRoleRemote({
           userId: editingUser.id,
           roleId: userRole,
+          ...(departmentClean ? { department: departmentClean } : {}),
         });
         workingUser = {
           ...workingUser,
           role: assignRes.roleId,
           custom_role_id: assignRes.roleId,
           custom_role_name: assignRes.roleName,
-          ...(assignRes.department ? { department: assignRes.department } : {}),
+          ...(assignRes.department !== undefined ? { department: assignRes.department } : {}),
         };
+        if (assignRes.partialFailures?.length) {
+          partialFailures.push(...assignRes.partialFailures);
+        }
       }
 
       // 2. Status transitions strictly via dedicated deactivate / reactivate Stage 1 callables
@@ -672,6 +956,7 @@ export default function UsersTab({
             userId: workingUser.id,
             ...(loginIdNormalized ? { loginId: loginIdNormalized } : {}),
             newPassword: loginPassword,
+            mustChangePassword,
           });
           workingUser = {
             ...workingUser,
@@ -688,7 +973,7 @@ export default function UsersTab({
               ? `Updated Login ID "${pwRes.loginId || loginIdNormalized}" and password for ${workingUser.name} (existing UID preserved).`
               : `Configured Login ID "${pwRes.loginId || loginIdNormalized}" and password for ${workingUser.name}.`;
         } catch (passwordErr) {
-          if (onUserSyncedFromServer && (hasProfileChanges || statusChanged)) {
+          if (onUserSyncedFromServer && (hasProfileChanges || customRoleAssigned || statusChanged)) {
             onUserSyncedFromServer(workingUser, false);
           }
           setPasswordUpdateError(formatStaffPasswordUpdateError(passwordErr));
@@ -696,7 +981,10 @@ export default function UsersTab({
         }
       }
 
-      if (onUserSyncedFromServer && (hasProfileChanges || statusChanged || hasExplicitNewPassword)) {
+      if (
+        onUserSyncedFromServer &&
+        (hasProfileChanges || customRoleAssigned || statusChanged || hasExplicitNewPassword)
+      ) {
         onUserSyncedFromServer(workingUser, false);
       }
 
@@ -721,6 +1009,13 @@ export default function UsersTab({
           message: `Updated account status for ${workingUser.name} to ${userStatus}.`,
         });
         setTimeout(() => setResetFeedback(null), 5000);
+      } else if (customRoleAssigned) {
+        setResetFeedback({
+          email: loginIdNormalized || workingUser.email,
+          status: 'success',
+          message: `Assigned custom role "${workingUser.custom_role_name || workingUser.role}" to ${workingUser.name}.`,
+        });
+        setTimeout(() => setResetFeedback(null), 5000);
       } else if (loginIdChanged) {
         setResetFeedback({
           email: loginIdNormalized,
@@ -738,6 +1033,7 @@ export default function UsersTab({
       }
 
       setLoginPassword('');
+      setMustChangePassword(true);
       setShowLoginPassword(false);
       setEditingUser(null);
     } catch (updateErr) {
@@ -801,6 +1097,20 @@ export default function UsersTab({
               <span>Audit Logs ({auditLogs.length})</span>
             </button>
           </div>
+
+          <button
+            id="change-my-password-btn"
+            type="button"
+            onClick={() => {
+              setMyPasswordError(null);
+              setShowMyPasswordModal(true);
+            }}
+            className="flex items-center gap-1.5 bg-white hover:bg-stone-50 text-stone-700 font-bold py-2.5 px-3.5 rounded-xl border border-stone-200 shadow-xs transition text-xs cursor-pointer"
+            title="Change your own account password"
+          >
+            <KeyRound size={14} className="text-[#593622]" />
+            <span>My Password</span>
+          </button>
 
           {activeSubTab === 'users' && (
             <button
@@ -1015,14 +1325,21 @@ export default function UsersTab({
                                 </span>
                               </div>
                               {(user.password_configured || user.auth_uid || displayLoginId) && (
-                                <span
-                                  className={`text-[10px] font-medium flex items-center gap-1 ${
-                                    user.password_configured ? 'text-emerald-600' : 'text-amber-600'
-                                  }`}
-                                >
-                                  <KeyRound size={10} />{' '}
-                                  {user.password_configured ? 'Password Configured' : 'Password Not Set'}
-                                </span>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span
+                                    className={`text-[10px] font-medium flex items-center gap-1 ${
+                                      user.password_configured ? 'text-emerald-600' : 'text-amber-600'
+                                    }`}
+                                  >
+                                    <KeyRound size={10} />{' '}
+                                    {user.password_configured ? 'Password Configured' : 'Password Not Set'}
+                                  </span>
+                                  {user.must_change_password && (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 uppercase">
+                                      Change Required
+                                    </span>
+                                  )}
+                                </div>
                               )}
                             </div>
                           </div>
@@ -1049,31 +1366,43 @@ export default function UsersTab({
                         </td>
                         <td className="py-3.5 px-4">
                           <div className="flex flex-col items-start gap-1">
-                            <span
-                              className={`px-2 py-0.5 rounded text-[9px] font-black border uppercase tracking-wider ${
-                                user.role === 'admin' || user.role === 'super_admin'
-                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                  : user.role === 'manager'
-                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                  : user.role === 'wood_tab_manager'
-                                  ? 'bg-orange-50 text-orange-800 border-orange-200'
-                                  : user.role === 'cnc_workshop' || user.role === 'cnc_manager' || user.role === 'cnc_operator'
-                                  ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
-                                  : user.role === 'carpenter'
-                                  ? 'bg-amber-50 text-amber-800 border-amber-250'
-                                  : user.custom_role_id
-                                  ? 'bg-sky-50 text-sky-800 border-sky-200'
-                                  : 'bg-teal-50 text-teal-800 border-teal-200'
-                              }`}
-                            >
-                              {user.custom_role_name
-                                ? user.custom_role_name
-                                : user.role === 'cnc_workshop' || user.role === 'cnc_manager'
-                                ? 'CNC WORKSHOP'
-                                : user.role === 'cnc_operator'
-                                ? 'CNC OPERATOR'
-                                : getCustomRoleLabel(user.role, localRoles)}
-                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[9px] font-black border uppercase tracking-wider ${
+                                  user.role === 'admin' || user.role === 'super_admin'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : user.role === 'manager'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : user.role === 'wood_tab_manager'
+                                    ? 'bg-orange-50 text-orange-800 border-orange-200'
+                                    : user.role === 'cnc_workshop' || user.role === 'cnc_manager' || user.role === 'cnc_operator'
+                                    ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
+                                    : user.role === 'carpenter'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-250'
+                                    : user.custom_role_id
+                                    ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                    : 'bg-teal-50 text-teal-800 border-teal-200'
+                                }`}
+                              >
+                                {user.custom_role_name
+                                  ? user.custom_role_name
+                                  : user.role === 'cnc_workshop' || user.role === 'cnc_manager'
+                                  ? 'CNC WORKSHOP'
+                                  : user.role === 'cnc_operator'
+                                  ? 'CNC OPERATOR'
+                                  : getCustomRoleLabel(user.role, localRoles)}
+                              </span>
+                              {user.custom_role_id && (
+                                <span className="px-1.5 py-0.5 rounded text-[8px] font-bold uppercase tracking-wider bg-sky-50 text-sky-700 border border-sky-200">
+                                  Custom
+                                </span>
+                              )}
+                              {Array.isArray(user.permissions) && user.permissions.includes('mrp') && (
+                                <span className="px-1.5 py-0.5 rounded text-[8px] font-mono font-bold uppercase bg-amber-50 text-amber-800 border border-amber-200">
+                                  mrp
+                                </span>
+                              )}
+                            </div>
                             {user.department && (
                               <span className="text-[10px] text-stone-500 font-medium">
                                 {user.department}
@@ -1130,6 +1459,52 @@ export default function UsersTab({
                               >
                                 <Lock size={10} /> Protected
                               </span>
+                            )}
+
+                            {/* Quick Activate / Deactivate */}
+                            {canManageRow && !isSelf && (
+                              confirmToggleStatusId === user.id ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={togglingUserId === user.id}
+                                    onClick={() => handleQuickToggleStatus(user)}
+                                    className={`${
+                                      status === 'ACTIVE'
+                                        ? 'bg-stone-700 hover:bg-stone-800'
+                                        : 'bg-emerald-600 hover:bg-emerald-700'
+                                    } disabled:opacity-60 text-white font-mono px-2 py-1 text-[9px] font-black rounded uppercase shadow-sm cursor-pointer transition whitespace-nowrap`}
+                                  >
+                                    {togglingUserId === user.id
+                                      ? '...'
+                                      : status === 'ACTIVE'
+                                      ? 'Deactivate'
+                                      : 'Activate'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={togglingUserId === user.id}
+                                    onClick={() => setConfirmToggleStatusId(null)}
+                                    className="bg-stone-100 hover:bg-stone-200 text-stone-600 px-2 py-1 text-[9px] font-bold rounded uppercase cursor-pointer transition whitespace-nowrap"
+                                  >
+                                    No
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={togglingUserId === user.id}
+                                  onClick={() => setConfirmToggleStatusId(user.id)}
+                                  className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 ${
+                                    status === 'ACTIVE'
+                                      ? 'bg-stone-100 hover:bg-stone-700 hover:text-white text-stone-600'
+                                      : 'bg-emerald-50 hover:bg-emerald-600 hover:text-white text-emerald-700'
+                                  }`}
+                                  title={status === 'ACTIVE' ? 'Deactivate Account & Revoke Sessions' : 'Reactivate Account'}
+                                >
+                                  <Power size={12} strokeWidth={2.5} />
+                                </button>
+                              )
                             )}
 
                             {/* Revoke Sessions & Re-Sync Claims */}
@@ -1396,7 +1771,7 @@ export default function UsersTab({
                     <option value="polish_person">Polish Person</option>
                     <option value="qc_staff">QC Staff</option>
                     <option value="staff">Staff</option>
-                    {editingUser && activeCustomOnlyRoles.length > 0 && (
+                    {activeCustomOnlyRoles.length > 0 && (
                       <optgroup label="Custom Roles">
                         {activeCustomOnlyRoles.map((r) => (
                           <option key={r.id} value={r.id}>
@@ -1443,14 +1818,53 @@ export default function UsersTab({
                 )}
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Phone Number (Optional)</label>
+                  <input
+                    type="tel"
+                    value={userPhone}
+                    onChange={(e) => setUserPhone(e.target.value)}
+                    placeholder="9876543210"
+                    className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Department (Optional)</label>
+                  <input
+                    type="text"
+                    maxLength={64}
+                    value={userDepartment}
+                    onChange={(e) => setUserDepartment(e.target.value)}
+                    placeholder="e.g. Production"
+                    className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
+                  />
+                </div>
+              </div>
+
               <div>
-                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Phone Number (Optional)</label>
+                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Hourly Rate (Optional)</label>
                 <input
-                  type="tel"
-                  value={userPhone}
-                  onChange={(e) => setUserPhone(e.target.value)}
-                  placeholder="9876543210"
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  step="any"
+                  value={userHourlyRate}
+                  onChange={(e) => setUserHourlyRate(e.target.value)}
+                  placeholder="e.g. 250"
                   className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1 font-sans">Admin Notes (Optional)</label>
+                <textarea
+                  rows={2}
+                  maxLength={1000}
+                  value={userNotes}
+                  onChange={(e) => setUserNotes(e.target.value)}
+                  placeholder="Shift info, workstation notes, or remarks..."
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-medium resize-none"
                 />
               </div>
 
@@ -1561,7 +1975,7 @@ export default function UsersTab({
                         placeholder={
                           editingUser
                             ? 'Leave blank to keep existing password'
-                            : 'Min. 8 chars (or set later)'
+                            : '8–128 chars, 2+ char types (or set later)'
                         }
                         className="w-full pl-8 pr-9 py-2 bg-white border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold text-xs"
                       />
@@ -1577,9 +1991,20 @@ export default function UsersTab({
                     </div>
                     <p className="text-[10px] text-stone-500 leading-snug">
                       {editingUser
-                        ? 'Enter a new password (min. 8 characters) to assign or reset credentials while preserving the user UID. Leave blank to keep existing password.'
-                        : 'Set an initial password (min. 8 characters) now, or assign it anytime from Edit User Authorization.'}
+                        ? '8–128 characters with at least two character types (uppercase, lowercase, numbers, or symbols). Leave blank to keep existing password.'
+                        : '8–128 characters with at least two character types (uppercase, lowercase, numbers, or symbols), or assign later from Edit User Authorization.'}
                     </p>
+                    {loginPassword.length > 0 && (
+                      <label className="flex items-center gap-2 pt-1 cursor-pointer select-none text-[11px] font-semibold text-stone-700">
+                        <input
+                          type="checkbox"
+                          checked={mustChangePassword}
+                          onChange={(e) => setMustChangePassword(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-stone-300 text-[#593622] focus:ring-[#593622] cursor-pointer"
+                        />
+                        <span>Require password change on next login</span>
+                      </label>
+                    )}
                   </div>
                 )}
 
@@ -1614,6 +2039,123 @@ export default function UsersTab({
                   className="bg-[#593622] hover:bg-[#402414] text-white font-bold px-4 py-2 rounded-xl shadow-sm cursor-pointer disabled:opacity-60"
                 >
                   {isSavingUserEdit ? 'Saving...' : editingUser ? 'Save Settings' : 'Create Account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Self-Service Password Change Modal */}
+      {showMyPasswordModal && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-stone-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-stone-100 pb-2">
+              <strong className="text-stone-900 text-sm font-black font-display uppercase tracking-tight flex items-center gap-1.5">
+                <KeyRound size={15} className="text-[#593622]" />
+                <span>Change My Password</span>
+              </strong>
+              <button
+                type="button"
+                disabled={isChangingMyPassword}
+                onClick={resetMyPasswordModal}
+                className="text-stone-400 hover:text-stone-600"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form onSubmit={handleChangeMyPassword} className="space-y-3 text-xs font-sans">
+              <div>
+                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1">
+                  Current Password *
+                </label>
+                <input
+                  type={showMyPasswords ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={myCurrentPassword}
+                  onChange={(e) => {
+                    setMyCurrentPassword(e.target.value);
+                    if (myPasswordError) setMyPasswordError(null);
+                  }}
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1">
+                  New Password *
+                </label>
+                <input
+                  type={showMyPasswords ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  value={myNewPassword}
+                  onChange={(e) => {
+                    setMyNewPassword(e.target.value);
+                    if (myPasswordError) setMyPasswordError(null);
+                  }}
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-stone-600 tracking-wider uppercase mb-1">
+                  Confirm New Password *
+                </label>
+                <input
+                  type={showMyPasswords ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  value={myConfirmPassword}
+                  onChange={(e) => {
+                    setMyConfirmPassword(e.target.value);
+                    if (myPasswordError) setMyPasswordError(null);
+                  }}
+                  className="w-full px-3 py-2 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-semibold"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 cursor-pointer select-none text-[11px] font-semibold text-stone-600">
+                <input
+                  type="checkbox"
+                  checked={showMyPasswords}
+                  onChange={(e) => setShowMyPasswords(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-stone-300 text-[#593622] focus:ring-[#593622] cursor-pointer"
+                />
+                <span>Show passwords</span>
+              </label>
+
+              <p className="text-[10px] text-stone-500 leading-snug">
+                Use 8–128 characters with at least two character types (uppercase, lowercase, numbers, or symbols).
+              </p>
+
+              {myPasswordError && (
+                <p className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                  {myPasswordError}
+                </p>
+              )}
+
+              <div className="flex gap-2 justify-end pt-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  disabled={isChangingMyPassword}
+                  onClick={resetMyPasswordModal}
+                  className="px-4 py-2 rounded-xl border text-stone-500 font-bold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isChangingMyPassword}
+                  className="bg-[#593622] hover:bg-[#402414] text-white font-bold px-4 py-2 rounded-xl shadow-sm cursor-pointer disabled:opacity-60"
+                >
+                  {isChangingMyPassword ? 'Updating...' : 'Update Password'}
                 </button>
               </div>
             </form>

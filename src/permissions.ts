@@ -5,6 +5,7 @@
 
 import { TrashEntityType, TrashModule, UserRole } from './types';
 import {
+  TAB_TO_RBAC_MODULE,
   canUserAccessModuleViaRole,
   getCustomRoleDefaultTab,
   getCustomRoleLabel,
@@ -274,15 +275,45 @@ export function isUserAuthorized(
     }
   }
 
+  // Explicit custom role assignment takes precedence over legacy ROLE_PERMISSIONS and fails closed if deleted/inactive
+  const explicitCustomRoleId =
+    typeof user?.custom_role_id === 'string' ? user.custom_role_id.trim() : '';
+  if (explicitCustomRoleId) {
+    const customRoleDef = resolveRoleDefinition(explicitCustomRoleId, customRoles);
+    if (!customRoleDef || customRoleDef.isActive === false) {
+      return false;
+    }
+    return canUserAccessModuleViaRole(user, permission, customRoles);
+  }
+
+  // Respect explicit Firestore overrides for built-in roles (identified by updatedAt/updatedBy from server)
+  const effectiveRoleId = user?.role ? String(user.role).trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+  const canonicalRoleId =
+    effectiveRoleId === 'cnc_manager'
+      ? 'cnc_workshop'
+      : effectiveRoleId === 'operator'
+        ? 'cnc_operator'
+        : effectiveRoleId;
+  if (canonicalRoleId && Array.isArray(customRoles)) {
+    const overrideDef = customRoles.find(
+      (r) =>
+        r &&
+        (r.id === canonicalRoleId || r.slug === canonicalRoleId) &&
+        Boolean(r.updatedAt || r.updatedBy)
+    );
+    if (overrideDef && permission in TAB_TO_RBAC_MODULE) {
+      return canUserAccessModuleViaRole(user, permission, customRoles);
+    }
+  }
+
   if (hasPermission(user?.role, permission)) return true;
 
-  // Custom role matrix fallback via src/rbac.ts (only for custom roles or 'staff', never expands legacy ROLE_PERMISSIONS)
-  const effectiveRoleId = user?.custom_role_id || user?.role;
-  const legacyKey = normalizeRoleKey(effectiveRoleId);
+  // Custom role matrix fallback via src/rbac.ts (only for custom roles or 'staff', never expands unknown roles)
+  const legacyKey = normalizeRoleKey(user?.role);
   if (
-    effectiveRoleId &&
+    user?.role &&
     !ROLE_PERMISSIONS[legacyKey] &&
-    resolveRoleDefinition(effectiveRoleId, customRoles)
+    resolveRoleDefinition(user.role, customRoles)
   ) {
     return canUserAccessModuleViaRole(user, permission, customRoles);
   }
@@ -408,7 +439,7 @@ export function getDefaultTabForRole(
   if (customRoles?.length) {
     return getCustomRoleDefaultTab(role, customRoles);
   }
-  return 'dashboard';
+  return 'profile';
 }
 
 /**

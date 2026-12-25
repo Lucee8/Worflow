@@ -202,8 +202,18 @@ export async function executeSoftDeleteCRMQuotation(
     }
     const userData = userSnap.data() || {};
     const userStatus = String(userData.status || (userData.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
-    if (userStatus !== 'ACTIVE' || userData.is_active === false) {
-      throw new ServerSoftDeleteError('permission-denied', 'Staff account is inactive or suspended.');
+    if (
+      userData.deleted === true ||
+      userData.is_deleted === true ||
+      userStatus !== 'ACTIVE' ||
+      userData.is_active === false
+    ) {
+      throw new ServerSoftDeleteError(
+        'permission-denied',
+        userData.deleted === true || userData.is_deleted === true
+          ? 'Staff account has been deleted.'
+          : 'Staff account is inactive or suspended.'
+      );
     }
     const userAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
     if (userAuthUid && userAuthUid !== auth.uid) {
@@ -243,8 +253,17 @@ export async function executeSoftDeleteCRMQuotation(
       throw new ServerSoftDeleteError('permission-denied', 'Role mismatch between auth map and staff profile.');
     }
 
+    const assignmentSnap = await deps.db.doc(`userRoleAssignments/${mapUserId}`).get();
+    const assignmentRoleRaw = assignmentSnap.exists ? assignmentSnap.data()?.roleId : undefined;
+    const assignmentRole =
+      typeof assignmentRoleRaw === 'string' ? assignmentRoleRaw.trim().toLowerCase() : '';
+    const userCustomRole =
+      typeof userData.custom_role_id === 'string' ? userData.custom_role_id.trim().toLowerCase() : '';
+
     resolvedUserId = mapUserId;
-    resolvedRole = isVerifiedOwnerCaller ? 'super_admin' : userRole || mapRole;
+    resolvedRole = isVerifiedOwnerCaller
+      ? 'super_admin'
+      : assignmentRole || userCustomRole || userRole || mapRole;
     resolvedName =
       (typeof userData.name === 'string' && userData.name.trim()) ||
       (typeof mapData.name === 'string' && mapData.name.trim()) ||
@@ -259,12 +278,30 @@ export async function executeSoftDeleteCRMQuotation(
     throw new ServerSoftDeleteError('permission-denied', 'User is not registered in auth mapping.');
   }
 
-  // Strictly permit manager, admin, super_admin (and owner resolved above)
-  if (!['manager', 'admin', 'super_admin'].includes(resolvedRole)) {
-    throw new ServerSoftDeleteError(
-      'permission-denied',
-      `Permission Denied: Role '${resolvedRole || 'unknown'}' is not authorized to soft-delete CRM quotations.`
-    );
+  // Strictly permit super_admin, or roles authorized via RBAC roles/{roleId} (quotations:delete)
+  // while preserving built-in admin & manager when no overriding role document denies it.
+  if (resolvedRole !== 'super_admin') {
+    let authorized = false;
+    const roleSnap = resolvedRole && VALID_DOC_ID_RE.test(resolvedRole)
+      ? await deps.db.doc(`roles/${resolvedRole}`).get()
+      : null;
+
+    if (roleSnap?.exists) {
+      const roleData = roleSnap.data() || {};
+      const isActiveRole = roleData.isActive !== false;
+      const perms = (roleData.permissions || {}) as Record<string, unknown>;
+      const quoteActions = Array.isArray(perms.quotations) ? perms.quotations : [];
+      authorized = isActiveRole && quoteActions.includes('delete');
+    } else {
+      authorized = ['manager', 'admin', 'super_admin'].includes(resolvedRole);
+    }
+
+    if (!authorized) {
+      throw new ServerSoftDeleteError(
+        'permission-denied',
+        `Permission Denied: Role '${resolvedRole || 'unknown'}' is not authorized to soft-delete CRM quotations.`
+      );
+    }
   }
 
   // 4. Atomic Transaction: Read Quotation -> Write Recently Deleted (+ chunks) -> Write Activity Timeline -> Delete Original

@@ -21,6 +21,7 @@ import {
   X,
   UserPlus,
   Check,
+  Trash2,
 } from 'lucide-react';
 import type { User } from '../types';
 import {
@@ -42,6 +43,7 @@ import { isProtectedSuperAdminTarget, isSuperAdminUser } from '../permissions';
 import {
   assignUserRoleRemote,
   createCustomRoleRemote,
+  deleteCustomRoleRemote,
   duplicateCustomRoleRemote,
   formatStaffLifecycleError,
   listRolesAndAssignmentsRemote,
@@ -134,6 +136,10 @@ export default function RoleManagementPanel({
   const [assignUserId, setAssignUserId] = React.useState('');
   const [assignReason, setAssignReason] = React.useState('');
   const [assigning, setAssigning] = React.useState(false);
+
+  // Confirm Delete Custom Role Modal
+  const [deleteRoleTarget, setDeleteRoleTarget] = React.useState<CustomRoleDefinition | null>(null);
+  const [deleting, setDeleting] = React.useState(false);
 
   const refreshFromServer = React.useCallback(async () => {
     setLoading(true);
@@ -277,7 +283,7 @@ export default function RoleManagementPanel({
           slug: roleSlug.trim() || undefined,
           description: roleDescription.trim(),
           scope: roleScope,
-          department: roleScope === 'department' ? roleDepartment.trim() : undefined,
+          department: roleDepartment.trim() || undefined,
           permissions: roleMatrix,
         });
         setFeedback({
@@ -290,7 +296,7 @@ export default function RoleManagementPanel({
           name: roleName.trim(),
           description: roleDescription.trim(),
           scope: roleScope,
-          department: roleScope === 'department' ? roleDepartment.trim() : undefined,
+          department: roleDepartment.trim(),
           permissions: roleMatrix,
         });
         setFeedback({
@@ -341,6 +347,28 @@ export default function RoleManagementPanel({
         type: 'error',
         message: formatStaffLifecycleError(err, `change status for role "${role.name}"`),
       });
+    }
+  };
+
+  const handleConfirmDeleteRole = async () => {
+    if (!deleteRoleTarget) return;
+    setDeleting(true);
+    try {
+      const res = await deleteCustomRoleRemote({ roleId: deleteRoleTarget.id });
+      setFeedback({
+        type: 'success',
+        message: `Deleted custom role "${res.roleName}".`,
+      });
+      setDeleteRoleTarget(null);
+      await refreshFromServer();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: formatStaffLifecycleError(err, `delete role "${deleteRoleTarget.name}"`),
+      });
+      setDeleteRoleTarget(null);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -501,6 +529,10 @@ export default function RoleManagementPanel({
           const canEditRole =
             role.id !== 'super_admin' && (role.id !== 'admin' || isSuperAdmin);
           const canDeactivate = !role.isProtected && !role.isSystem;
+          const canDeleteRole =
+            !role.isProtected &&
+            !role.isSystem &&
+            isPermissionWithinActorAuthority(currentUser, 'role_management', 'delete', effectiveRoles);
 
           return (
             <div
@@ -584,6 +616,16 @@ export default function RoleManagementPanel({
                         ) : (
                           <CheckCircle2 className="w-3.5 h-3.5" />
                         )}
+                      </button>
+                    )}
+                    {canDeleteRole && (
+                      <button
+                        type="button"
+                        title="Delete custom role"
+                        onClick={() => setDeleteRoleTarget(role)}
+                        className="p-1.5 rounded-lg text-stone-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
@@ -729,18 +771,18 @@ export default function RoleManagementPanel({
                         <option value="department">Department Records Only</option>
                       </select>
                     </div>
-                    {roleScope === 'department' && (
-                      <div>
-                        <label className="block text-xs font-semibold text-stone-700 mb-1">Department Name</label>
-                        <input
-                          type="text"
-                          value={roleDepartment}
-                          onChange={(e) => setRoleDepartment(e.target.value)}
-                          placeholder="e.g., CNC Workshop, Accounts, Dispatch"
-                          className="w-full px-3 py-2 text-xs border border-stone-200 rounded-xl"
-                        />
-                      </div>
-                    )}
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        Department <span className="font-normal text-stone-400">(optional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={roleDepartment}
+                        onChange={(e) => setRoleDepartment(e.target.value)}
+                        placeholder="e.g., CNC Workshop, Accounts, Dispatch"
+                        className="w-full px-3 py-2 text-xs border border-stone-200 rounded-xl"
+                      />
+                    </div>
                   </>
                 )}
               </div>
@@ -918,6 +960,64 @@ export default function RoleManagementPanel({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Custom Role Modal */}
+      {deleteRoleTarget && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-stone-200 w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-xl bg-red-50 text-red-700 shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-stone-900">Delete Custom Role</h3>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    Permanently delete <strong>{deleteRoleTarget.name}</strong> ({deleteRoleTarget.slug}).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteRoleTarget(null)}
+                className="p-1 rounded-lg text-stone-500 hover:bg-stone-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {(deleteRoleTarget.assignedUserCount ?? deleteRoleTarget.assignedUsers?.length ?? 0) > 0 ? (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900">
+                This role still has{' '}
+                <strong>
+                  {deleteRoleTarget.assignedUserCount ?? deleteRoleTarget.assignedUsers?.length ?? 0}
+                </strong>{' '}
+                assigned user(s). Reassign all users to another role before deleting.
+              </div>
+            ) : (
+              <p className="text-xs text-stone-600 leading-relaxed">
+                No users are currently assigned to this role. This action cannot be undone and will be recorded in the audit log.
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeleteRoleTarget(null)}
+                className="px-3.5 py-2 text-xs font-semibold rounded-xl border border-stone-200 text-stone-700 hover:bg-stone-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting || (deleteRoleTarget.assignedUserCount ?? deleteRoleTarget.assignedUsers?.length ?? 0) > 0}
+                onClick={() => void handleConfirmDeleteRole()}
+                className="px-3.5 py-2 text-xs font-semibold rounded-xl bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+              >
+                {deleting ? 'Deleting...' : 'Delete Role'}
+              </button>
+            </div>
           </div>
         </div>
       )}

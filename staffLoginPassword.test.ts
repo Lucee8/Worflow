@@ -27,6 +27,7 @@ import {
   AUTH_RATE_LIMIT_CONFIG,
   hashRateLimitKey,
   isValidScryptCredential,
+  validatePasswordPolicy,
   verifyPasswordScrypt,
 } from './functions/src/passwordCredentials';
 import { executeSoftDeleteCRMQuotation, type ServerFirestoreLike } from './functions/src/softDeleteCRMQuotation';
@@ -38,10 +39,13 @@ import { isVerifiedHardwareSuperAdminBinding } from './src/components/hardwarePe
 import { isSuperAdminUser } from './src/permissions';
 import { executeRevokeStaffSessions } from './functions/src/staffAccountOps';
 import {
+  formatChangePasswordError,
   formatStaffLifecyclePartialFailures,
   formatStaffPasswordUpdateError,
   formatUserIdSignInError,
+  validateStaffPasswordPolicy,
 } from './src/db/staffAuthService';
+import { resolvePersistedStaffSession } from './src/db/authSessionHelpers';
 import {
   getDisplayContactEmail,
   getDisplayLoginId,
@@ -1471,3 +1475,156 @@ test('setStaffLoginPassword reports recoverable partial failures after Firestore
   });
   assert.equal(baseAuth.createCalls.length, 0);
 });
+
+test('Stage 2: Custom-role users receive all 5 claims including staffCustomRoleId, preserved across password change and cleared on built-in role switch', async () => {
+  const { docs, fakeAuth, deps, getNowMs } = buildBaseEnv();
+  const capturedTokenClaims: Record<string, unknown>[] = [];
+  const wrappedLoginAuth: LoginAuthAdminLike = {
+    ...fakeAuth.loginAuth,
+    async createCustomToken(uid, developerClaims) {
+      capturedTokenClaims.push({ ...(developerClaims || {}) });
+      return fakeAuth.loginAuth.createCustomToken(uid, developerClaims);
+    },
+  };
+  const loginDeps: AuthenticateWithLoginIdDeps = {
+    db: deps.db,
+    auth: wrappedLoginAuth,
+    nowMs: getNowMs,
+  };
+
+  await deps.db.doc('users/user_custom_acct').set({
+    id: 'user_custom_acct',
+    name: 'Priya Accounts',
+    login_id: 'priya.accounts',
+    login_id_normalized: 'priya.accounts',
+    email: toInternalStaffAuthEmail('priya.accounts'),
+    role: 'accounts_exec',
+    custom_role_id: 'accounts_exec',
+    custom_role_name: 'Accounts Executive',
+    initials: 'PA',
+    status: 'ACTIVE',
+    is_active: true,
+    password_configured: false,
+  });
+
+  const prov = await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    {
+      userId: 'user_custom_acct',
+      loginId: 'priya.accounts',
+      newPassword: 'Accounts#2026!',
+      mustChangePassword: true,
+    },
+    deps
+  );
+
+  // 1. Login mints custom token with all 5 required claims
+  const loginRes = await executeAuthenticateWithLoginId(
+    { loginId: 'priya.accounts', password: 'Accounts#2026!' },
+    loginDeps
+  );
+  assert.equal(loginRes.ok, true);
+  assert.equal(loginRes.mustChangePassword, true);
+  const minted = capturedTokenClaims[capturedTokenClaims.length - 1];
+  assert.equal(minted.authMethod, 'uid_password');
+  assert.equal(minted.bhisezStaff, true);
+  assert.equal(minted.staffActive, true);
+  assert.equal(minted.staffUserId, 'user_custom_acct');
+  assert.equal(minted.staffCustomRoleId, 'accounts_exec');
+
+  // userAuthMap synchronized with canonical snake_case custom_role_id
+  const mapDoc = docs.get(`userAuthMap/${prov.uid}`)!;
+  assert.equal(mapDoc.custom_role_id, 'accounts_exec');
+  assert.equal(typeof mapDoc.updated_at, 'string');
+  assert.equal('updatedAt' in mapDoc, false);
+
+  // 2. changeOwnPassword preserves staffCustomRoleId and revokes sessions
+  const revokesBefore = fakeAuth.revokedUids.length;
+  const changed = await executeChangeOwnPassword(
+    { uid: prov.uid },
+    { currentPassword: 'Accounts#2026!', newPassword: 'AccountsNew#2027!' },
+    { db: deps.db, auth: fakeAuth.auth, nowMs: getNowMs }
+  );
+  assert.equal(changed.mustChangePassword, false);
+  assert.equal(changed.sessionsRevoked, true);
+  assert.equal(fakeAuth.revokedUids.length, revokesBefore + 1);
+  assert.equal(fakeAuth.byUid.get(prov.uid)?.customClaims?.staffCustomRoleId, 'accounts_exec');
+
+  // 3. Reassigning to a built-in role clears custom_role_id and staffCustomRoleId
+  await executeSetStaffLoginPassword(
+    { uid: 'uid_super_1', token: { email: 'super@gmail.com', email_verified: true } },
+    { userId: 'user_custom_acct', role: 'staff' },
+    deps
+  );
+  assert.equal(docs.get('users/user_custom_acct')?.role, 'staff');
+  assert.equal(docs.get('users/user_custom_acct')?.custom_role_id, '');
+  assert.equal(docs.get(`userAuthMap/${prov.uid}`)?.custom_role_id, '');
+  assert.equal(fakeAuth.byUid.get(prov.uid)?.customClaims?.staffCustomRoleId, null);
+
+  // 4. Soft-deleted accounts are rejected on login
+  await deps.db.doc('users/user_custom_acct').update({ deleted: true });
+  await assert.rejects(
+    executeAuthenticateWithLoginId(
+      { loginId: 'priya.accounts', password: 'AccountsNew#2027!' },
+      loginDeps
+    ),
+    (err: unknown) => err instanceof ServerLoginAuthError && err.code === 'permission-denied'
+  );
+});
+
+test('Stage 2: Session restoration rejects staffActive=false custom claims and password policy matches backend', async () => {
+  const outcome = await resolvePersistedStaffSession(
+    {
+      uid: 'uid_revoked',
+      email: 'revoked@staff.bhisez.internal',
+      getIdTokenResult: async () => ({
+        claims: { bhisezStaff: true, staffActive: false, staffUserId: 'user_revoked' },
+      }),
+    },
+    {
+      resolveFromRemote: async () => {
+        throw new Error('Should not query remote when token claim is inactive');
+      },
+      isInvalidSessionError: () => false,
+      isTransientError: () => false,
+      readCachedHint: () => null,
+      isOnline: true,
+    }
+  );
+  assert.equal(outcome.status, 'unauthenticated');
+  assert.equal(outcome.shouldSignOut, true);
+
+  // Password policy parity across frontend & backend
+  const samples = [
+    'short1!',
+    '        ',
+    'abcdefghij',
+    '1234567890',
+    'ABCDEFGH',
+    'ValidPass1',
+    'Valid!pass',
+    `A1${'x'.repeat(130)}`,
+  ];
+  for (const sample of samples) {
+    assert.equal(
+      validateStaffPasswordPolicy(sample).valid,
+      validatePasswordPolicy(sample).valid,
+      `Mismatch for password sample length=${sample.length}`
+    );
+  }
+
+  // Error formatters never leak internal paths and state exact password rules
+  assert.match(
+    formatStaffPasswordUpdateError({ code: 'functions/invalid-argument', message: 'Invalid password' }),
+    /two character types/i
+  );
+  assert.match(
+    formatUserIdSignInError({ code: 'auth/service-unavailable', message: 'down' }).message,
+    /unavailable/i
+  );
+  assert.equal(
+    formatChangePasswordError({ code: 'functions/permission-denied', message: 'Current password is incorrect.' }),
+    'Current password is incorrect.'
+  );
+});
+

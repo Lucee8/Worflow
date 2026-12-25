@@ -2396,6 +2396,7 @@ export async function syncUserAuthMapToFirebase(authUid: string, user: User): Pr
     ...(normalizedLoginId ? { login_id: normalizedLoginId } : {}),
     name: user.name,
     role: user.role,
+    ...(typeof user.custom_role_id === 'string' ? { custom_role_id: user.custom_role_id } : {}),
     status,
     updated_at: new Date().toISOString(),
   });

@@ -1,26 +1,328 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    // CNC Workshop program files (.dxf and .nc) stored per job
-    // Only authenticated users (Admin, Manager, CNC Operator) are allowed to read and write
-    match /cnc-programs/{allPaths=**} {
-      allow read, write: if request.auth != null;
+    // 1. Identity, Active-Account & RBAC Helpers (mirrors firestore.rules + /roles/{roleId})
+    function isSignedIn() {
+      return request.auth != null;
     }
 
-    // CNC Workshop job images (JPG, JPEG, PNG, WEBP) stored separately from CNC program files
-    match /cnc-job-images/{allPaths=**} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwnerEmailValue(val) {
+      return val is string && val.lower() == 'luceecode@gmail.com';
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn()
+        && ('email' in request.auth.token)
+        && request.auth.token.email != null
+        && request.auth.token.get('email_verified', false) == true
+        && isOwnerEmailValue(request.auth.token.email);
+    }
+
+    function isTokenActive() {
+      return request.auth.token.get('staffActive', true) != false;
+    }
+
+    function authMapPath() {
+      return /databases/(default)/documents/userAuthMap/$(request.auth.uid);
+    }
+
+    function hasAuthMap() {
+      return isSignedIn() && firestore.exists(authMapPath());
+    }
+
+    function authMap() {
+      return firestore.get(authMapPath()).data;
+    }
+
+    function userDocPath(userId) {
+      return /databases/(default)/documents/users/$(userId);
+    }
+
+    function hasUserDoc(userId) {
+      return isValidId(userId) && firestore.exists(userDocPath(userId));
+    }
+
+    function userDoc(userId) {
+      return firestore.get(userDocPath(userId)).data;
+    }
+
+    function roleDocPath(roleId) {
+      return /databases/(default)/documents/roles/$(roleId);
+    }
+
+    function cncJobPath(jobId) {
+      return /databases/(default)/documents/cncJobs/$(jobId);
+    }
+
+    function hasOwnerUidPasswordClaims() {
+      return isSignedIn()
+        && request.auth.token.get('authMethod', '') == 'uid_password'
+        && request.auth.token.get('staffUserId', '') == 'user_lucee_gmail'
+        && request.auth.token.get('bhisezStaff', false) == true
+        && request.auth.token.get('staffActive', false) == true;
+    }
+
+    function isOwnerUidPasswordForDocs(m, u) {
+      return hasOwnerUidPasswordClaims()
+        && m.get('status', '') == 'ACTIVE'
+        && m.get('auth_uid', '') == request.auth.uid
+        && m.get('userId', '') == 'user_lucee_gmail'
+        && (!('email' in m) || isOwnerEmailValue(m.email))
+        && u.get('id', '') == 'user_lucee_gmail'
+        && u.get('auth_uid', '') == request.auth.uid
+        && isOwnerEmailValue(u.get('email', ''))
+        && u.get('status', '') == 'ACTIVE'
+        && u.get('is_active', true) == true
+        && u.get('deleted', false) != true
+        && u.get('is_deleted', false) != true;
+    }
+
+    function isActiveUserPair(m, u) {
+      return m.get('status', '') == 'ACTIVE'
+        && m.get('auth_uid', '') == request.auth.uid
+        && u.get('status', '') == 'ACTIVE'
+        && u.get('is_active', true) == true
+        && u.get('deleted', false) != true
+        && u.get('is_deleted', false) != true
+        && (u.get('auth_uid', '') == '' || u.get('auth_uid', '') == request.auth.uid);
+    }
+
+    function isBuiltInRole(roleVal) {
+      return roleVal in [
+        'super_admin', 'admin', 'manager', 'staff', 'wood_tab_manager',
+        'cnc_workshop', 'cnc_manager', 'cnc_operator', 'operator',
+        'carpenter', 'polish_person', 'qc_staff'
+      ];
+    }
+
+    function effectiveCustomRoleId(m, u) {
+      return m.get('custom_role_id', '') != ''
+        ? m.custom_role_id
+        : (
+          u.get('custom_role_id', '') != ''
+            ? u.custom_role_id
+            : (!isBuiltInRole(u.get('role', '')) ? u.get('role', '') : '')
+        );
+    }
+
+    function customRoleHasCncAction(roleId, action) {
+      return isValidId(roleId)
+        && firestore.exists(roleDocPath(roleId))
+        && firestore.get(roleDocPath(roleId)).data.get('isActive', false) == true
+        && action in firestore.get(roleDocPath(roleId)).data.get('permissions', {}).get('cnc_workshop', []);
+    }
+
+    function isCNCManagerForPair(m, u) {
+      let customId = effectiveCustomRoleId(m, u);
+      return isActiveUserPair(m, u)
         && (
-          request.resource == null
+          isOwnerUidPasswordForDocs(m, u)
           || (
-            request.resource.size <= 15 * 1024 * 1024
-            && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+            customId == ''
+            && m.get('role', '') in ['super_admin', 'admin', 'cnc_workshop', 'cnc_manager']
+            && u.get('role', '') in ['super_admin', 'admin', 'cnc_workshop', 'cnc_manager']
+          )
+          || (customId != '' && customRoleHasCncAction(customId, 'manage'))
+        );
+    }
+
+    function isCNCManager() {
+      return isBootstrapAdmin()
+        || (
+          isSignedIn()
+          && isTokenActive()
+          && hasAuthMap()
+          && hasUserDoc(authMap().get('userId', ''))
+          && isCNCManagerForPair(authMap(), userDoc(authMap().userId))
+        );
+    }
+
+    function isActiveOperatorForPair(m, u, requiredCustomAction) {
+      let customId = effectiveCustomRoleId(m, u);
+      return isActiveUserPair(m, u)
+        && (
+          (
+            customId == ''
+            && m.get('role', '') in ['cnc_operator', 'operator']
+            && u.get('role', '') in ['cnc_operator', 'operator']
+          )
+          || (customId != '' && customRoleHasCncAction(customId, requiredCustomAction))
+        );
+    }
+
+    function isActiveOperatorWithAction(requiredCustomAction) {
+      return isSignedIn()
+        && isTokenActive()
+        && hasAuthMap()
+        && hasUserDoc(authMap().get('userId', ''))
+        && isActiveOperatorForPair(authMap(), userDoc(authMap().userId), requiredCustomAction);
+    }
+
+    function isOwnExistingJob(jobId) {
+      return isValidId(jobId)
+        && firestore.exists(cncJobPath(jobId))
+        && firestore.get(cncJobPath(jobId)).data.get('operator_id', '') == authMap().userId
+        && firestore.get(cncJobPath(jobId)).data.get('is_deleted', false) != true;
+    }
+
+    function isAuthorizedOperatorForUpload(jobId) {
+      return isValidId(jobId)
+        && (
+          (
+            firestore.exists(cncJobPath(jobId))
+            && firestore.get(cncJobPath(jobId)).data.get('operator_id', '') == authMap().userId
+            && firestore.get(cncJobPath(jobId)).data.get('is_deleted', false) != true
+          )
+          || (
+            !firestore.exists(cncJobPath(jobId))
+            && request.resource != null
+            && request.resource.metadata != null
+            && request.resource.metadata.get('uploadedByUid', '') == request.auth.uid
           )
         );
     }
 
-    // Default deny for all other paths to preserve security
+    function isAuthorizedOperatorForExistingObject(jobId) {
+      return isValidId(jobId)
+        && (
+          (
+            firestore.exists(cncJobPath(jobId))
+            && firestore.get(cncJobPath(jobId)).data.get('operator_id', '') == authMap().userId
+            && firestore.get(cncJobPath(jobId)).data.get('is_deleted', false) != true
+          )
+          || (
+            !firestore.exists(cncJobPath(jobId))
+            && resource != null
+            && resource.metadata != null
+            && resource.metadata.get('uploadedByUid', '') == request.auth.uid
+          )
+        );
+    }
+
+    // 2. File Type & Size Validation Helpers
+    function isValidProgramFileName(fileName) {
+      return fileName is string
+        && fileName.size() >= 3
+        && fileName.size() <= 255
+        && fileName.matches('(?i)^[a-zA-Z0-9._-]+\\.(dxf|nc)$');
+    }
+
+    function isValidProgramUpload(fileName) {
+      return request.resource != null
+        && isValidProgramFileName(fileName)
+        && request.resource.size > 0
+        && request.resource.size <= 50 * 1024 * 1024
+        && (
+          (
+            fileName.matches('(?i).*\\.dxf$')
+            && request.resource.contentType in ['application/dxf', 'text/plain', 'application/octet-stream']
+          )
+          || (
+            fileName.matches('(?i).*\\.nc$')
+            && request.resource.contentType in ['text/plain', 'application/octet-stream']
+          )
+        );
+    }
+
+    function isValidJobImageFileName(fileName) {
+      return fileName is string
+        && fileName.size() >= 5
+        && fileName.size() <= 255
+        && fileName.matches('(?i)^[a-zA-Z0-9._-]+\\.(jpg|jpeg|png|webp)$');
+    }
+
+    function isValidJobImageUpload(fileName) {
+      return request.resource != null
+        && isValidJobImageFileName(fileName)
+        && request.resource.size > 0
+        && request.resource.size <= 15 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
+    // 3. CNC Workshop Program Files (.dxf / .nc)
+    // Deny unexpected depths or paths by default.
+    match /cnc-programs/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Legacy single-file path: cnc-programs/{jobId}/{timestamp}_{fileName}
+    match /cnc-programs/{jobId}/{fileName} {
+      allow get: if isValidId(jobId) && isValidProgramFileName(fileName) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('view') && isAuthorizedOperatorForExistingObject(jobId))
+      );
+      allow list: if isValidId(jobId) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('view') && isOwnExistingJob(jobId))
+      );
+      allow create: if resource == null
+        && isValidId(jobId)
+        && isValidProgramUpload(fileName)
+        && (
+          isCNCManager()
+          || (isActiveOperatorWithAction('edit') && isAuthorizedOperatorForUpload(jobId))
+        );
+      allow update: if false;
+      allow delete: if isValidId(jobId) && isCNCManager();
+    }
+
+    // Versioned multi-file path: cnc-programs/{jobId}/{fileId}/{fileName}
+    match /cnc-programs/{jobId}/{fileId}/{fileName} {
+      allow get: if isValidId(jobId) && isValidId(fileId) && isValidProgramFileName(fileName) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('view') && isAuthorizedOperatorForExistingObject(jobId))
+      );
+      allow list: if isValidId(jobId) && isValidId(fileId) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('view') && isOwnExistingJob(jobId))
+      );
+      allow create: if resource == null
+        && isValidId(jobId)
+        && isValidId(fileId)
+        && isValidProgramUpload(fileName)
+        && (
+          isCNCManager()
+          || (isActiveOperatorWithAction('edit') && isAuthorizedOperatorForUpload(jobId))
+        );
+      allow update: if false;
+      allow delete: if isValidId(jobId) && isValidId(fileId) && isCNCManager();
+    }
+
+    // 4. CNC Workshop Job Images (JPG, JPEG, PNG, WEBP)
+    // Deny unexpected depths or paths by default.
+    match /cnc-job-images/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Path: cnc-job-images/{jobId}/{imageId}_{fileName}
+    match /cnc-job-images/{jobId}/{fileName} {
+      allow get: if isValidId(jobId) && isValidJobImageFileName(fileName) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('view') && isAuthorizedOperatorForExistingObject(jobId))
+      );
+      allow list: if isValidId(jobId) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('view') && isOwnExistingJob(jobId))
+      );
+      allow create: if resource == null
+        && isValidId(jobId)
+        && isValidJobImageUpload(fileName)
+        && (
+          isCNCManager()
+          || (isActiveOperatorWithAction('edit') && isAuthorizedOperatorForUpload(jobId))
+        );
+      allow update: if false;
+      allow delete: if isValidId(jobId) && isValidJobImageFileName(fileName) && (
+        isCNCManager()
+        || (isActiveOperatorWithAction('edit') && isAuthorizedOperatorForExistingObject(jobId))
+      );
+    }
+
+    // 5. Default deny for all other paths
     match /{allPaths=**} {
       allow read, write: if false;
     }

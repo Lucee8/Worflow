@@ -27,7 +27,6 @@ import {
   syncUserAuthMapToFirebase,
   updateUserLoginMetadataInFirebase,
 } from '../db/firebaseService';
-import { findMatchingLocalStaffUser } from '../db/authSessionHelpers';
 import { normalizeLoginId } from '../db/loginIdUtils';
 import { formatUserIdSignInError, signInWithUserIdAndPassword } from '../db/staffAuthService';
 import { isUserActiveStatus } from './cncHelpers';
@@ -41,7 +40,7 @@ interface LoginScreenProps {
 }
 
 export default function LoginScreen({
-  users,
+  users: _users,
   onLoginSuccess,
   initialNotice = null,
 }: LoginScreenProps) {
@@ -169,6 +168,7 @@ export default function LoginScreen({
       metadata: { authMethod: 'user_id_password' },
     }).catch(() => {});
 
+    setPassword('');
     setSuccessMessage(
       `Identity verified. Entering as ${updatedUser.name} (${updatedUser.role.replace(/_/g, ' ').toUpperCase()}).`
     );
@@ -196,9 +196,21 @@ export default function LoginScreen({
     try {
       const cred = await signInWithUserIdAndPassword(cleanLoginId, password);
 
-      const matched =
-        (await resolveAuthenticatedUserFromFirebase(cred.user.uid, cred.user.email)) ||
-        findMatchingLocalStaffUser(users, cred.user.uid, cred.user.email || cleanLoginId);
+      const tokenResult = await cred.user.getIdTokenResult().catch(() => null);
+      if (
+        tokenResult?.claims?.bhisezStaff === true &&
+        tokenResult?.claims?.staffActive === false
+      ) {
+        await signOut(auth).catch(() => {});
+        setIsAccessDenied(true);
+        setErrorMessage(
+          'Access denied: Your account session is inactive. Contact your Super Admin.'
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      const matched = await resolveAuthenticatedUserFromFirebase(cred.user.uid, cred.user.email);
 
       if (!matched) {
         await recordClientTelemetryActivity({

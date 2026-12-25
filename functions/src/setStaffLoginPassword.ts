@@ -17,6 +17,7 @@ import {
   buildStaffCustomClaims,
   hashPasswordScrypt,
   mergeStaffCustomClaims,
+  resolveCustomRoleIdFromUserData,
   validatePasswordPolicy,
 } from './passwordCredentials.js';
 
@@ -27,6 +28,7 @@ const ALLOWED_ROLES = new Set([
   'super_admin',
   'admin',
   'manager',
+  'staff',
   'wood_tab_manager',
   'cnc_workshop',
   'cnc_operator',
@@ -313,8 +315,18 @@ async function resolveVerifiedCredentialCaller(
       typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
     const userAuthUid = typeof userData.auth_uid === 'string' ? userData.auth_uid.trim() : '';
 
-    if (userStatus !== 'ACTIVE' || userData.is_active === false) {
-      throw new ServerStaffPasswordError('permission-denied', `Caller account is ${userStatus}.`);
+    if (
+      userData.deleted === true ||
+      userData.is_deleted === true ||
+      userStatus !== 'ACTIVE' ||
+      userData.is_active === false
+    ) {
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        userData.deleted === true || userData.is_deleted === true
+          ? 'Caller account has been deleted.'
+          : `Caller account is ${userStatus}.`
+      );
     }
     if (userAuthUid && userAuthUid !== authCtx.uid) {
       throw new ServerStaffPasswordError(
@@ -369,15 +381,43 @@ async function resolveVerifiedCredentialCaller(
       );
     }
 
+    // Authoritative RBAC assignment check: prevent demoted admins from managing staff credentials
+    const assignmentSnap = await deps.db.doc(`userRoleAssignments/${userId}`).get();
+    const assignmentRoleRaw = assignmentSnap?.exists
+      ? normalizeRole(assignmentSnap.data()?.roleId)
+      : '';
+    const userCustomRoleRaw = normalizeRole(userData.custom_role_id);
+    const authoritativeNonOwnerRole = assignmentRoleRaw || userCustomRoleRaw;
+    if (
+      !isVerifiedOwnerCaller &&
+      authoritativeNonOwnerRole &&
+      !['admin', 'super_admin'].includes(authoritativeNonOwnerRole)
+    ) {
+      await recordAudit(deps, {
+        eventType: 'ACCESS_DENIED',
+        userId,
+        userEmail: userEmail || tokenEmail,
+        userRole: authoritativeNonOwnerRole,
+        details: 'Unauthorized attempt to manage staff credentials (authoritative role lacks Admin access).',
+      });
+      throw new ServerStaffPasswordError(
+        'permission-denied',
+        `Permission Denied: Role '${authoritativeNonOwnerRole}' is not authorized to manage staff credentials.`
+      );
+    }
+
     const effectiveRole = isVerifiedOwnerCaller
       ? 'super_admin'
       : userRole === 'super_admin' &&
           mapRole === 'super_admin' &&
+          (!assignmentRoleRaw || assignmentRoleRaw === 'super_admin') &&
           (!isCanonicalOwnerIdentity ||
             authCtx.token?.email_verified === true ||
             isVerifiedUidPasswordStaffClaims)
       ? 'super_admin'
-      : userRole === 'admin' && (!mapRole || mapRole === 'admin')
+      : userRole === 'admin' &&
+          (!mapRole || mapRole === 'admin') &&
+          (!assignmentRoleRaw || assignmentRoleRaw === 'admin')
       ? 'admin'
       : null;
 
@@ -542,7 +582,13 @@ export async function executeSetStaffLoginPassword(
   }
 
   const targetData = targetSnap.data() || {};
-  const currentTargetRole = normalizeRole(targetData.role) || 'carpenter';
+  if (targetData.deleted === true || targetData.is_deleted === true) {
+    throw new ServerStaffPasswordError(
+      'failed-precondition',
+      `Cannot set or reset credentials for deleted staff account "${targetUserId}".`
+    );
+  }
+  const currentTargetRole = normalizeRole(targetData.role) || 'staff';
   const currentTargetStatus = normalizeStatus(targetData);
   const currentIsActive = targetData.is_active !== false && currentTargetStatus === 'ACTIVE';
   const rawTargetEmail =
@@ -773,6 +819,8 @@ export async function executeSetStaffLoginPassword(
       ? sha256Hex(previousLoginIdNorm)
       : '';
 
+  const nextCustomRoleId = roleChanged ? null : resolveCustomRoleIdFromUserData(targetData);
+
   const userUpdatePayload: Record<string, unknown> = {
     auth_uid: finalAuthUser.uid,
     google_linked: hasGoogleProvider,
@@ -787,7 +835,12 @@ export async function executeSetStaffLoginPassword(
           activation_status: 'ACTIVE',
         }
       : {}),
-    ...(hasRoleParam ? { role: effectiveRole } : {}),
+    ...(hasRoleParam
+      ? {
+          role: effectiveRole,
+          ...(roleChanged ? { custom_role_id: '', custom_role_name: '' } : {}),
+        }
+      : {}),
     ...(hasStatusParam || hasIsActiveParam
       ? { status: effectiveStatus, is_active: effectiveIsActive }
       : {}),
@@ -805,6 +858,7 @@ export async function executeSetStaffLoginPassword(
     ...(effectiveLoginId ? { login_id: effectiveLoginId } : {}),
     name: targetName.slice(0, 120),
     role: effectiveRole,
+    custom_role_id: nextCustomRoleId ?? '',
     status: effectiveStatus,
     updated_at: nowIso,
   };
@@ -912,6 +966,7 @@ export async function executeSetStaffLoginPassword(
         role: effectiveRole,
         userId: targetUserId,
         active: !shouldDisableAuth,
+        customRoleId: nextCustomRoleId,
       });
       const mergedClaims = mergeStaffCustomClaims(finalAuthUser.customClaims, staffClaims);
       await deps.auth.setCustomUserClaims(finalAuthUser.uid, mergedClaims);

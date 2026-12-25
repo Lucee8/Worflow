@@ -228,10 +228,27 @@ service cloud.firestore {
       return t is string && t.size() == 5 && t.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
     }
 
+    function isValidRoleSlug(roleVal) {
+      return roleVal is string
+        && roleVal.size() >= 2
+        && roleVal.size() <= 48
+        && roleVal.matches('^[a-z0-9][a-z0-9_]{1,47}$');
+    }
+
+    function isBuiltInRole(roleVal) {
+      return roleVal in [
+        'super_admin', 'admin', 'manager', 'staff', 'wood_tab_manager',
+        'cnc_workshop', 'cnc_manager', 'cnc_operator', 'operator',
+        'carpenter', 'polish_person', 'qc_staff'
+      ];
+    }
+
     function isValidUserDoc(data) {
       return data.keys().hasAll(['id', 'name', 'email', 'role', 'initials', 'status'])
         && data.keys().hasOnly([
-          'id', 'auth_uid', 'login_id', 'login_id_normalized', 'name', 'email', 'role', 'initials', 'status', 'is_active',
+          'id', 'auth_uid', 'login_id', 'login_id_normalized', 'name', 'email', 'role',
+          'custom_role_id', 'custom_role_name', 'department', 'role_updated_at', 'role_updated_by',
+          'initials', 'status', 'is_active',
           'password_configured', 'must_change_password', 'password_updated_at', 'activation_status', 'google_linked', 'last_seen',
           'created_at', 'created_by', 'phone', 'hourly_rate', 'notes', 'permissions'
         ])
@@ -240,15 +257,25 @@ service cloud.firestore {
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
         && (!data.keys().hasAny(['login_id']) || (data.login_id is string && data.login_id.size() >= 3 && data.login_id.size() <= 64))
         && (!data.keys().hasAny(['login_id_normalized']) || (data.login_id_normalized is string && data.login_id_normalized.size() >= 3 && data.login_id_normalized.size() <= 64))
-        && data.role in [
-          'super_admin', 'admin', 'manager', 'wood_tab_manager',
-          'cnc_workshop', 'cnc_manager', 'cnc_operator',
-          'carpenter', 'polish_person', 'qc_staff'
-        ]
+        && (
+          isBuiltInRole(data.role)
+          || (
+            isValidRoleSlug(data.role)
+            && data.keys().hasAny(['custom_role_id'])
+            && data.custom_role_id == data.role
+          )
+        )
+        && (!data.keys().hasAny(['custom_role_id']) || (data.custom_role_id is string && (data.custom_role_id.size() == 0 || isValidRoleSlug(data.custom_role_id))))
+        && (!data.keys().hasAny(['custom_role_name']) || (data.custom_role_name is string && data.custom_role_name.size() <= 64))
+        && (!data.keys().hasAny(['department']) || (data.department is string && data.department.size() <= 64))
+        && (!data.keys().hasAny(['role_updated_at']) || (data.role_updated_at is string && data.role_updated_at.size() <= 64))
+        && (!data.keys().hasAny(['role_updated_by']) || (data.role_updated_by is string && data.role_updated_by.size() <= 128))
         && data.initials is string && data.initials.size() >= 1 && data.initials.size() <= 6
         && data.status in ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'LOCKED']
         && (!data.keys().hasAny(['auth_uid']) || (data.auth_uid is string && data.auth_uid.size() <= 128))
         && (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 40))
+        && (!data.keys().hasAny(['hourly_rate']) || (data.hourly_rate is number && data.hourly_rate >= 0 && data.hourly_rate <= 1000000))
+        && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 1000))
         && (!data.keys().hasAny(['is_active']) || data.is_active is bool)
         && (!data.keys().hasAny(['password_configured']) || data.password_configured is bool)
         && (!data.keys().hasAny(['must_change_password']) || data.must_change_password is bool)
@@ -263,11 +290,12 @@ service cloud.firestore {
 
     function isValidUserAuthMap(data, authUid) {
       return data.keys().hasAll(['auth_uid', 'userId', 'role', 'status'])
-        && data.keys().hasOnly(['auth_uid', 'userId', 'login_id', 'email', 'name', 'role', 'status', 'updated_at'])
+        && data.keys().hasOnly(['auth_uid', 'userId', 'login_id', 'email', 'name', 'role', 'custom_role_id', 'status', 'updated_at'])
         && data.auth_uid == authUid
         && isValidId(data.userId)
         && (!data.keys().hasAny(['login_id']) || (data.login_id is string && data.login_id.size() <= 64))
-        && data.role is string && data.role.size() >= 2 && data.role.size() <= 40
+        && isValidRoleSlug(data.role)
+        && (!data.keys().hasAny(['custom_role_id']) || (data.custom_role_id is string && (data.custom_role_id.size() == 0 || isValidRoleSlug(data.custom_role_id))))
         && data.status in ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'LOCKED']
         && (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() <= 180))
         && (!data.keys().hasAny(['name']) || (data.name is string && data.name.size() <= 120))
@@ -2244,6 +2272,7 @@ service cloud.firestore {
           )
         )
         && uData.role == nextData.role
+        && (!nextData.keys().hasAny(['custom_role_id']) || nextData.custom_role_id == uData.get('custom_role_id', ''))
         && uData.status == nextData.status;
     }
 
@@ -2275,7 +2304,13 @@ service cloud.firestore {
             && !isProtectedTargetUserId(existing().userId)
             && !isProtectedUserData(incoming().userId, incoming())
             && !isProtectedTargetUserId(incoming().userId)
-            && !(authUid == request.auth.uid && incoming().status != 'ACTIVE')
+            && !(
+              authUid == request.auth.uid
+              && (
+                incoming().status != 'ACTIVE'
+                || incoming().diff(existing()).affectedKeys().hasAny(['role', 'custom_role_id'])
+              )
+            )
           )
           || (
             isSignedIn()
@@ -2405,7 +2440,11 @@ service cloud.firestore {
             && !isProtectedUserData(userId, incoming())
             && !(
               userId == staffUserId()
-              && (incoming().status != 'ACTIVE' || incoming().get('is_active', true) == false)
+              && (
+                incoming().status != 'ACTIVE'
+                || incoming().get('is_active', true) == false
+                || incoming().diff(existing()).affectedKeys().hasAny(['role', 'custom_role_id', 'custom_role_name', 'permissions'])
+              )
             )
           )
           || (

@@ -83,7 +83,7 @@ export function diagnoseStorageError(error: any): string {
     return 'Authentication required: An active Firebase session is required to upload files to Cloud Storage. Please sign in with your authorized workshop account (Email & Password or Google).';
   }
   if (code === 'storage/unauthorized') {
-    return 'Permission denied (storage/unauthorized): Firebase Storage security rules in Firebase Console rejected this upload. Ensure your Firebase Storage Rules allow authenticated uploads to cnc-programs/ and cnc-job-images/.';
+    return 'Permission denied (storage/unauthorized): Firebase Storage security rules rejected this action. Ensure your account is active, assigned to this CNC job (or has CNC Manager/Admin access), and that the hardened storage.rules are published.';
   }
   if (code === 'storage/canceled') {
     return 'Upload was canceled.';
@@ -151,6 +151,7 @@ export function uploadCNCProgramFile(
           jobId: safeJobId,
           fileSize: String(file.size),
           uploadedAt: new Date().toISOString(),
+          uploadedByUid: auth.currentUser.uid,
         },
       });
 
@@ -355,6 +356,7 @@ export function uploadJobProgramFile(
           fileId: safeFileId,
           fileSize: String(file.size),
           uploadedAt: new Date().toISOString(),
+          uploadedByUid: auth.currentUser.uid,
         },
       });
 
@@ -895,6 +897,7 @@ export async function uploadCNCJobImage(
           imageId: safeImageId,
           fileSize: String(normalizedFile.size),
           uploadedAt: new Date().toISOString(),
+          uploadedByUid: auth.currentUser.uid,
         },
       });
 

@@ -770,7 +770,7 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                           type="button"
                           onClick={() => {
                             navigator.clipboard?.writeText(
-                              "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /cnc-programs/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /cnc-job-images/{allPaths=**} {\n      allow read, write: if request.auth != null;\n    }\n    match /{allPaths=**} {\n      allow read, write: if false;\n    }\n  }\n}"
+                              'firebase deploy --only storage'
                             );
                             setCopiedRules(true);
                             setTimeout(() => setCopiedRules(false), 2500);
@@ -778,7 +778,7 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                           className="inline-flex items-center gap-1 px-2 py-1 bg-white hover:bg-stone-100 border border-stone-300 text-stone-700 rounded-lg text-[10px] font-bold transition shadow-2xs cursor-pointer"
                         >
                           <CheckCircle2 size={10} className={copiedRules ? 'text-emerald-600' : 'text-stone-400'} />
-                          <span>{copiedRules ? 'Rules Copied!' : 'Copy Storage Rules'}</span>
+                          <span>{copiedRules ? 'Command Copied!' : 'Copy Deploy Command'}</span>
                         </button>
                       </div>
                     </div>
