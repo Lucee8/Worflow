@@ -147,6 +147,9 @@ const SMALL_DXF = new Uint8Array(Buffer.from('0\nSECTION\n2\nHEADER\n0\nEOF\n'))
 const SMALL_NC = new Uint8Array(Buffer.from('G21 G90\nG0 X0 Y0\nM30\n'));
 const SMALL_JPG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
 const SMALL_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SMALL_WEBP = new Uint8Array([
+  0x52, 0x49, 0x46, 0x46, 0x0c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+]);
 
 function ctxFor(
   user: {
@@ -446,6 +449,42 @@ describe('OrderFlow Pro — Hardened Firebase Storage Security Rules', () => {
 
     const inactiveCustomStorage = ctxFor(USERS.customInactive).storage();
     await assertFails(getBytes(ref(inactiveCustomStorage, 'cnc-programs/job_own/1000_panel.nc')));
+  });
+
+  it('accepts valid JPG, JPEG, PNG, and WEBP CNC job images for authorized users', async () => {
+    const opStorage = ctxFor(USERS.operatorOwn).storage();
+    const samples: Array<{ path: string; bytes: Uint8Array; contentType: string }> = [
+      {
+        path: 'cnc-job-images/job_own/img_fmt_1.jpg',
+        bytes: SMALL_JPG,
+        contentType: 'image/jpg',
+      },
+      {
+        path: 'cnc-job-images/job_own/img_fmt_2.jpeg',
+        bytes: SMALL_JPG,
+        contentType: 'image/jpeg',
+      },
+      {
+        path: 'cnc-job-images/job_own/img_fmt_3.png',
+        bytes: SMALL_PNG,
+        contentType: 'image/png',
+      },
+      {
+        path: 'cnc-job-images/job_own/img_fmt_4.webp',
+        bytes: SMALL_WEBP,
+        contentType: 'image/webp',
+      },
+    ];
+
+    for (const sample of samples) {
+      await assertSucceeds(
+        uploadBytes(ref(opStorage, sample.path), sample.bytes, {
+          contentType: sample.contentType,
+          customMetadata: { uploadedByUid: USERS.operatorOwn.uid },
+        })
+      );
+      await assertSucceeds(getBytes(ref(opStorage, sample.path)));
+    }
   });
 
   it('rejects invalid file types, oversized files, empty files, and disallowed paths', async () => {
